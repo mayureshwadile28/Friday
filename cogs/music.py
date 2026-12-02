@@ -713,6 +713,23 @@ class MusicControlView(discord.ui.View):
         cog = self.cog or (interaction.client.get_cog("Music") if interaction.client else None)
         return gid, cog
 
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        gid, cog = self._get_context(interaction)
+        if not cog or not gid:
+            return True
+        allowed, reason = cog.can_control_player(gid, interaction)
+        if not allowed:
+            try:
+                if not interaction.response.is_done():
+                    await interaction.response.send_message(
+                        embed=make_box_embed(title="Control Restricted", description=reason, status="warning"),
+                        ephemeral=True
+                    )
+            except Exception:
+                pass
+            return False
+        return True
+
     async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item) -> None:
         print(f"[MusicControlView Error on {item}] {error}")
         try:
@@ -808,6 +825,8 @@ class MusicControlView(discord.ui.View):
             if cog:
                 state = cog.get_state(gid)
                 state["loop"] = False
+                state["_intentional_skip"] = True
+                state["_rapid_fail_count"] = 0
 
             if vc and (vc.is_playing() or vc.is_paused()):
                 try:
@@ -851,11 +870,13 @@ class MusicControlView(discord.ui.View):
 
             if cog:
                 state = cog.get_state(gid)
+                cog._next_play_token(state)
                 state["_stopping"] = True
                 state["loop"] = False
                 state["queue"].clear()
                 state["current"] = None
                 state["transformer"] = None
+                state["_rapid_fail_count"] = 0
                 cog.reset_track_timer(state)
 
             for child in self.children:
@@ -1170,40 +1191,34 @@ class MusicControlView(discord.ui.View):
                 ss_pos = max(0, min(elapsed, dur - 2))
 
                 async def _apply_eq_seamless():
-                    try:
-                        state["_switching_filter"] = True
-                        vc.stop()
-                        for _ in range(15):
-                            if not vc.is_playing() and not vc.is_paused():
-                                break
-                            await asyncio.sleep(0.04)
+                    async with cog._get_play_lock(gid):
+                        try:
+                            state["_switching_filter"] = True
+                            new_token = cog._next_play_token(state)
+                            await cog._stop_vc_cleanly(vc, state, invalidate_token=False)
 
-                        ffmpeg_opts = cog.get_ffmpeg_options(gid, seek_seconds=ss_pos)
-                        raw_source = discord.FFmpegPCMAudio(current.url, **ffmpeg_opts)
-                        source = discord.PCMVolumeTransformer(raw_source, volume=vol)
-                        state["transformer"] = source
-                        cog.reset_track_timer(state, seek_seconds=ss_pos)
+                            ffmpeg_opts = cog.get_ffmpeg_options(gid, seek_seconds=ss_pos)
+                            raw_source = discord.FFmpegPCMAudio(current.url, **ffmpeg_opts)
+                            source = discord.PCMVolumeTransformer(raw_source, volume=vol)
+                            state["transformer"] = source
+                            cog.reset_track_timer(state, seek_seconds=ss_pos)
+                            state["_playback_started_at"] = time.time()
 
-                        if vc.ws:
-                            try:
-                                await vc.ws.speak(discord.SpeakingState.voice)
-                            except Exception:
-                                pass
+                            if vc.ws:
+                                try:
+                                    await vc.ws.speak(discord.SpeakingState.voice)
+                                except Exception:
+                                    pass
 
-                        def after_play(err):
-                            if state.get("_switching_filter") or state.get("_stopping"):
-                                state["_stopping"] = False
-                                return
-                            cog.play_next(gid)
+                            after_play = cog._make_after_callback(gid, new_token, current)
+                            vc.play(source, after=after_play)
 
-                        vc.play(source, after=after_play)
-
-                        np_msg = interaction.message or state.get("np_message")
-                        await cog.refresh_now_playing_card(gid, message=np_msg, view=self)
-                    except Exception as err:
-                        print(f"[Music EQ Switch Error] {err}")
-                    finally:
-                        state["_switching_filter"] = False
+                            np_msg = interaction.message or state.get("np_message")
+                            await cog.refresh_now_playing_card(gid, message=np_msg, view=self)
+                        except Exception as err:
+                            print(f"[Music EQ Switch Error] {err}")
+                        finally:
+                            state["_switching_filter"] = False
 
                 asyncio.create_task(_apply_eq_seamless())
 
@@ -1254,6 +1269,12 @@ class QueueItemView(discord.ui.View):
 
     @discord.ui.button(label="► Play Now", style=discord.ButtonStyle.secondary, custom_id="queue_play_now")
     async def play_now_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        allowed, reason = self.cog.can_control_player(self.guild_id, interaction)
+        if not allowed:
+            return await interaction.response.send_message(
+                embed=make_box_embed(title="Control Restricted", description=reason, status="warning"),
+                ephemeral=True
+            )
         try:
             if not interaction.response.is_done():
                 await interaction.response.defer(ephemeral=True, thinking=True)
@@ -1271,6 +1292,8 @@ class QueueItemView(discord.ui.View):
                 state["queue"].remove(self.song)
 
             state["queue"].insert(0, self.song)
+            state["_intentional_skip"] = True
+            state["_rapid_fail_count"] = 0
 
             if vc.is_playing() or vc.is_paused():
                 asyncio.get_event_loop().run_in_executor(None, vc.stop)
@@ -1287,6 +1310,13 @@ class QueueItemView(discord.ui.View):
 
     @discord.ui.button(label="✕ Remove from Queue", style=discord.ButtonStyle.secondary, custom_id="queue_remove")
     async def remove_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        song_req_id = getattr(getattr(self.song, "requester", None), "id", None)
+        allowed, reason = self.cog.can_control_player(self.guild_id, interaction, extra_owner_id=song_req_id)
+        if not allowed:
+            return await interaction.response.send_message(
+                embed=make_box_embed(title="Control Restricted", description=reason, status="warning"),
+                ephemeral=True
+            )
         try:
             if not interaction.response.is_done():
                 await interaction.response.defer(ephemeral=True, thinking=True)
@@ -1314,6 +1344,7 @@ class Music(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.states = {}
+        self._play_locks: Dict[int, asyncio.Lock] = {}
         self._app_emojis: Dict[str, Any] = {}
         self._app_emojis_loaded = False
 
@@ -1367,10 +1398,112 @@ class Music(commands.Cog):
                 "np_message": None,
                 "_stopping": False,
                 "_switching_filter": False,
+                "_starting_playback": False,
                 "_updating_card": False,
                 "_card_cache": None,
+                "_play_token": 0,
+                "_playback_started_at": 0.0,
+                "_rapid_fail_count": 0,
+                "_intentional_skip": False,
+                "session_requester_id": None,
             }
         return self.states[guild_id]
+
+    def _get_play_lock(self, guild_id: int) -> asyncio.Lock:
+        lock = self._play_locks.get(guild_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._play_locks[guild_id] = lock
+        return lock
+
+    @staticmethod
+    def _next_play_token(state: dict) -> int:
+        state["_play_token"] = int(state.get("_play_token", 0)) + 1
+        return state["_play_token"]
+
+    async def _stop_vc_cleanly(self, vc, state: dict, invalidate_token: bool = True):
+        if invalidate_token:
+            self._next_play_token(state)
+        if vc and (vc.is_playing() or vc.is_paused()):
+            try:
+                vc.stop()
+            except Exception:
+                pass
+            for _ in range(15):
+                if not (vc.is_playing() or vc.is_paused()):
+                    break
+                await asyncio.sleep(0.03)
+
+    def _make_after_callback(self, guild_id: int, token: int, song: Song, notify_err: bool = False):
+        def _after(err):
+            state = self.get_state(guild_id)
+            if state.get("_play_token") != token:
+                return
+            if state.get("_switching_filter") or state.get("_stopping"):
+                state["_stopping"] = False
+                return
+            played_secs = max(0.0, time.time() - float(state.get("_playback_started_at") or time.time()))
+            expected_dur = int(getattr(song, "duration", 0) or 0)
+            was_intentional = bool(state.pop("_intentional_skip", False))
+            is_rapid_fail = (not was_intentional) and (
+                err is not None or (played_secs < 4.0 and (expected_dur == 0 or expected_dur >= 12))
+            )
+            if err:
+                print(f"[Music Debug] Track '{song.title}' ended with note: {err}")
+                if notify_err and state.get("channel"):
+                    asyncio.run_coroutine_threadsafe(
+                        state["channel"].send(f"⚠️ Audio stream notice: `{err}`"),
+                        self.bot.loop
+                    )
+            self.play_next(guild_id, expected_token=token, rapid_fail=is_rapid_fail)
+        return _after
+
+    @staticmethod
+    def _record_requester(state: dict, song: Optional[Song]):
+        if not song or getattr(song, "is_autoplay", False):
+            return
+        req = getattr(song, "requester", None)
+        if req and not getattr(req, "bot", False) and getattr(req, "id", None):
+            state["session_requester_id"] = req.id
+
+    def can_control_player(self, guild_id: int, interaction: discord.Interaction, extra_owner_id: Optional[int] = None) -> tuple[bool, str]:
+        """Allow only the track/session requester, Server Administrators, or the Server Owner."""
+        user = interaction.user
+        guild = interaction.guild
+        if guild and guild.owner_id == user.id:
+            return True, ""
+        perms = getattr(user, "guild_permissions", None)
+        if perms and perms.administrator:
+            return True, ""
+
+        state = self.get_state(guild_id)
+        current = state.get("current") or state.get("last_played")
+        owner_id = extra_owner_id
+        if not owner_id:
+            if current and not getattr(current, "is_autoplay", False):
+                req = getattr(current, "requester", None)
+                if req and not getattr(req, "bot", False):
+                    owner_id = getattr(req, "id", None)
+            if not owner_id:
+                owner_id = state.get("session_requester_id")
+
+        if not current and not owner_id:
+            return True, ""
+        if owner_id and owner_id == user.id:
+            return True, ""
+
+        owner_mention = f"<@{owner_id}>" if owner_id else "the track requester"
+        return False, f"Only {owner_mention}, a **Server Administrator**, or the **Server Owner** can use these music controls."
+
+    async def _enforce_control_permission(self, interaction: discord.Interaction) -> bool:
+        gid = interaction.guild_id
+        if not gid:
+            return True
+        allowed, reason = self.can_control_player(gid, interaction)
+        if not allowed:
+            await reply_box(interaction, reason, title="CONTROL RESTRICTED", status="warning", ephemeral=True)
+            return False
+        return True
 
     @staticmethod
     def reset_track_timer(state: dict, seek_seconds: float = 0.0):
@@ -1876,8 +2009,8 @@ class Music(commands.Cog):
                 state["queue"].append(next_song)
                 print(f"[Music Autoplay] Silently queued next song: '{next_song.title}' (queue length: {len(state['queue'])})")
 
-                if state.get("current") is None or not (vc.is_playing() or vc.is_paused()):
-                    self.play_next(guild_id)
+                if not state.get("_starting_playback") and (state.get("current") is None or not (vc.is_playing() or vc.is_paused())):
+                    self.play_next(guild_id, expected_token=state.get("_play_token"))
                 else:
                     asyncio.create_task(self.refresh_now_playing_card(guild_id))
             else:
@@ -2787,10 +2920,13 @@ class Music(commands.Cog):
                     continue
                 await self.refresh_now_playing_card(gid, message=np_msg)
 
+                dur = int(getattr(current, "duration", 0) or 0)
+                elapsed = self.get_elapsed_seconds(state, dur)
+                if elapsed >= 15:
+                    state["_rapid_fail_count"] = 0
+
                 # Trigger Autoplay pre-fetch only in the last ~10-18s before the track ends
                 if state.get("autoplay") and not state.get("queue") and not state.get("_fetching_autoplay"):
-                    dur = int(getattr(current, "duration", 0) or 0)
-                    elapsed = self.get_elapsed_seconds(state, dur)
                     if dur > 0 and (dur - elapsed) <= 18:
                         asyncio.create_task(self.ensure_autoplay_queued(gid))
             except Exception as e:
@@ -2825,138 +2961,176 @@ class Music(commands.Cog):
         embed.set_footer(text="Friday Studio Audio • 48kHz Stereo Master Engine • Pure High-Fidelity")
         return embed
 
-    def play_next(self, guild_id: int):
+    def play_next(self, guild_id: int, expected_token: Optional[int] = None, rapid_fail: bool = False):
         """Thread-safe entry point called from FFmpeg's after_play thread."""
-        asyncio.run_coroutine_threadsafe(self._play_next_async(guild_id), self.bot.loop)
+        asyncio.run_coroutine_threadsafe(
+            self._play_next_async(guild_id, expected_token=expected_token, rapid_fail=rapid_fail),
+            self.bot.loop
+        )
 
-    async def _play_next_async(self, guild_id: int):
-        state = self.get_state(guild_id)
-        guild = self.bot.get_guild(guild_id)
-        if not guild or not guild.voice_client or not guild.voice_client.is_connected():
-            state["current"] = None
-            state["transformer"] = None
-            return
-
-        vc = guild.voice_client
-
-        if state.get("_stopping"):
-            state["_stopping"] = False
-            state["current"] = None
-            state["transformer"] = None
-            return
-
-        if state.get("loop") and state.get("current"):
-            next_song = state["current"]
-            print(f"[Music Debug] Loop mode repeating track: {next_song.title}")
-        elif state["queue"]:
-            next_song = state["queue"].pop(0)
-            state["current"] = next_song
-        elif state.get("autoplay") and (state.get("last_played") or state.get("current")):
-            last_song = state.get("last_played") or state.get("current")
-            state["last_played"] = last_song
-            state["current"] = None
-            state["transformer"] = None
-            asyncio.create_task(self.ensure_autoplay_queued(guild_id))
-            return
-        else:
-            state["current"] = None
-            state["transformer"] = None
-            if vc and vc.channel:
-                await self.clear_voice_channel_status(vc.channel)
-            return
-
-        def after_play(err):
-            if state.get("_switching_filter") or state.get("_stopping"):
-                state["_stopping"] = False
+    async def _play_next_async(self, guild_id: int, expected_token: Optional[int] = None, rapid_fail: bool = False):
+        async with self._get_play_lock(guild_id):
+            state = self.get_state(guild_id)
+            if expected_token is not None and state.get("_play_token") != expected_token:
                 return
-            if err:
-                print(f"[Music Debug] Track '{next_song.title}' ended with note: {err}")
-            self.play_next(guild_id)
 
-        try:
-            # Lazily resolve saved playlist / deferred webpage URLs into live audio stream URLs
-            if not next_song.url or next_song.url == next_song.webpage_url:
-                target_query = next_song.webpage_url or next_song.title
-                info = await self.extract_audio_info(target_query)
-                if info and info.get("url"):
-                    next_song.url = info["url"]
-                    if not next_song.thumbnail:
-                        next_song.thumbnail = info.get("thumbnail")
-                    if not next_song.duration:
-                        next_song.duration = info.get("duration", 0)
-                    if not getattr(next_song, "uploader", ""):
-                        next_song.uploader = info.get("uploader", "")
-                    state["_card_cache"] = None
+            guild = self.bot.get_guild(guild_id)
+            if not guild or not guild.voice_client or not guild.voice_client.is_connected():
+                state["current"] = None
+                state["transformer"] = None
+                return
 
-            vol = state.get("volume", 1.0)
-            ffmpeg_opts = self.get_ffmpeg_options(guild_id)
-            raw_source = discord.FFmpegPCMAudio(next_song.url, **ffmpeg_opts)
-            source = discord.PCMVolumeTransformer(raw_source, volume=vol)
-            state["transformer"] = source
+            vc = guild.voice_client
 
-            if vc.ws:
-                try:
-                    await vc.ws.speak(discord.SpeakingState.voice)
-                except Exception:
-                    pass
+            if state.get("_stopping"):
+                state["_stopping"] = False
+                state["current"] = None
+                state["transformer"] = None
+                return
 
-            if vc.is_playing():
-                try:
-                    vc.stop()
-                except Exception:
-                    pass
+            if rapid_fail:
+                state["_rapid_fail_count"] = int(state.get("_rapid_fail_count", 0)) + 1
+                print(f"[Music Playback Guard] Rapid stream failure #{state['_rapid_fail_count']} for guild {guild_id}")
+                if state["_rapid_fail_count"] >= 3:
+                    self._next_play_token(state)
+                    state["current"] = None
+                    state["transformer"] = None
+                    state["_rapid_fail_count"] = 0
+                    state["queue"] = [s for s in state.get("queue", []) if not getattr(s, "is_autoplay", False)]
+                    if vc and vc.channel:
+                        await self.clear_voice_channel_status(vc.channel)
+                    if state.get("channel"):
+                        try:
+                            await state["channel"].send(
+                                embed=make_box_embed(
+                                    title="Playback Cascade Paused",
+                                    description="Multiple consecutive streams failed or ended within a few seconds. Playback was paused to prevent rapid skipping.\n\nUse `/play` to start a fresh track.",
+                                    status="warning"
+                                )
+                            )
+                        except Exception:
+                            pass
+                    return
+                await asyncio.sleep(1.2)
+                if (expected_token is not None and state.get("_play_token") != expected_token) or state.get("_stopping"):
+                    return
+            else:
+                state["_rapid_fail_count"] = 0
 
-            self.reset_track_timer(state)
-            state["last_played"] = next_song
-            history = state.setdefault("autoplay_history", [])
-            if next_song.title not in history:
-                history.append(next_song.title)
-                if len(history) > 50:
-                    history.pop(0)
-
-            if vc and vc.channel:
-                status_title = f"✦ {next_song.title}"[:48]
-                asyncio.create_task(self.set_voice_channel_status(vc.channel, status_title))
-
-            vc.play(source, after=after_play)
-            # Only fetch immediately if track has no known duration and queue is empty;
-            # normal tracks pre-fetch ~10-18s before ending inside music_card_updater.
-            if state.get("autoplay") and not state.get("queue") and not int(getattr(next_song, "duration", 0) or 0):
+            if state.get("loop") and state.get("current"):
+                next_song = state["current"]
+                print(f"[Music Debug] Loop mode repeating track: {next_song.title}")
+            elif state["queue"]:
+                next_song = state["queue"].pop(0)
+                state["current"] = next_song
+            elif state.get("autoplay") and (state.get("last_played") or state.get("current")):
+                last_song = state.get("last_played") or state.get("current")
+                state["last_played"] = last_song
+                state["current"] = None
+                state["transformer"] = None
                 asyncio.create_task(self.ensure_autoplay_queued(guild_id))
+                return
+            else:
+                state["current"] = None
+                state["transformer"] = None
+                if vc and vc.channel:
+                    await self.clear_voice_channel_status(vc.channel)
+                return
 
-            if state["channel"]:
-                view = MusicControlView(self, guild_id)
+            self._record_requester(state, next_song)
+            new_token = self._next_play_token(state)
+            state["_starting_playback"] = True
+            after_play = self._make_after_callback(guild_id, new_token, next_song)
 
-                old_msg = state.get("np_message")
-                if old_msg:
+            try:
+                # Lazily resolve saved playlist / deferred webpage URLs into live audio stream URLs
+                if not next_song.url or next_song.url == next_song.webpage_url:
+                    target_query = next_song.webpage_url or next_song.title
+                    info = await self.extract_audio_info(target_query)
+                    if info and info.get("url"):
+                        next_song.url = info["url"]
+                        if not next_song.thumbnail:
+                            next_song.thumbnail = info.get("thumbnail")
+                        if not next_song.duration:
+                            next_song.duration = info.get("duration", 0)
+                        if not getattr(next_song, "uploader", ""):
+                            next_song.uploader = info.get("uploader", "")
+                        state["_card_cache"] = None
+
+                if state.get("_stopping") or state.get("_play_token") != new_token:
+                    return
+
+                vol = state.get("volume", 1.0)
+                ffmpeg_opts = self.get_ffmpeg_options(guild_id)
+                raw_source = discord.FFmpegPCMAudio(next_song.url, **ffmpeg_opts)
+                source = discord.PCMVolumeTransformer(raw_source, volume=vol)
+                state["transformer"] = source
+
+                if vc.ws:
                     try:
-                        await old_msg.delete()
+                        await vc.ws.speak(discord.SpeakingState.voice)
                     except Exception:
                         pass
 
-                try:
-                    card_file = await self.generate_music_card(next_song, guild_id)
-                    msg = await state["channel"].send(file=card_file, view=view)
-                    state["np_message"] = msg
-                except Exception as e:
-                    print(f"[Music] Card render note, using embed fallback: {e}")
+                await self._stop_vc_cleanly(vc, state, invalidate_token=False)
+
+                if state.get("_stopping") or state.get("_play_token") != new_token:
+                    return
+
+                self.reset_track_timer(state)
+                state["_playback_started_at"] = time.time()
+                state["last_played"] = next_song
+                history = state.setdefault("autoplay_history", [])
+                if next_song.title not in history:
+                    history.append(next_song.title)
+                    if len(history) > 50:
+                        history.pop(0)
+
+                if vc and vc.channel:
+                    status_title = f"✦ {next_song.title}"[:48]
+                    asyncio.create_task(self.set_voice_channel_status(vc.channel, status_title))
+
+                vc.play(source, after=after_play)
+                # Only fetch immediately if track has no known duration and queue is empty;
+                # normal tracks pre-fetch ~10-18s before ending inside music_card_updater.
+                if state.get("autoplay") and not state.get("queue") and not int(getattr(next_song, "duration", 0) or 0):
+                    asyncio.create_task(self.ensure_autoplay_queued(guild_id))
+
+                if state["channel"]:
+                    view = MusicControlView(self, guild_id)
+
+                    old_msg = state.get("np_message")
+                    if old_msg:
+                        try:
+                            await old_msg.delete()
+                        except Exception:
+                            pass
+
                     try:
-                        embed = self.create_now_playing_embed(next_song, vol, guild_id)
-                        msg = await state["channel"].send(embed=embed, view=view)
+                        card_file = await self.generate_music_card(next_song, guild_id)
+                        msg = await state["channel"].send(file=card_file, view=view)
                         state["np_message"] = msg
-                    except Exception as e2:
-                        print(f"[Music] Fallback Now Playing send failed: {e2}")
-        except Exception as e:
-            print(f"[Music] Playback error on '{next_song.title}': {e}. Attempting stream refresh...")
-            if not getattr(next_song, "_refreshed", False):
-                next_song._refreshed = True
-                try:
-                    fresh_info = await self.extract_audio_info(next_song.webpage_url or next_song.title)
-                    next_song.url = fresh_info['url']
-                    state["queue"].insert(0, next_song)
-                except Exception as ref_err:
-                    print(f"[Music] Stream refresh failed for '{next_song.title}': {ref_err}")
-            self.play_next(guild_id)
+                    except Exception as e:
+                        print(f"[Music] Card render note, using embed fallback: {e}")
+                        try:
+                            embed = self.create_now_playing_embed(next_song, vol, guild_id)
+                            msg = await state["channel"].send(embed=embed, view=view)
+                            state["np_message"] = msg
+                        except Exception as e2:
+                            print(f"[Music] Fallback Now Playing send failed: {e2}")
+            except Exception as e:
+                print(f"[Music] Playback error on '{next_song.title}': {e}. Attempting stream refresh...")
+                if not getattr(next_song, "_refreshed", False):
+                    next_song._refreshed = True
+                    try:
+                        fresh_info = await self.extract_audio_info(next_song.webpage_url or next_song.title)
+                        next_song.url = fresh_info['url']
+                        state["queue"].insert(0, next_song)
+                    except Exception as ref_err:
+                        print(f"[Music] Stream refresh failed for '{next_song.title}': {ref_err}")
+                self.play_next(guild_id, expected_token=new_token, rapid_fail=True)
+            finally:
+                state["_starting_playback"] = False
 
     # ───────────────────── Slash Commands ─────────────────────
 
@@ -3004,12 +3178,13 @@ class Music(commands.Cog):
                     await asyncio.sleep(0.3)
                 except Exception as e:
                     return None, f"❌ Failed to connect to {channel.mention}: {e or first_err}"
-        elif vc.channel.id != channel.id:
-            try:
-                await asyncio.wait_for(vc.move_to(channel), timeout=10.0)
-                await asyncio.sleep(0.3)
-            except Exception as e:
-                return None, f"❌ Failed to move to {channel.mention}: {e}"
+        elif vc.channel and vc.channel.id != channel.id:
+            return None, self.get_resp(
+                interaction.guild_id,
+                "music_already_other_vc",
+                f"Friday is already connected in {vc.channel.mention}! Please join {vc.channel.mention} or use `/leave` first.",
+                channel=vc.channel.mention
+            )
 
         if bot_member.voice:
             if bot_member.voice.mute:
@@ -3036,7 +3211,13 @@ class Music(commands.Cog):
 
         vc, warn = await self.ensure_voice_connection(interaction)
         if not vc:
-            await reply_box(interaction, warn or "Could not connect to voice channel.", title="CONNECTION FAILED", status="danger")
+            is_busy = bool(warn and "already connected" in warn.lower())
+            await reply_box(
+                interaction,
+                warn or "Could not connect to voice channel.",
+                title="VOICE CHANNEL BUSY" if is_busy else "CONNECTION FAILED",
+                status="warning" if is_busy else "danger"
+            )
             return
 
         if already_in_same:
@@ -3050,14 +3231,18 @@ class Music(commands.Cog):
 
     @app_commands.command(name="leave", description="Make Friday stop playback and leave the voice channel.")
     async def leave(self, interaction: discord.Interaction):
+        if not await self._enforce_control_permission(interaction):
+            return
         await interaction.response.defer()
         vc = interaction.guild.voice_client
         state = self.get_state(interaction.guild.id)
+        self._next_play_token(state)
         state["_stopping"] = True
         state["loop"] = False
         state["queue"].clear()
         state["current"] = None
         state["transformer"] = None
+        state["_rapid_fail_count"] = 0
 
         if vc and vc.is_connected():
             if vc.channel:
@@ -3074,11 +3259,21 @@ class Music(commands.Cog):
         if not interaction.user.voice or not interaction.user.voice.channel:
             await reply_box(interaction, "You must be connected to a voice channel first.", title="VOICE CHANNEL REQUIRED", status="warning", ephemeral=True)
             return
+        vc_cur = interaction.guild.voice_client
+        if vc_cur and (vc_cur.is_playing() or vc_cur.is_paused()):
+            if not await self._enforce_control_permission(interaction):
+                return
 
         await interaction.response.defer()
         vc, warn = await self.ensure_voice_connection(interaction)
         if not vc:
-            await reply_box(interaction, warn or "Could not connect to voice channel.", title="CONNECTION FAILED", status="danger")
+            is_busy = bool(warn and "already connected" in warn.lower())
+            await reply_box(
+                interaction,
+                warn or "Could not connect to voice channel.",
+                title="VOICE CHANNEL BUSY" if is_busy else "CONNECTION FAILED",
+                status="warning" if is_busy else "danger"
+            )
             return
 
         if warn:
@@ -3094,6 +3289,8 @@ class Music(commands.Cog):
             return
 
         if vc.is_playing() or vc.is_paused():
+            state = self.get_state(interaction.guild.id)
+            self._next_play_token(state)
             vc.stop()
 
         try:
@@ -3120,7 +3317,13 @@ class Music(commands.Cog):
 
         vc, warn = await self.ensure_voice_connection(interaction)
         if not vc:
-            await reply_box(interaction, warn or "Could not connect to voice channel.", title="CONNECTION FAILED", status="danger")
+            is_busy = bool(warn and "already connected" in warn.lower())
+            await reply_box(
+                interaction,
+                warn or "Could not connect to voice channel.",
+                title="VOICE CHANNEL BUSY" if is_busy else "CONNECTION FAILED",
+                status="warning" if is_busy else "danger"
+            )
             return
 
         if warn:
@@ -3186,70 +3389,62 @@ class Music(commands.Cog):
             view = QueueItemView(self, interaction.guild.id, song)
             await interaction.followup.send(embed=embed, view=view)
         else:
-            state["current"] = song
-
-            def after_play(err):
-                if state.get("_switching_filter") or state.get("_stopping"):
-                    state["_stopping"] = False
-                    return
-                print(f"[Music Debug] Track '{song.title}' ended. Error: {err}")
-                if err:
-                    if state.get("channel"):
-                        asyncio.run_coroutine_threadsafe(
-                            state["channel"].send(f"⚠️ Audio stream notice: `{err}`"),
-                            self.bot.loop
-                        )
-                self.play_next(interaction.guild.id)
-
-            try:
-                vol = state.get("volume", 1.0)
-                ffmpeg_opts = self.get_ffmpeg_options(interaction.guild.id)
-                raw_source = discord.FFmpegPCMAudio(song.url, **ffmpeg_opts)
-                source = discord.PCMVolumeTransformer(raw_source, volume=vol)
-                state["transformer"] = source
-
-                if vc.ws:
-                    try:
-                        await asyncio.wait_for(vc.ws.speak(discord.SpeakingState.voice), timeout=2.0)
-                    except Exception:
-                        pass
-
-                if vc.is_playing():
-                    try:
-                        vc.stop()
-                    except Exception:
-                        pass
-
-                self.reset_track_timer(state)
-                state["last_played"] = song
-                vc.play(source, after=after_play)
-                if state.get("autoplay") and not state.get("queue") and not int(getattr(song, "duration", 0) or 0):
-                    asyncio.create_task(self.ensure_autoplay_queued(interaction.guild.id))
-
-                if vc and vc.channel:
-                    status_title = f"♪ {song.title}"[:48]
-                    asyncio.create_task(self.set_voice_channel_status(vc.channel, status_title))
-
-                view = MusicControlView(self, interaction.guild.id)
-                old_msg = state.get("np_message")
-                if old_msg:
-                    try:
-                        await asyncio.wait_for(old_msg.delete(), timeout=3.0)
-                    except Exception:
-                        pass
+            async with self._get_play_lock(interaction.guild.id):
+                state["current"] = song
+                self._record_requester(state, song)
+                state["_rapid_fail_count"] = 0
+                new_token = self._next_play_token(state)
+                state["_starting_playback"] = True
+                after_play = self._make_after_callback(interaction.guild.id, new_token, song, notify_err=True)
 
                 try:
-                    card_file = await asyncio.wait_for(self.generate_music_card(song, interaction.guild.id), timeout=10.0)
-                    msg = await interaction.followup.send(file=card_file, view=view)
-                    state["np_message"] = msg
-                except Exception as card_err:
-                    print(f"[Music] Card render fallback in /play: {card_err}")
-                    embed = self.create_now_playing_embed(song, vol, interaction.guild.id)
-                    msg = await interaction.followup.send(embed=embed, view=view)
-                    state["np_message"] = msg
-            except Exception as e:
-                await reply_box(interaction, f"Error initializing audio stream: {e}", title="STREAM ERROR", status="danger")
-                self.play_next(interaction.guild.id)
+                    vol = state.get("volume", 1.0)
+                    ffmpeg_opts = self.get_ffmpeg_options(interaction.guild.id)
+                    raw_source = discord.FFmpegPCMAudio(song.url, **ffmpeg_opts)
+                    source = discord.PCMVolumeTransformer(raw_source, volume=vol)
+                    state["transformer"] = source
+
+                    if vc.ws:
+                        try:
+                            await asyncio.wait_for(vc.ws.speak(discord.SpeakingState.voice), timeout=2.0)
+                        except Exception:
+                            pass
+
+                    await self._stop_vc_cleanly(vc, state, invalidate_token=False)
+
+                    self.reset_track_timer(state)
+                    state["_playback_started_at"] = time.time()
+                    state["last_played"] = song
+                    vc.play(source, after=after_play)
+                    if state.get("autoplay") and not state.get("queue") and not int(getattr(song, "duration", 0) or 0):
+                        asyncio.create_task(self.ensure_autoplay_queued(interaction.guild.id))
+
+                    if vc and vc.channel:
+                        status_title = f"♪ {song.title}"[:48]
+                        asyncio.create_task(self.set_voice_channel_status(vc.channel, status_title))
+
+                    view = MusicControlView(self, interaction.guild.id)
+                    old_msg = state.get("np_message")
+                    if old_msg:
+                        try:
+                            await asyncio.wait_for(old_msg.delete(), timeout=3.0)
+                        except Exception:
+                            pass
+
+                    try:
+                        card_file = await asyncio.wait_for(self.generate_music_card(song, interaction.guild.id), timeout=10.0)
+                        msg = await interaction.followup.send(file=card_file, view=view)
+                        state["np_message"] = msg
+                    except Exception as card_err:
+                        print(f"[Music] Card render fallback in /play: {card_err}")
+                        embed = self.create_now_playing_embed(song, vol, interaction.guild.id)
+                        msg = await interaction.followup.send(embed=embed, view=view)
+                        state["np_message"] = msg
+                except Exception as e:
+                    await reply_box(interaction, f"Error initializing audio stream: {e}", title="STREAM ERROR", status="danger")
+                    self.play_next(interaction.guild.id, expected_token=new_token, rapid_fail=True)
+                finally:
+                    state["_starting_playback"] = False
 
         if spotify_batch:
             asyncio.create_task(self._enqueue_spotify_batch(interaction.guild.id, spotify_batch, interaction.user))
@@ -3283,18 +3478,26 @@ class Music(commands.Cog):
 
     @app_commands.command(name="skip", description="Skip the currently playing song.")
     async def skip(self, interaction: discord.Interaction):
+        if not await self._enforce_control_permission(interaction):
+            return
         vc = interaction.guild.voice_client
         if not vc or not (vc.is_playing() or vc.is_paused()):
             msg = self.get_resp(interaction.guild_id, "music_nothing_playing", "Nothing is currently playing.")
             await reply_box(interaction, msg, title="PLAYBACK", status="warning", ephemeral=True)
             return
 
+        state = self.get_state(interaction.guild.id)
+        state["loop"] = False
+        state["_intentional_skip"] = True
+        state["_rapid_fail_count"] = 0
         asyncio.get_event_loop().run_in_executor(None, vc.stop)
         msg = self.get_resp(interaction.guild_id, "music_skipped", "Skipped current track to the next song in queue.")
         await reply_box(interaction, msg, title="TRACK SKIPPED", status="info")
 
     @app_commands.command(name="shuffle", description="Shuffle all songs in the playback queue.")
     async def shuffle(self, interaction: discord.Interaction):
+        if not await self._enforce_control_permission(interaction):
+            return
         state = self.get_state(interaction.guild.id)
         if len(state["queue"]) < 2:
             await reply_box(interaction, "At least 2 songs are required in queue to shuffle.", title="QUEUE SHUFFLE", status="warning", ephemeral=True)
@@ -3305,6 +3508,8 @@ class Music(commands.Cog):
 
     @app_commands.command(name="pause", description="Pause current music playback.")
     async def pause(self, interaction: discord.Interaction):
+        if not await self._enforce_control_permission(interaction):
+            return
         vc = interaction.guild.voice_client
         if vc and vc.is_playing():
             vc.pause()
@@ -3319,6 +3524,8 @@ class Music(commands.Cog):
 
     @app_commands.command(name="resume", description="Resume paused music playback.")
     async def resume(self, interaction: discord.Interaction):
+        if not await self._enforce_control_permission(interaction):
+            return
         vc = interaction.guild.voice_client
         if vc and vc.is_paused():
             vc.resume()
@@ -3333,6 +3540,8 @@ class Music(commands.Cog):
     @app_commands.command(name="volume", description="Adjust playback volume (1% to 200%).")
     @app_commands.describe(percent="Volume percentage between 1 and 200")
     async def volume_cmd(self, interaction: discord.Interaction, percent: int):
+        if not await self._enforce_control_permission(interaction):
+            return
         if percent < 1 or percent > 200:
             await reply_box(interaction, "Please specify a volume percentage between 1% and 200%.", title="INVALID VOLUME", status="warning", ephemeral=True)
             return
@@ -3420,14 +3629,18 @@ class Music(commands.Cog):
 
     @app_commands.command(name="stop", description="Stop music and clear the queue.")
     async def stop(self, interaction: discord.Interaction):
+        if not await self._enforce_control_permission(interaction):
+            return
         await interaction.response.defer()
         vc = interaction.guild.voice_client
         state = self.get_state(interaction.guild.id)
+        self._next_play_token(state)
         state["_stopping"] = True
         state["loop"] = False
         state["queue"].clear()
         state["current"] = None
         state["transformer"] = None
+        state["_rapid_fail_count"] = 0
 
         if vc and (vc.is_playing() or vc.is_paused()):
             if vc.channel:
@@ -3454,41 +3667,44 @@ class Music(commands.Cog):
         app_commands.Choice(name="⚡ Flat / Pure Raw (No EQ)", value="flat"),
     ])
     async def filter_cmd(self, interaction: discord.Interaction, preset: str):
+        if not await self._enforce_control_permission(interaction):
+            return
         state = self.get_state(interaction.guild.id)
         state["filter"] = preset
         profile = AUDIO_FILTERS.get(preset, AUDIO_FILTERS["studio"])
 
         vc = interaction.guild.voice_client
         if vc and (vc.is_playing() or vc.is_paused()) and state.get("current"):
-            current = state["current"]
-            vol = state.get("volume", 1.0)
+            await interaction.response.defer()
+            async with self._get_play_lock(interaction.guild.id):
+                current = state["current"]
+                vol = state.get("volume", 1.0)
 
-            elapsed = int(self.get_elapsed_seconds(state, current.duration or 0))
-            ss_pos = max(0, elapsed - 1)
+                elapsed = int(self.get_elapsed_seconds(state, current.duration or 0))
+                ss_pos = max(0, elapsed - 1)
 
-            state["_switching_filter"] = True
-            vc.stop()
-            state["_switching_filter"] = False
-
-            ffmpeg_opts = self.get_ffmpeg_options(interaction.guild.id, seek_seconds=ss_pos)
-            raw_source = discord.FFmpegPCMAudio(current.url, **ffmpeg_opts)
-            source = discord.PCMVolumeTransformer(raw_source, volume=vol)
-            state["transformer"] = source
-
-            if vc.ws:
+                state["_switching_filter"] = True
                 try:
-                    asyncio.run_coroutine_threadsafe(vc.ws.speak(discord.SpeakingState.voice), self.bot.loop)
-                except Exception:
-                    pass
+                    new_token = self._next_play_token(state)
+                    await self._stop_vc_cleanly(vc, state, invalidate_token=False)
 
-            def after_play(err):
-                if state.get("_switching_filter") or state.get("_stopping"):
-                    state["_stopping"] = False
-                    return
-                self.play_next(interaction.guild.id)
+                    ffmpeg_opts = self.get_ffmpeg_options(interaction.guild.id, seek_seconds=ss_pos)
+                    raw_source = discord.FFmpegPCMAudio(current.url, **ffmpeg_opts)
+                    source = discord.PCMVolumeTransformer(raw_source, volume=vol)
+                    state["transformer"] = source
 
-            self.reset_track_timer(state, seek_seconds=ss_pos)
-            vc.play(source, after=after_play)
+                    if vc.ws:
+                        try:
+                            asyncio.run_coroutine_threadsafe(vc.ws.speak(discord.SpeakingState.voice), self.bot.loop)
+                        except Exception:
+                            pass
+
+                    after_play = self._make_after_callback(interaction.guild.id, new_token, current)
+                    self.reset_track_timer(state, seek_seconds=ss_pos)
+                    state["_playback_started_at"] = time.time()
+                    vc.play(source, after=after_play)
+                finally:
+                    state["_switching_filter"] = False
 
             await self.refresh_now_playing_card(interaction.guild.id)
 
@@ -3509,6 +3725,8 @@ class Music(commands.Cog):
 
     @app_commands.command(name="autoplay", description="Toggle intelligent music autoplay matching current track mood & language.")
     async def autoplay_cmd(self, interaction: discord.Interaction):
+        if not await self._enforce_control_permission(interaction):
+            return
         state = self.get_state(interaction.guild_id)
         new_status = not state.get("autoplay", False)
         state["autoplay"] = new_status
