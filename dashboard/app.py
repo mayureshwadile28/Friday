@@ -1993,15 +1993,17 @@ def clear_reaction_roles_draft_endpoint(gid):
 def get_prefix_settings(gid):
     gid_str = str(gid)
     prefix = getattr(db, "custom_prefixes", {}).get(gid_str, "!")
+    music_prefix = getattr(db, "music_prefixes", {}).get(gid_str, "")
     cmd_chan = getattr(db, "bot_command_channels", {}).get(gid_str, "")
     wl = getattr(db, "prefix_whitelist", {}).get(gid_str, {
         "roles": [],
         "members": [],
-        "commands": {"purge": True, "lock": True, "unlock": True, "ban": True, "tm": True, "economy": True, "tts": True}
+        "commands": {"purge": True, "lock": True, "unlock": True, "ban": True, "tm": True, "economy": True, "tts": True, "music": True}
     })
     return jsonify({
         "success": True,
         "prefix": prefix,
+        "music_prefix": music_prefix,
         "command_channel": cmd_chan,
         "whitelist": wl
     })
@@ -2017,9 +2019,20 @@ def save_prefix_settings(gid):
     if not new_prefix:
         new_prefix = "!"
 
+    music_prefix = str(body.get("music_prefix") or "").strip()
+    if len(music_prefix) > 5:
+        return jsonify({"success": False, "error": "Music prefix cannot be longer than 5 characters."})
+
     if not hasattr(db, "custom_prefixes") or not isinstance(db.custom_prefixes, dict):
         db.custom_prefixes = {}
     db.custom_prefixes[gid_str] = new_prefix
+
+    if not hasattr(db, "music_prefixes") or not isinstance(db.music_prefixes, dict):
+        db.music_prefixes = {}
+    if music_prefix:
+        db.music_prefixes[gid_str] = music_prefix
+    else:
+        db.music_prefixes.pop(gid_str, None)
 
     # Save dedicated member command channel
     if "command_channel" in body:
@@ -2045,13 +2058,15 @@ def save_prefix_settings(gid):
             "ban": bool(wl_data.get("commands", {}).get("ban", True)),
             "tm": bool(wl_data.get("commands", {}).get("tm", True)),
             "economy": bool(wl_data.get("commands", {}).get("economy", True)),
-            "tts": bool(wl_data.get("commands", {}).get("tts", True))
+            "tts": bool(wl_data.get("commands", {}).get("tts", True)),
+            "music": bool(wl_data.get("commands", {}).get("music", True))
         }
     }
     db.save_data()
     return jsonify({
         "success": True,
         "prefix": new_prefix,
+        "music_prefix": getattr(db, "music_prefixes", {}).get(gid_str, ""),
         "command_channel": getattr(db, "bot_command_channels", {}).get(gid_str, ""),
         "whitelist": db.prefix_whitelist[gid_str]
     })

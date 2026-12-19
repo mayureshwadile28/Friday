@@ -6453,6 +6453,15 @@ function setupEventListeners() {
         });
     }
 
+    const syncPrefixPreviews = () => {
+        const mainP = (document.getElementById('customPrefixInput')?.value || '!').trim() || '!';
+        const musicP = (document.getElementById('musicPrefixInput')?.value || '').trim() || mainP;
+        document.querySelectorAll('.prefixRefDisplay').forEach(el => el.textContent = mainP);
+        document.querySelectorAll('.musicPrefixRefDisplay').forEach(el => el.textContent = musicP);
+    };
+    document.getElementById('customPrefixInput')?.addEventListener('input', syncPrefixPreviews);
+    document.getElementById('musicPrefixInput')?.addEventListener('input', syncPrefixPreviews);
+
     const addPrefixRoleBtn = document.getElementById('addPrefixRoleBtn');
     if (addPrefixRoleBtn) {
         addPrefixRoleBtn.addEventListener('click', () => {
@@ -25834,15 +25843,20 @@ window.loadPrefixSettings = async function() {
         const res = await resp.json();
         if (res.success) {
             const prefix = res.prefix || '!';
+            const musicPrefix = res.music_prefix || '';
             const pInput = document.getElementById('customPrefixInput');
             if (pInput) pInput.value = prefix;
+            const mInput = document.getElementById('musicPrefixInput');
+            if (mInput) mInput.value = musicPrefix;
             document.querySelectorAll('.prefixRefDisplay').forEach(el => el.textContent = prefix);
+            document.querySelectorAll('.musicPrefixRefDisplay').forEach(el => el.textContent = musicPrefix || prefix);
 
             const wl = res.whitelist || {};
             prefixWhitelistedRoles = Array.isArray(wl.roles) ? wl.roles.map(String) : [];
             prefixWhitelistedMembers = Array.isArray(wl.members) ? wl.members.map(String) : [];
 
             const cmds = wl.commands || {};
+            if (document.getElementById('prefixCmd_music')) document.getElementById('prefixCmd_music').checked = cmds.music !== false;
             if (document.getElementById('prefixCmd_economy')) document.getElementById('prefixCmd_economy').checked = cmds.economy !== false;
             if (document.getElementById('prefixCmd_tts')) document.getElementById('prefixCmd_tts').checked = cmds.tts !== false;
             if (document.getElementById('prefixCmd_purge')) document.getElementById('prefixCmd_purge').checked = cmds.purge !== false;
@@ -25890,10 +25904,17 @@ window.savePrefixSettings = async function() {
         return showToast('⚠️ Prefix cannot be longer than 5 characters!');
     }
 
+    const mInput = document.getElementById('musicPrefixInput');
+    const music_prefix = mInput ? mInput.value.trim() : '';
+    if (music_prefix.length > 5) {
+        return showToast('⚠️ Music prefix cannot be longer than 5 characters!');
+    }
+
     const chanSelect = document.getElementById('memberCommandsChannelSelect');
     const command_channel = chanSelect ? chanSelect.value.trim() : '';
 
     const commands = {
+        music: document.getElementById('prefixCmd_music') ? document.getElementById('prefixCmd_music').checked : true,
         economy: document.getElementById('prefixCmd_economy') ? document.getElementById('prefixCmd_economy').checked : true,
         tts: document.getElementById('prefixCmd_tts') ? document.getElementById('prefixCmd_tts').checked : true,
         purge: document.getElementById('prefixCmd_purge') ? document.getElementById('prefixCmd_purge').checked : true,
@@ -25905,6 +25926,7 @@ window.savePrefixSettings = async function() {
 
     const payload = {
         prefix,
+        music_prefix,
         command_channel,
         whitelist: {
             roles: prefixWhitelistedRoles,
@@ -25923,6 +25945,7 @@ window.savePrefixSettings = async function() {
         if (res.success) {
             showToast('✅ Staff prefix & whitelist settings saved successfully!');
             document.querySelectorAll('.prefixRefDisplay').forEach(el => el.textContent = prefix);
+            document.querySelectorAll('.musicPrefixRefDisplay').forEach(el => el.textContent = music_prefix || prefix);
         } else {
             showToast('❌ Failed to save prefix settings: ' + (res.error || 'Unknown error'));
         }

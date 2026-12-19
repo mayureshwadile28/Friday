@@ -96,6 +96,8 @@ class Database:
         self.locked_channels = lc if isinstance(lc, dict) else {}
         cp = self.data.get("custom_prefixes")
         self.custom_prefixes = cp if isinstance(cp, dict) else {}
+        mp = self.data.get("music_prefixes")
+        self.music_prefixes = mp if isinstance(mp, dict) else {}
         pw = self.data.get("prefix_whitelist")
         self.prefix_whitelist = pw if isinstance(pw, dict) else {}
         srr = self.data.get("saved_reaction_roles")
@@ -185,6 +187,7 @@ class Database:
                 "booster_backgrounds": {},
                 "locked_channels": {},
                 "custom_prefixes": {},
+                "music_prefixes": {},
                 "prefix_whitelist": {},
                 "saved_reaction_roles": {},
                 "bot_command_channels": {},

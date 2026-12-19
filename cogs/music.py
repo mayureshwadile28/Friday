@@ -1621,10 +1621,8 @@ class Music(commands.Cog):
         if req and not getattr(req, "bot", False) and getattr(req, "id", None):
             state["session_requester_id"] = req.id
 
-    def can_control_player(self, guild_id: int, interaction: discord.Interaction, extra_owner_id: Optional[int] = None) -> tuple[bool, str]:
+    def can_control_member(self, guild_id: int, guild: Optional[discord.Guild], user: discord.abc.User, extra_owner_id: Optional[int] = None) -> tuple[bool, str]:
         """Allow only the track/session requester, Server Administrators, or the Server Owner."""
-        user = interaction.user
-        guild = interaction.guild
         if guild and guild.owner_id == user.id:
             return True, ""
         perms = getattr(user, "guild_permissions", None)
@@ -1659,6 +1657,19 @@ class Music(commands.Cog):
 
         owner_mention = f"<@{owner_id}>"
         return False, f"Only {owner_mention}, a **Server Administrator**, or the **Server Owner** can use these music controls."
+
+    def can_control_player(self, guild_id: int, interaction: discord.Interaction, extra_owner_id: Optional[int] = None) -> tuple[bool, str]:
+        return self.can_control_member(guild_id, interaction.guild, interaction.user, extra_owner_id=extra_owner_id)
+
+    @staticmethod
+    def get_music_prefix(guild_id: int) -> str:
+        """Resolve configured per-guild custom music prefix (falls back to main server prefix, then '!')."""
+        gid = str(guild_id)
+        mp = getattr(db, "music_prefixes", {}).get(gid, "")
+        if isinstance(mp, str) and mp.strip():
+            return mp.strip()
+        cp = getattr(db, "custom_prefixes", {}).get(gid, "!")
+        return cp.strip() if isinstance(cp, str) and cp.strip() else "!"
 
     async def _enforce_control_permission(self, interaction: discord.Interaction) -> bool:
         gid = interaction.guild_id
@@ -3302,14 +3313,14 @@ class Music(commands.Cog):
 
     # ───────────────────── Slash Commands ─────────────────────
 
-    async def ensure_voice_connection(self, interaction: discord.Interaction) -> tuple:
-        user_voice = interaction.user.voice
+    async def _ensure_vc_for_member(self, guild: discord.Guild, member: discord.Member) -> tuple:
+        user_voice = getattr(member, "voice", None)
         if not user_voice or not user_voice.channel:
-            msg = self.get_resp(interaction.guild_id, "music_not_in_vc", "❌ You must be connected to a voice channel first!")
+            msg = self.get_resp(guild.id, "music_not_in_vc", "❌ You must be connected to a voice channel first!")
             return None, msg
 
         channel = user_voice.channel
-        bot_member = interaction.guild.me
+        bot_member = guild.me
         perms = channel.permissions_for(bot_member)
 
         if not perms.connect:
@@ -3319,7 +3330,7 @@ class Music(commands.Cog):
         if not perms.speak:
             warning = f"⚠️ **Permission Notice**: Friday lacks the **Speak** permission in {channel.mention}! Please grant Friday's role the **Speak** permission in this channel's settings so members can hear music."
 
-        vc = interaction.guild.voice_client
+        vc = guild.voice_client
 
         if vc and not vc.is_connected():
             try:
@@ -3337,7 +3348,7 @@ class Music(commands.Cog):
                 await asyncio.sleep(0.3)
             except Exception as first_err:
                 try:
-                    await interaction.guild.change_voice_state(channel=None)
+                    await guild.change_voice_state(channel=None)
                     await asyncio.sleep(0.5)
                     vc = await asyncio.wait_for(
                         channel.connect(timeout=12.0, reconnect=False, self_deaf=False),
@@ -3348,7 +3359,7 @@ class Music(commands.Cog):
                     return None, f"❌ Failed to connect to {channel.mention}: {e or first_err}"
         elif vc.channel and vc.channel.id != channel.id:
             return None, self.get_resp(
-                interaction.guild_id,
+                guild.id,
                 "music_already_other_vc",
                 f"Friday is already connected in {vc.channel.mention}! Please join {vc.channel.mention} or use `/leave` first.",
                 channel=vc.channel.mention
@@ -3363,6 +3374,9 @@ class Music(commands.Cog):
                 warning = f"{warning}\n{suppress_warn}" if warning else suppress_warn
 
         return vc, warning
+
+    async def ensure_voice_connection(self, interaction: discord.Interaction) -> tuple:
+        return await self._ensure_vc_for_member(interaction.guild, interaction.user)
 
     @app_commands.command(name="join", description="Make Friday join your current voice channel.")
     async def join(self, interaction: discord.Interaction):
@@ -3470,52 +3484,42 @@ class Music(commands.Cog):
         except Exception as e:
             await reply_box(interaction, f"Sound test streaming error: {e}", title="SOUNDTEST ERROR", status="danger")
 
-    @app_commands.command(name="play", description="Play a song in VC with live search autocomplete.")
-    @app_commands.describe(music="Name of the song, artist, or URL to play")
-    async def play(self, interaction: discord.Interaction, music: str):
-        if not interaction.user.voice or not interaction.user.voice.channel:
-            msg = self.get_resp(interaction.guild_id, "music_not_in_vc", "You must join a voice channel first.")
-            await reply_box(interaction, msg, title="VOICE CHANNEL REQUIRED", status="warning", ephemeral=True)
-            return
-
+    async def _execute_play_core(self, guild: discord.Guild, channel, member: discord.Member, music: str, send_fn):
+        """Shared playback/queue pipeline for both `/play` and custom `<prefix>p` commands."""
         music = music.strip()
         if not music or len(music) > MAX_QUERY_LENGTH:
-            await reply_box(
-                interaction,
-                f"Please enter a song name or public URL under {MAX_QUERY_LENGTH} characters.",
-                title="INVALID QUERY",
-                status="warning",
-                ephemeral=True
+            return await send_fn(
+                embed=make_box_embed(
+                    title="INVALID QUERY",
+                    description=f"Please enter a song name or public URL under {MAX_QUERY_LENGTH} characters.",
+                    status="warning"
+                )
             )
-            return
         if music.startswith(("http://", "https://")):
             ok_u, err_u = is_safe_public_url(music)
             if not ok_u:
-                await reply_box(interaction, err_u, title="BLOCKED URL", status="danger", ephemeral=True)
-                return
+                return await send_fn(embed=make_box_embed(title="BLOCKED URL", description=err_u, status="danger"))
 
-        await interaction.response.defer()
-
-        vc, warn = await self.ensure_voice_connection(interaction)
+        vc, warn = await self._ensure_vc_for_member(guild, member)
         if not vc:
             is_busy = bool(warn and "already connected" in warn.lower())
-            await reply_box(
-                interaction,
-                warn or "Could not connect to voice channel.",
-                title="VOICE CHANNEL BUSY" if is_busy else "CONNECTION FAILED",
-                status="warning" if is_busy else "danger"
+            return await send_fn(
+                embed=make_box_embed(
+                    title="VOICE CHANNEL BUSY" if is_busy else "CONNECTION FAILED",
+                    description=warn or "Could not connect to voice channel.",
+                    status="warning" if is_busy else "danger"
+                )
             )
-            return
 
         if warn:
             try:
-                if interaction.channel:
-                    await interaction.channel.send(warn)
+                if channel:
+                    await channel.send(warn)
             except Exception as warn_err:
                 print(f"[Music] Notice send warning: {warn_err}")
 
-        state = self.get_state(interaction.guild.id)
-        state["channel"] = interaction.channel
+        state = self.get_state(guild.id)
+        state["channel"] = channel
         state["_stopping"] = False
         if not vc.is_playing() and not vc.is_paused() and not state.get("queue"):
             state["loop"] = False
@@ -3528,7 +3532,7 @@ class Music(commands.Cog):
                     tracks = sp_res["tracks"]
                     coll_title = sp_res.get("title", "Spotify Collection")
                     coll_type = sp_res.get("type", "playlist").title()
-                    await interaction.followup.send(f"📑 Loading **{len(tracks)} tracks** from Spotify {coll_type}: **{coll_title}**...")
+                    await send_fn(content=f"📑 Loading **{len(tracks)} tracks** from Spotify {coll_type}: **{coll_title}**...")
                     music = tracks[0]["search_query"]
                     if len(tracks) > 1:
                         spotify_batch = tracks[1:]
@@ -3538,20 +3542,20 @@ class Music(commands.Cog):
         try:
             song_info = await self.extract_audio_info(music)
         except Exception as e:
-            await reply_box(
-                interaction,
-                f"Could not retrieve audio for **{music}**.\n\n`{e}`",
-                title="AUDIO RETRIEVAL FAILED",
-                status="danger"
+            return await send_fn(
+                embed=make_box_embed(
+                    title="AUDIO RETRIEVAL FAILED",
+                    description=f"Could not retrieve audio for **{music}**.\n\n`{e}`",
+                    status="danger"
+                )
             )
-            return
 
         song = Song(
             title=song_info['title'],
             url=song_info['url'],
             webpage_url=song_info['webpage_url'],
             duration=song_info['duration'],
-            requester=interaction.user,
+            requester=member,
             thumbnail=song_info.get('thumbnail'),
             uploader=song_info.get('uploader', '')
         )
@@ -3560,31 +3564,31 @@ class Music(commands.Cog):
             try:
                 pos = self.enqueue_user_song(state, song)
             except ValueError as q_err:
-                return await reply_box(interaction, str(q_err), title="QUEUE FULL", status="warning", ephemeral=True)
+                return await send_fn(embed=make_box_embed(title="QUEUE FULL", description=str(q_err), status="warning"))
             mins, secs = divmod(song.duration or 0, 60)
             embed = discord.Embed(
                 title="◈  ADDED TO QUEUE",
-                description=f"• **[{song.title}]({song.webpage_url})**\n• ◈ **Position:** `#{pos}`  •  ◷ **Duration:** `{mins:02d}m {secs:02d}s`\n• ◈ **Requested by:** {interaction.user.mention}",
+                description=f"• **[{song.title}]({song.webpage_url})**\n• ◈ **Position:** `#{pos}`  •  ◷ **Duration:** `{mins:02d}m {secs:02d}s`\n• ◈ **Requested by:** {member.mention}",
                 color=discord.Color.from_rgb(139, 92, 246)
             )
             if song.thumbnail:
                 embed.set_thumbnail(url=song.thumbnail)
             embed.set_footer(text=f"Queue length: {pos} tracks • Friday High-Fidelity Audio")
-            view = QueueItemView(self, interaction.guild.id, song)
-            await interaction.followup.send(embed=embed, view=view)
+            view = QueueItemView(self, guild.id, song)
+            await send_fn(embed=embed, view=view)
         else:
-            async with self._get_play_lock(interaction.guild.id):
+            async with self._get_play_lock(guild.id):
                 state["current"] = song
                 self._record_requester(state, song)
                 state["_rapid_fail_count"] = 0
                 state["_intentional_skip"] = False
                 new_token = self._next_play_token(state)
                 state["_starting_playback"] = True
-                after_play = self._make_after_callback(interaction.guild.id, new_token, song, notify_err=True)
+                after_play = self._make_after_callback(guild.id, new_token, song, notify_err=True)
 
                 try:
                     vol = state.get("volume", 1.0)
-                    source = self._create_audio_source(interaction.guild.id, song)
+                    source = self._create_audio_source(guild.id, song)
                     state["transformer"] = source
 
                     if vc.ws:
@@ -3600,13 +3604,13 @@ class Music(commands.Cog):
                     state["last_played"] = song
                     vc.play(source, after=after_play)
                     if state.get("autoplay") and not state.get("queue") and not int(getattr(song, "duration", 0) or 0):
-                        asyncio.create_task(self.ensure_autoplay_queued(interaction.guild.id))
+                        asyncio.create_task(self.ensure_autoplay_queued(guild.id))
 
                     if vc and vc.channel:
                         status_title = f"♪ {song.title}"[:48]
                         asyncio.create_task(self.set_voice_channel_status(vc.channel, status_title))
 
-                    view = MusicControlView(self, interaction.guild.id)
+                    view = MusicControlView(self, guild.id)
                     old_msg = state.get("np_message")
                     if old_msg:
                         try:
@@ -3615,22 +3619,216 @@ class Music(commands.Cog):
                             pass
 
                     try:
-                        card_file = await asyncio.wait_for(self.generate_music_card(song, interaction.guild.id), timeout=10.0)
-                        msg = await interaction.followup.send(file=card_file, view=view)
+                        card_file = await asyncio.wait_for(self.generate_music_card(song, guild.id), timeout=10.0)
+                        msg = await send_fn(file=card_file, view=view)
                         state["np_message"] = msg
                     except Exception as card_err:
-                        print(f"[Music] Card render fallback in /play: {card_err}")
-                        embed = self.create_now_playing_embed(song, vol, interaction.guild.id)
-                        msg = await interaction.followup.send(embed=embed, view=view)
+                        print(f"[Music] Card render fallback in play: {card_err}")
+                        embed = self.create_now_playing_embed(song, vol, guild.id)
+                        msg = await send_fn(embed=embed, view=view)
                         state["np_message"] = msg
                 except Exception as e:
-                    await reply_box(interaction, f"Error initializing audio stream: {e}", title="STREAM ERROR", status="danger")
-                    self.play_next(interaction.guild.id, expected_token=new_token, rapid_fail=True)
+                    await send_fn(
+                        embed=make_box_embed(title="STREAM ERROR", description=f"Error initializing audio stream: {e}", status="danger")
+                    )
+                    self.play_next(guild.id, expected_token=new_token, rapid_fail=True)
                 finally:
                     state["_starting_playback"] = False
 
         if spotify_batch:
-            asyncio.create_task(self._enqueue_spotify_batch(interaction.guild.id, spotify_batch, interaction.user))
+            asyncio.create_task(self._enqueue_spotify_batch(guild.id, spotify_batch, member))
+
+    @app_commands.command(name="play", description="Play a song in VC with live search autocomplete.")
+    @app_commands.describe(music="Name of the song, artist, or URL to play")
+    async def play(self, interaction: discord.Interaction, music: str):
+        if not interaction.user.voice or not interaction.user.voice.channel:
+            msg = self.get_resp(interaction.guild_id, "music_not_in_vc", "You must join a voice channel first.")
+            await reply_box(interaction, msg, title="VOICE CHANNEL REQUIRED", status="warning", ephemeral=True)
+            return
+
+        music_clean = music.strip()
+        if not music_clean or len(music_clean) > MAX_QUERY_LENGTH:
+            await reply_box(
+                interaction,
+                f"Please enter a song name or public URL under {MAX_QUERY_LENGTH} characters.",
+                title="INVALID QUERY",
+                status="warning",
+                ephemeral=True
+            )
+            return
+        if music_clean.startswith(("http://", "https://")):
+            ok_u, err_u = is_safe_public_url(music_clean)
+            if not ok_u:
+                await reply_box(interaction, err_u, title="BLOCKED URL", status="danger", ephemeral=True)
+                return
+
+        await interaction.response.defer()
+
+        async def _send_slash(**kwargs):
+            return await interaction.followup.send(**kwargs)
+
+        await self._execute_play_core(interaction.guild, interaction.channel, interaction.user, music_clean, _send_slash)
+
+    @commands.Cog.listener("on_message")
+    async def on_music_prefix_message(self, message: discord.Message):
+        """Handle customizable music prefix commands (compulsory `p`, e.g. `.p <song>`)."""
+        if message.author.bot or not message.guild or not message.content:
+            return
+
+        gid = str(message.guild.id)
+        wl = getattr(db, "prefix_whitelist", {}).get(gid, {})
+        if wl.get("commands", {}).get("music", True) is False:
+            return
+
+        music_prefix = self.get_music_prefix(message.guild.id)
+        raw = message.content.strip()
+        if not raw.startswith(music_prefix):
+            return
+
+        rest = raw[len(music_prefix):].lstrip()
+        if not rest:
+            return
+
+        parts = rest.split(None, 1)
+        cmd_name = parts[0].lower()
+        arg = parts[1].strip() if len(parts) > 1 else ""
+
+        if cmd_name not in ("p", "play", "skip", "sk", "stop", "pause", "resume", "queue", "q", "join", "leave", "dc", "autoplay", "ap", "loop", "vol", "volume"):
+            return
+
+        async def _send_prefix(**kwargs):
+            return await message.reply(mention_author=False, **kwargs)
+
+        if cmd_name in ("p", "play"):
+            if not arg:
+                await _send_prefix(
+                    embed=make_box_embed(
+                        title="MUSIC PREFIX USAGE",
+                        description=f"Use `{music_prefix}p <song name or URL>` to play or queue music.",
+                        status="info"
+                    )
+                )
+                return
+            if not getattr(message.author, "voice", None) or not message.author.voice.channel:
+                msg = self.get_resp(message.guild.id, "music_not_in_vc", "You must join a voice channel first.")
+                await _send_prefix(embed=make_box_embed(title="VOICE CHANNEL REQUIRED", description=msg, status="warning"))
+                return
+            async with message.channel.typing():
+                await self._execute_play_core(message.guild, message.channel, message.author, arg, _send_prefix)
+            return
+
+        if cmd_name == "join":
+            vc, warn = await self._ensure_vc_for_member(message.guild, message.author)
+            if not vc:
+                is_busy = bool(warn and "already connected" in warn.lower())
+                await _send_prefix(embed=make_box_embed(title="VOICE CHANNEL BUSY" if is_busy else "CONNECTION FAILED", description=warn or "Could not connect.", status="warning" if is_busy else "danger"))
+            else:
+                msg = self.get_resp(message.guild.id, "music_connected", "Connected to **{channel}**. Ready to stream high-fidelity audio.", channel=vc.channel.name)
+                if warn:
+                    msg = f"{msg}\n\n{warn}"
+                await _send_prefix(embed=make_box_embed(title="VOICE CONNECTED", description=msg, status="success"))
+            return
+
+        if cmd_name in ("queue", "q"):
+            state = self.get_state(message.guild.id)
+            current = state.get("current")
+            queue = state.get("queue", [])
+            if not current and not queue:
+                msg = self.get_resp(message.guild.id, "music_queue_empty", "The playback queue is currently empty.")
+                await _send_prefix(embed=make_box_embed(title="QUEUE EMPTY", description=msg, status="info"))
+                return
+            lines = []
+            if current:
+                lines.append(f"**Now Playing:** [{current.title}]({current.webpage_url})")
+            for idx, s in enumerate(queue[:10], start=1):
+                mins, secs = divmod(s.duration or 0, 60)
+                lines.append(f"`{idx}.` **[{s.title}]({s.webpage_url})** (`{mins:02d}:{secs:02d}`)")
+            if len(queue) > 10:
+                lines.append(f"*... and {len(queue) - 10} more songs*")
+            await _send_prefix(embed=make_box_embed(title="PLAYBACK QUEUE", description="\n".join(lines), status="audio"))
+            return
+
+        allowed, reason = self.can_control_member(message.guild.id, message.guild, message.author)
+        if not allowed:
+            await _send_prefix(embed=make_box_embed(title="CONTROL RESTRICTED", description=reason, status="warning"))
+            return
+
+        state = self.get_state(message.guild.id)
+        vc = message.guild.voice_client
+
+        if cmd_name in ("skip", "sk"):
+            if not vc or not (vc.is_playing() or vc.is_paused()):
+                await _send_prefix(embed=make_box_embed(title="PLAYBACK", description="Nothing is currently playing.", status="warning"))
+                return
+            state["loop"] = False
+            state["_intentional_skip"] = True
+            state["_rapid_fail_count"] = 0
+            asyncio.get_event_loop().run_in_executor(None, vc.stop)
+            await _send_prefix(embed=make_box_embed(title="TRACK SKIPPED", description="Skipped current track.", status="info"))
+        elif cmd_name == "stop":
+            self._next_play_token(state)
+            state["_stopping"] = True
+            self._reset_guild_playback_state(state, clear_queue=True, clear_session=True)
+            self._cancel_idle_timer(message.guild.id)
+            if vc and (vc.is_playing() or vc.is_paused()):
+                if vc.channel:
+                    await self.clear_voice_channel_status(vc.channel)
+                asyncio.get_event_loop().run_in_executor(None, vc.stop)
+            await _send_prefix(embed=make_box_embed(title="PLAYBACK STOPPED", description="Playback stopped and queue cleared.", status="danger"))
+        elif cmd_name == "pause":
+            if vc and vc.is_playing():
+                vc.pause()
+                self.mark_paused(state)
+                await self.refresh_now_playing_card(message.guild.id, view=MusicControlView(self, message.guild.id))
+                await _send_prefix(embed=make_box_embed(title="PLAYBACK PAUSED", description="Music playback paused.", status="info"))
+            else:
+                await _send_prefix(embed=make_box_embed(title="PLAYBACK", description="No active track is currently playing.", status="warning"))
+        elif cmd_name == "resume":
+            if vc and vc.is_paused():
+                vc.resume()
+                self.mark_resumed(state)
+                await self.refresh_now_playing_card(message.guild.id, view=MusicControlView(self, message.guild.id))
+                await _send_prefix(embed=make_box_embed(title="PLAYBACK RESUMED", description="Music playback resumed.", status="success"))
+            else:
+                await _send_prefix(embed=make_box_embed(title="PLAYBACK", description="Music is not currently paused.", status="warning"))
+        elif cmd_name in ("leave", "dc"):
+            self._next_play_token(state)
+            state["_stopping"] = True
+            self._reset_guild_playback_state(state, clear_queue=True, clear_session=True)
+            self._cancel_idle_timer(message.guild.id)
+            if vc and vc.is_connected():
+                if vc.channel:
+                    await self.clear_voice_channel_status(vc.channel)
+                await vc.disconnect()
+                await _send_prefix(embed=make_box_embed(title="VOICE DISCONNECTED", description="Disconnected from voice channel.", status="info"))
+            else:
+                await _send_prefix(embed=make_box_embed(title="NOT CONNECTED", description="Friday is not connected to any voice channel.", status="warning"))
+        elif cmd_name in ("autoplay", "ap"):
+            new_status = not state.get("autoplay", False)
+            state["autoplay"] = new_status
+            if not new_status:
+                state["queue"] = [s for s in state.get("queue", []) if not getattr(s, "is_autoplay", False)]
+            await self.refresh_now_playing_card(message.guild.id, view=MusicControlView(self, message.guild.id))
+            await _send_prefix(embed=make_box_embed(title=f"AUTOPLAY {'ENABLED' if new_status else 'DISABLED'}", description=f"Autoplay is now **{'ON' if new_status else 'OFF'}**.", status="audio"))
+        elif cmd_name == "loop":
+            new_loop = not state.get("loop", False)
+            state["loop"] = new_loop
+            await self.refresh_now_playing_card(message.guild.id, view=MusicControlView(self, message.guild.id))
+            await _send_prefix(embed=make_box_embed(title="LOOP MODE", description=f"Loop is now **{'ON' if new_loop else 'OFF'}**.", status="audio"))
+        elif cmd_name in ("vol", "volume"):
+            try:
+                pct = int(arg)
+                if pct < 1 or pct > 200:
+                    raise ValueError
+            except ValueError:
+                await _send_prefix(embed=make_box_embed(title="INVALID VOLUME", description=f"Usage: `{music_prefix}vol <1-200>`", status="warning"))
+                return
+            new_vol = round(pct / 100.0, 2)
+            state["volume"] = new_vol
+            if state.get("transformer"):
+                state["transformer"].volume = new_vol
+            await self.refresh_now_playing_card(message.guild.id)
+            await _send_prefix(embed=make_box_embed(title="VOLUME ADJUSTED", description=f"Master volume set to **{pct}%**.", status="info"))
 
     async def _enqueue_spotify_batch(self, guild_id: int, tracks: list, requester: discord.Member):
         state = self.get_state(guild_id)
