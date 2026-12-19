@@ -104,6 +104,8 @@ class Database:
         self.saved_reaction_roles = srr if isinstance(srr, dict) else {}
         bcc = self.data.get("bot_command_channels")
         self.bot_command_channels = bcc if isinstance(bcc, dict) else {}
+        mcc = self.data.get("music_command_channels")
+        self.music_command_channels = mcc if isinstance(mcc, dict) else {}
         ccfg = self.data.get("court_config")
         self.court_config = ccfg if isinstance(ccfg, dict) else {}
         ccas = self.data.get("court_cases")
@@ -191,6 +193,7 @@ class Database:
                 "prefix_whitelist": {},
                 "saved_reaction_roles": {},
                 "bot_command_channels": {},
+                "music_command_channels": {},
                 "court_config": {},
                 "court_cases": {},
                 "court_records": {},

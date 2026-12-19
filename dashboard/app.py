@@ -1995,6 +1995,7 @@ def get_prefix_settings(gid):
     prefix = getattr(db, "custom_prefixes", {}).get(gid_str, "!")
     music_prefix = getattr(db, "music_prefixes", {}).get(gid_str, "")
     cmd_chan = getattr(db, "bot_command_channels", {}).get(gid_str, "")
+    music_chans = [str(c) for c in getattr(db, "music_command_channels", {}).get(gid_str, []) if str(c).isdigit()]
     wl = getattr(db, "prefix_whitelist", {}).get(gid_str, {
         "roles": [],
         "members": [],
@@ -2005,6 +2006,7 @@ def get_prefix_settings(gid):
         "prefix": prefix,
         "music_prefix": music_prefix,
         "command_channel": cmd_chan,
+        "music_command_channels": music_chans,
         "whitelist": wl
     })
 
@@ -2044,6 +2046,22 @@ def save_prefix_settings(gid):
         else:
             db.bot_command_channels.pop(gid_str, None)
 
+    # Save extra allowed music prefix command channels (VC chats + command channel always allowed)
+    if "music_command_channels" in body:
+        if not hasattr(db, "music_command_channels") or not isinstance(db.music_command_channels, dict):
+            db.music_command_channels = {}
+        raw_mcc = body.get("music_command_channels") or []
+        seen_mcc = []
+        if isinstance(raw_mcc, list):
+            for cid in raw_mcc:
+                cid_s = str(cid).strip()
+                if cid_s.isdigit() and cid_s not in seen_mcc:
+                    seen_mcc.append(cid_s)
+        if seen_mcc:
+            db.music_command_channels[gid_str] = seen_mcc
+        else:
+            db.music_command_channels.pop(gid_str, None)
+
     if not hasattr(db, "prefix_whitelist") or not isinstance(db.prefix_whitelist, dict):
         db.prefix_whitelist = {}
 
@@ -2068,6 +2086,7 @@ def save_prefix_settings(gid):
         "prefix": new_prefix,
         "music_prefix": getattr(db, "music_prefixes", {}).get(gid_str, ""),
         "command_channel": getattr(db, "bot_command_channels", {}).get(gid_str, ""),
+        "music_command_channels": [str(c) for c in getattr(db, "music_command_channels", {}).get(gid_str, []) if str(c).isdigit()],
         "whitelist": db.prefix_whitelist[gid_str]
     })
 

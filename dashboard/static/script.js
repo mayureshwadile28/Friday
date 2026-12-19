@@ -6492,6 +6492,21 @@ function setupEventListeners() {
         });
     }
 
+    const addMusicCmdChannelBtn = document.getElementById('addMusicCmdChannelBtn');
+    if (addMusicCmdChannelBtn) {
+        addMusicCmdChannelBtn.addEventListener('click', () => {
+            const cSelect = document.getElementById('musicCmdChannelSelect');
+            if (cSelect && cSelect.value) {
+                const val = String(cSelect.value);
+                if (!musicCmdChannels.includes(val)) {
+                    musicCmdChannels.push(val);
+                    renderMusicCmdChannels();
+                }
+                cSelect.value = '';
+            }
+        });
+    }
+
     const customPrefixInput = document.getElementById('customPrefixInput');
     if (customPrefixInput) {
         customPrefixInput.addEventListener('input', () => {
@@ -25773,6 +25788,32 @@ async function loadReactionRolesSettings() {
 
 let prefixWhitelistedRoles = [];
 let prefixWhitelistedMembers = [];
+let musicCmdChannels = [];
+let prefixGuildChannels = [];
+
+function renderMusicCmdChannels() {
+    const container = document.getElementById('musicCmdChannelsContainer');
+    if (!container) return;
+    if (musicCmdChannels.length === 0) {
+        container.innerHTML = '<span style="font-size: 12px; color: var(--text-muted); padding: 4px 0;">No extra channels added. All Voice Channel chats + the Member Commands Channel above remain active.</span>';
+        return;
+    }
+    container.innerHTML = musicCmdChannels.map(cid => {
+        const ch = prefixGuildChannels.find(c => String(c.id) === String(cid));
+        const name = ch ? (ch.name || cid) : cid;
+        return `
+            <span style="display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; background: rgba(139, 92, 246, 0.14); border: 1px solid rgba(139, 92, 246, 0.35); border-radius: 6px; font-size: 12px; color: #c4b5fd;">
+                <span>#${escapeHtml(name)}</span>
+                <span onclick="removeMusicCmdChannel('${cid}')" style="cursor: pointer; opacity: 0.7; font-weight: bold; margin-left: 2px;" title="Remove channel">&times;</span>
+            </span>
+        `;
+    }).join('');
+}
+
+window.removeMusicCmdChannel = function(cid) {
+    musicCmdChannels = musicCmdChannels.filter(c => String(c) !== String(cid));
+    renderMusicCmdChannels();
+};
 
 function populatePrefixSelects() {
     const rSelect = document.getElementById('prefixRoleSelect');
@@ -25854,6 +25895,7 @@ window.loadPrefixSettings = async function() {
             const wl = res.whitelist || {};
             prefixWhitelistedRoles = Array.isArray(wl.roles) ? wl.roles.map(String) : [];
             prefixWhitelistedMembers = Array.isArray(wl.members) ? wl.members.map(String) : [];
+            musicCmdChannels = Array.isArray(res.music_command_channels) ? res.music_command_channels.map(String) : [];
 
             const cmds = wl.commands || {};
             if (document.getElementById('prefixCmd_music')) document.getElementById('prefixCmd_music').checked = cmds.music !== false;
@@ -25868,29 +25910,45 @@ window.loadPrefixSettings = async function() {
             renderPrefixRoles();
             renderPrefixMembers();
 
-            // Populate and select dedicated member commands channel
+            // Populate and select dedicated member commands channel & extra music command channels
             const chanSelect = document.getElementById('memberCommandsChannelSelect');
-            if (chanSelect) {
+            const musicChanSelect = document.getElementById('musicCmdChannelSelect');
+            if (chanSelect || musicChanSelect) {
                 try {
                     const cResp = await fetch(`/api/guild/${currentGuildId}/channels`);
                     const cData = await cResp.json();
                     const channels = Array.isArray(cData) ? cData : (cData.channels || []);
-                    chanSelect.innerHTML = '<option value="">Allow in All Channels (No restriction)</option>';
+                    prefixGuildChannels = channels;
+                    if (chanSelect) {
+                        chanSelect.innerHTML = '<option value="">Allow in All Channels (No restriction)</option>';
+                    }
+                    if (musicChanSelect) {
+                        musicChanSelect.innerHTML = '<option value="">Select an extra channel for music commands...</option>';
+                    }
                     channels.forEach(ch => {
                         if (ch.type === 0 || ch.type === 'text' || !ch.type) {
-                            const opt = document.createElement('option');
-                            opt.value = ch.id;
-                            opt.textContent = '#' + (ch.name || ch.id);
-                            chanSelect.appendChild(opt);
+                            if (chanSelect) {
+                                const opt = document.createElement('option');
+                                opt.value = ch.id;
+                                opt.textContent = '#' + (ch.name || ch.id);
+                                chanSelect.appendChild(opt);
+                            }
+                            if (musicChanSelect) {
+                                const mOpt = document.createElement('option');
+                                mOpt.value = ch.id;
+                                mOpt.textContent = '#' + (ch.name || ch.id);
+                                musicChanSelect.appendChild(mOpt);
+                            }
                         }
                     });
-                    if (res.command_channel) {
+                    if (chanSelect && res.command_channel) {
                         chanSelect.value = String(res.command_channel);
                     }
                 } catch (ce) {
                     console.error('Error populating command channels:', ce);
                 }
             }
+            renderMusicCmdChannels();
         }
     } catch (e) {
         console.error('Error loading prefix settings:', e);
@@ -25928,6 +25986,7 @@ window.savePrefixSettings = async function() {
         prefix,
         music_prefix,
         command_channel,
+        music_command_channels: musicCmdChannels,
         whitelist: {
             roles: prefixWhitelistedRoles,
             members: prefixWhitelistedMembers,

@@ -4265,6 +4265,18 @@
         </select>
     </div>
 
+    <div style="margin-bottom: 20px;">
+        <label style="font-size: 12px; font-weight: 700; color: #a78bfa; text-transform: uppercase; margin-bottom: 6px; display: block;">Custom Music Command Channels</label>
+        <p style="font-size: 12px; color: var(--text-secondary); margin-bottom: 8px;">Music prefix commands (<code><span class="musicPrefixRefDisplay">!</span>p</code>, etc.) <strong>always work in all Voice Channel chats by default</strong>, plus the Dedicated Member Commands Channel above and any extra channels you add below.</p>
+        <div style="display: flex; gap: 8px; margin-top: 6px;">
+            <select class="text-input" id="musicCmdChannelSelect" style="flex: 1;">
+                <option value="">Select an extra channel for music commands...</option>
+            </select>
+            <button class="btn btn-secondary" id="addMusicCmdChannelBtn" type="button">+ Add</button>
+        </div>
+        <div id="musicCmdChannelsContainer" style="display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; min-height: 28px;"></div>
+    </div>
+
     <div style="margin-bottom: 14px;">
         <label style="font-size: 12px; font-weight: 700; color: #ffffff; text-transform: uppercase; margin-bottom: 10px; display: block;">Permitted Commands</label>
         <div style="display: flex; flex-direction: column; gap: 10px;">
@@ -4286,26 +4298,10 @@
 
             <label style="display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.07); border-radius: 8px; cursor: pointer;">
                 <div>
-                    <div style="font-size: 14px; font-weight: 600; color: #ffffff;">Music Prefix Commands (<code>p</code>, <code>skip</code>, <code>stop</code>, <code>pause</code>, <code>queue</code>, <code>autoplay</code>)</div>
-                    <div style="font-size: 12px; color: var(--text-secondary);">Play music directly in chat using your custom music prefix (e.g. <code><span class="musicPrefixRefDisplay">!</span>p kesariya</code>)</div>
-                </div>
-                <label class="switch"><input type="checkbox" id="prefixCmd_music" checked/><span class="slider"></span></label>
-            </label>
-
-            <label style="display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.07); border-radius: 8px; cursor: pointer;">
-                <div>
                     <div style="font-size: 14px; font-weight: 600; color: #ffffff;">Voice TTS Prefix Commands (<code>tts</code>)</div>
                     <div style="font-size: 12px; color: var(--text-secondary);">Allow members to control voice TTS with prefix (e.g. <code>.tts on</code>, <code>.tts off</code>, <code>.tts voice</code>, <code>.tts skip</code>)</div>
                 </div>
                 <label class="switch"><input type="checkbox" id="prefixCmd_tts" checked/><span class="slider"></span></label>
-            </label>
-
-            <label style="display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.07); border-radius: 8px; cursor: pointer;">
-                <div>
-                    <div style="font-size: 14px; font-weight: 600; color: #ffffff;">Music Prefix Commands (<code>p</code>, <code>skip</code>, <code>stop</code>, <code>pause</code>, <code>queue</code>, <code>autoplay</code>)</div>
-                    <div style="font-size: 12px; color: var(--text-secondary);">Play music directly in chat using your custom music prefix (e.g. <code><span class="musicPrefixRefDisplay">!</span>p kesariya</code>)</div>
-                </div>
-                <label class="switch"><input type="checkbox" id="prefixCmd_music" checked/><span class="slider"></span></label>
             </label>
 
             <label style="display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.07); border-radius: 8px; cursor: pointer;">
@@ -4318,26 +4314,10 @@
 
             <label style="display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.07); border-radius: 8px; cursor: pointer;">
                 <div>
-                    <div style="font-size: 14px; font-weight: 600; color: #ffffff;">Music Prefix Commands (<code>p</code>, <code>skip</code>, <code>stop</code>, <code>pause</code>, <code>queue</code>, <code>autoplay</code>)</div>
-                    <div style="font-size: 12px; color: var(--text-secondary);">Play music directly in chat using your custom music prefix (e.g. <code><span class="musicPrefixRefDisplay">!</span>p kesariya</code>)</div>
-                </div>
-                <label class="switch"><input type="checkbox" id="prefixCmd_music" checked/><span class="slider"></span></label>
-            </label>
-
-            <label style="display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.07); border-radius: 8px; cursor: pointer;">
-                <div>
                     <div style="font-size: 14px; font-weight: 600; color: #ffffff;">Channel Lock (<code>lock</code>)</div>
                     <div style="font-size: 12px; color: var(--text-secondary);">Persistent channel lock for @everyone &amp; member roles (e.g. <code>!lock [reason]</code>)</div>
                 </div>
                 <label class="switch"><input type="checkbox" id="prefixCmd_lock" checked/><span class="slider"></span></label>
-            </label>
-
-            <label style="display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.07); border-radius: 8px; cursor: pointer;">
-                <div>
-                    <div style="font-size: 14px; font-weight: 600; color: #ffffff;">Music Prefix Commands (<code>p</code>, <code>skip</code>, <code>stop</code>, <code>pause</code>, <code>queue</code>, <code>autoplay</code>)</div>
-                    <div style="font-size: 12px; color: var(--text-secondary);">Play music directly in chat using your custom music prefix (e.g. <code><span class="musicPrefixRefDisplay">!</span>p kesariya</code>)</div>
-                </div>
-                <label class="switch"><input type="checkbox" id="prefixCmd_music" checked/><span class="slider"></span></label>
             </label>
 
             <label style="display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.07); border-radius: 8px; cursor: pointer;">
@@ -4350,26 +4330,10 @@
 
             <label style="display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.07); border-radius: 8px; cursor: pointer;">
                 <div>
-                    <div style="font-size: 14px; font-weight: 600; color: #ffffff;">Music Prefix Commands (<code>p</code>, <code>skip</code>, <code>stop</code>, <code>pause</code>, <code>queue</code>, <code>autoplay</code>)</div>
-                    <div style="font-size: 12px; color: var(--text-secondary);">Play music directly in chat using your custom music prefix (e.g. <code><span class="musicPrefixRefDisplay">!</span>p kesariya</code>)</div>
-                </div>
-                <label class="switch"><input type="checkbox" id="prefixCmd_music" checked/><span class="slider"></span></label>
-            </label>
-
-            <label style="display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.07); border-radius: 8px; cursor: pointer;">
-                <div>
                     <div style="font-size: 14px; font-weight: 600; color: #ffffff;">Ban Member (<code>ban</code>)</div>
                     <div style="font-size: 12px; color: var(--text-secondary);">Ban member with role hierarchy safety check (e.g. <code>!ban @user [reason]</code>)</div>
                 </div>
                 <label class="switch"><input type="checkbox" id="prefixCmd_ban" checked/><span class="slider"></span></label>
-            </label>
-
-            <label style="display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.07); border-radius: 8px; cursor: pointer;">
-                <div>
-                    <div style="font-size: 14px; font-weight: 600; color: #ffffff;">Music Prefix Commands (<code>p</code>, <code>skip</code>, <code>stop</code>, <code>pause</code>, <code>queue</code>, <code>autoplay</code>)</div>
-                    <div style="font-size: 12px; color: var(--text-secondary);">Play music directly in chat using your custom music prefix (e.g. <code><span class="musicPrefixRefDisplay">!</span>p kesariya</code>)</div>
-                </div>
-                <label class="switch"><input type="checkbox" id="prefixCmd_music" checked/><span class="slider"></span></label>
             </label>
 
             <label style="display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.07); border-radius: 8px; cursor: pointer;">

@@ -1671,6 +1671,47 @@ class Music(commands.Cog):
         cp = getattr(db, "custom_prefixes", {}).get(gid, "!")
         return cp.strip() if isinstance(cp, str) and cp.strip() else "!"
 
+    @staticmethod
+    def is_music_prefix_channel_allowed(channel) -> bool:
+        """
+        Allow music prefix commands in:
+        1. All Voice / Stage channel built-in text chats by default (and their threads).
+        2. The server's Dedicated Member Commands Channel (db.bot_command_channels).
+        3. Any extra custom Music Command Channels configured in the dashboard (db.music_command_channels).
+        If neither (2) nor (3) is configured, allow in all channels.
+        """
+        guild = getattr(channel, "guild", None)
+        if not guild:
+            return False
+
+        ch_type = getattr(channel, "type", None)
+        if isinstance(channel, (discord.VoiceChannel, discord.StageChannel)) or ch_type in (discord.ChannelType.voice, discord.ChannelType.stage_voice):
+            return True
+
+        parent_ch = getattr(channel, "parent", None)
+        if parent_ch and (isinstance(parent_ch, (discord.VoiceChannel, discord.StageChannel)) or getattr(parent_ch, "type", None) in (discord.ChannelType.voice, discord.ChannelType.stage_voice)):
+            return True
+
+        gid = str(guild.id)
+        cmd_chan = str(getattr(db, "bot_command_channels", {}).get(gid) or "").strip()
+        extra_chans = [str(c).strip() for c in getattr(db, "music_command_channels", {}).get(gid, []) if str(c).strip()]
+
+        allowed_ids = set(extra_chans)
+        if cmd_chan:
+            allowed_ids.add(cmd_chan)
+
+        if not allowed_ids:
+            return True
+
+        if str(getattr(channel, "id", "")) in allowed_ids:
+            return True
+
+        parent_id = getattr(channel, "parent_id", None)
+        if parent_id and str(parent_id) in allowed_ids:
+            return True
+
+        return False
+
     async def _enforce_control_permission(self, interaction: discord.Interaction) -> bool:
         gid = interaction.guild_id
         if not gid:
@@ -3694,6 +3735,9 @@ class Music(commands.Cog):
         arg = parts[1].strip() if len(parts) > 1 else ""
 
         if cmd_name not in ("p", "play", "skip", "sk", "stop", "pause", "resume", "queue", "q", "join", "leave", "dc", "autoplay", "ap", "loop", "vol", "volume"):
+            return
+
+        if not self.is_music_prefix_channel_allowed(message.channel):
             return
 
         async def _send_prefix(**kwargs):
