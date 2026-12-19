@@ -17,6 +17,10 @@ import colorsys
 import math
 import warnings
 import aiohttp
+import shutil
+import socket
+import ipaddress
+import subprocess
 from typing import Optional, Tuple, List, Dict, Any
 from PIL import Image, ImageDraw, ImageFilter, ImageEnhance, ImageStat
 from database import db
@@ -255,7 +259,7 @@ def _des_block_decrypt(block_bytes, subkeys):
         L, R = R, [a ^ b for a, b in zip(L, f_res)]
     return _des_bits_to_bytes(_des_permute(R + L, _DES_FP))
 
-def decrypt_saavn_url(encrypted_url: str) -> str:
+def decrypt_saavn_url(encrypted_url: str, allow_320: bool = True) -> str:
     """Zero-dependency pure-Python DES-ECB decryptor for JioSaavn 320kbps Akamai CDN streaming URLs."""
     try:
         try:
@@ -268,7 +272,8 @@ def decrypt_saavn_url(encrypted_url: str) -> str:
                 raw = decryptor.update(base64.b64decode(encrypted_url)) + decryptor.finalize()
             pad = raw[-1]
             decrypted = raw[:-pad].decode('utf-8')
-            return decrypted.replace('_96.mp4', '_320.mp4').replace('_160.mp4', '_320.mp4')
+            target_suffix = '_320.mp4' if allow_320 else '_160.mp4'
+            return decrypted.replace('_96.mp4', target_suffix).replace('_160.mp4', target_suffix)
         except ImportError:
             pass
 
@@ -282,10 +287,66 @@ def decrypt_saavn_url(encrypted_url: str) -> str:
         if pad < 8:
             decrypted = decrypted[:-pad]
         url = decrypted.decode('utf-8')
-        return url.replace('_96.mp4', '_320.mp4').replace('_160.mp4', '_320.mp4')
+        target_suffix = '_320.mp4' if allow_320 else '_160.mp4'
+        return url.replace('_96.mp4', target_suffix).replace('_160.mp4', target_suffix)
     except Exception as e:
         print(f"[Music] Saavn decrypt error: {e}")
         return None
+
+
+MAX_QUEUE_SIZE = 200
+MAX_QUERY_LENGTH = 400
+_SOXR_AVAILABLE_CACHE: Optional[bool] = None
+
+
+def _ffmpeg_has_soxr() -> bool:
+    """Detect libsoxr support once so Studio Master never breaks on minimal FFmpeg builds."""
+    global _SOXR_AVAILABLE_CACHE
+    if _SOXR_AVAILABLE_CACHE is not None:
+        return _SOXR_AVAILABLE_CACHE
+    try:
+        ff = shutil.which("ffmpeg")
+        if not ff:
+            _SOXR_AVAILABLE_CACHE = False
+            return False
+        res = subprocess.run([ff, "-hide_banner", "-filters"], capture_output=True, text=True, timeout=3)
+        _SOXR_AVAILABLE_CACHE = ("soxr" in (res.stdout or "") or "soxr" in (res.stderr or ""))
+    except Exception:
+        _SOXR_AVAILABLE_CACHE = False
+    return _SOXR_AVAILABLE_CACHE
+
+
+def is_safe_public_url(raw_url: str) -> Tuple[bool, str]:
+    """Reject non-HTTP(S) schemes, FFmpeg flag injection, and loopback/private/metadata SSRF targets."""
+    if not raw_url or not isinstance(raw_url, str):
+        return False, "Empty stream URL."
+    u = raw_url.strip()
+    if u.startswith("-"):
+        return False, "Invalid URL format."
+    try:
+        parsed = urllib.parse.urlparse(u)
+    except Exception:
+        return False, "Malformed URL."
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False, "Only http/https audio URLs are permitted."
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return False, "URL missing host."
+    if host in ("localhost", "ip6-localhost", "metadata.google.internal") or host.endswith((".local", ".internal", ".localhost")):
+        return False, "Local or internal network addresses are blocked."
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+        for info in infos:
+            ip_str = info[4][0].split("%")[0]
+            ip_obj = ipaddress.ip_address(ip_str)
+            if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved or ip_obj.is_multicast or ip_obj.is_unspecified:
+                return False, "Private, loopback, or metadata IP targets are blocked."
+    except socket.gaierror:
+        # Unresolvable host; let extractor/HTTP client fail safely without touching internal interfaces
+        pass
+    except Exception as e:
+        return False, f"Invalid host address: {e}"
+    return True, ""
 
 
 def get_cookie_file():
@@ -311,13 +372,12 @@ DEFAULT_HEADERS = {
 }
 
 YDL_OPTIONS = {
-    'format': 'bestaudio[ext=m4a]/bestaudio/best/18/140',
+    'format': 'bestaudio[acodec=opus][abr>=110]/bestaudio[abr>=128]/bestaudio[ext=m4a]/bestaudio/best',
     'noplaylist': True,
     'quiet': True,
     'no_warnings': True,
     'default_search': 'ytsearch1',
     'geo_bypass': True,
-    'nocheckcertificate': True,
     'http_headers': DEFAULT_HEADERS,
 }
 
@@ -420,44 +480,44 @@ AUDIO_FILTERS = {
     "studio": {
         "name": "Studio Master (Pure 48kHz High-Fidelity)",
         "emoji": "🎧",
-        "description": "Pristine uncompressed 48kHz audio with transparent dynamic range",
-        "af": "aresample=48000:resampler=soxr"
+        "description": "Pristine 48kHz stereo audio with lookahead anti-clipping headroom",
+        "af": "aresample=48000,alimiter=limit=0.95:attack=5:release=50"
     },
     "bassboost": {
         "name": "Bass Boost",
         "emoji": "🔊",
-        "description": "Deep sub-bass punch for EDM, Phonk, and Hip-Hop",
-        "af": "equalizer=f=60:width_type=h:width=60:g=4,equalizer=f=120:width_type=h:width=80:g=2.5,aresample=48000"
+        "description": "Deep sub-bass punch with anti-clipping headroom",
+        "af": "equalizer=f=60:width_type=h:width=60:g=4,equalizer=f=120:width_type=h:width=80:g=2.5,volume=0.82,aresample=48000,alimiter=limit=0.95:attack=5:release=50"
     },
     "vocal": {
         "name": "Vocal / Acoustic",
         "emoji": "🎙️",
         "description": "Enhanced vocal presence and instrument clarity",
-        "af": "equalizer=f=3000:width_type=o:width=2.0:g=2.0,aresample=48000"
+        "af": "equalizer=f=3000:width_type=o:width=2.0:g=2.0,aresample=48000,alimiter=limit=0.95:attack=5:release=50"
     },
     "nightcore": {
         "name": "Nightcore",
         "emoji": "🌙",
         "description": "High-energy speedup (1.25x tempo + higher pitch)",
-        "af": "asetrate=48000*1.25,aresample=48000"
+        "af": "aresample=48000,asetrate=48000*1.25,aresample=48000,alimiter=limit=0.95:attack=5:release=50"
     },
     "lofi": {
         "name": "Lo-Fi / Warm Chill",
         "emoji": "☕",
         "description": "Warm vintage analog low-pass filter",
-        "af": "lowpass=f=3200,equalizer=f=100:width_type=o:width=1.0:g=2.5"
+        "af": "lowpass=f=3200,equalizer=f=100:width_type=o:width=1.0:g=2.5,aresample=48000,alimiter=limit=0.95:attack=5:release=50"
     },
     "treble": {
         "name": "Treble Boost",
         "emoji": "⚡",
         "description": "Crisp high-frequency clarity and vocal sparkle",
-        "af": "equalizer=f=8000:width_type=h:width=1000:g=5,equalizer=f=14000:width_type=h:width=2000:g=4,alimiter=limit=0.98:attack=5:release=50"
+        "af": "equalizer=f=8000:width_type=h:width=1000:g=4.5,equalizer=f=14000:width_type=h:width=2000:g=3.5,volume=0.86,aresample=48000,alimiter=limit=0.95:attack=5:release=50"
     },
     "8d": {
         "name": "8D Surround",
         "emoji": "🌐",
         "description": "Rotating spatial binaural 8D surround sound",
-        "af": "apulsator=hz=0.125:amount=1"
+        "af": "apulsator=hz=0.125:amount=1,aresample=48000,alimiter=limit=0.95:attack=5:release=50"
     },
     "flat": {
         "name": "Flat / Pure Raw",
@@ -468,14 +528,23 @@ AUDIO_FILTERS = {
 }
 EQ_CYCLE = ["studio", "bassboost", "vocal", "nightcore", "lofi", "treble", "8d", "flat"]
 
-def get_ffmpeg_options(filter_key="studio", seek_seconds=0):
-    """Builds optimized FFmpeg options with zero-stutter buffer, audio filters, and seek position."""
+def get_ffmpeg_options(filter_key="studio", seek_seconds=0, stream_url: str = ""):
+    """Builds clean FFmpeg options with stream-aware reconnect flags and anti-clipping DSP."""
     before_parts = []
     if seek_seconds > 0:
-        before_parts.append(f'-ss {seek_seconds}')
-    before_parts.append('-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -thread_queue_size 8192 -nostdin')
+        before_parts.append(f'-ss {int(seek_seconds)}')
+    u_low = (stream_url or "").lower()
+    is_hls = (".m3u8" in u_low) or ("manifest.googlevideo.com" in u_low) or ("/hls" in u_low)
+    if is_hls:
+        before_parts.append('-reconnect 1 -reconnect_delay_max 5 -nostdin')
+    else:
+        before_parts.append('-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -nostdin')
     before = ' '.join(before_parts)
+
     af = AUDIO_FILTERS.get(filter_key, {}).get("af", "")
+    if filter_key == "studio" and _ffmpeg_has_soxr():
+        af = "aresample=48000:resampler=soxr:precision=28,alimiter=limit=0.95:attack=5:release=50"
+
     if af:
         options = f'-vn -sn -dn -af {af}'
     else:
@@ -872,12 +941,7 @@ class MusicControlView(discord.ui.View):
                 state = cog.get_state(gid)
                 cog._next_play_token(state)
                 state["_stopping"] = True
-                state["loop"] = False
-                state["queue"].clear()
-                state["current"] = None
-                state["transformer"] = None
-                state["_rapid_fail_count"] = 0
-                cog.reset_track_timer(state)
+                cog._reset_guild_playback_state(state, clear_queue=True, clear_session=True)
 
             for child in self.children:
                 child.disabled = True
@@ -1197,9 +1261,7 @@ class MusicControlView(discord.ui.View):
                             new_token = cog._next_play_token(state)
                             await cog._stop_vc_cleanly(vc, state, invalidate_token=False)
 
-                            ffmpeg_opts = cog.get_ffmpeg_options(gid, seek_seconds=ss_pos)
-                            raw_source = discord.FFmpegPCMAudio(current.url, **ffmpeg_opts)
-                            source = discord.PCMVolumeTransformer(raw_source, volume=vol)
+                            source = cog._create_audio_source(gid, current, seek_seconds=ss_pos)
                             state["transformer"] = source
                             cog.reset_track_timer(state, seek_seconds=ss_pos)
                             state["_playback_started_at"] = time.time()
@@ -1345,6 +1407,8 @@ class Music(commands.Cog):
         self.bot = bot
         self.states = {}
         self._play_locks: Dict[int, asyncio.Lock] = {}
+        self._idle_tasks: Dict[int, asyncio.Task] = {}
+        self._http_session: Optional[aiohttp.ClientSession] = None
         self._app_emojis: Dict[str, Any] = {}
         self._app_emojis_loaded = False
 
@@ -1361,6 +1425,74 @@ class Music(commands.Cog):
     def cog_unload(self):
         if self.music_card_updater.is_running():
             self.music_card_updater.cancel()
+        for t in self._idle_tasks.values():
+            if not t.done():
+                t.cancel()
+        self._idle_tasks.clear()
+        if self._http_session and not self._http_session.closed:
+            asyncio.create_task(self._http_session.close())
+
+    def _get_http_session(self) -> aiohttp.ClientSession:
+        if self._http_session is None or self._http_session.closed:
+            self._http_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6))
+        return self._http_session
+
+    def _cancel_idle_timer(self, guild_id: int):
+        t = self._idle_tasks.pop(guild_id, None)
+        if t and not t.done():
+            t.cancel()
+
+    def _schedule_idle_disconnect(self, guild_id: int, delay: int = 180):
+        self._cancel_idle_timer(guild_id)
+
+        async def _idle_leave():
+            try:
+                await asyncio.sleep(delay)
+                guild = self.bot.get_guild(guild_id)
+                vc = guild.voice_client if guild else None
+                if not vc or not vc.is_connected() or not vc.channel:
+                    return
+                humans = [m for m in vc.channel.members if not m.bot]
+                if humans:
+                    return
+                state = self.get_state(guild_id)
+                self._next_play_token(state)
+                state["_stopping"] = True
+                self._reset_guild_playback_state(state, clear_queue=True, clear_session=True)
+                await self.clear_voice_channel_status(vc.channel)
+                await vc.disconnect()
+            except asyncio.CancelledError:
+                pass
+            except Exception as e:
+                print(f"[Music Idle Cleanup] Guild {guild_id}: {e}")
+
+        self._idle_tasks[guild_id] = asyncio.create_task(_idle_leave())
+
+    @commands.Cog.listener()
+    async def on_voice_state_update(self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
+        if not member.guild:
+            return
+        gid = member.guild.id
+        if self.bot.user and member.id == self.bot.user.id:
+            if before.channel and not after.channel:
+                self._cancel_idle_timer(gid)
+                if gid in self.states:
+                    state = self.states[gid]
+                    self._next_play_token(state)
+                    state["_stopping"] = True
+                    self._reset_guild_playback_state(state, clear_queue=True, clear_session=True)
+                    state["_card_cache"] = None
+            return
+
+        vc = member.guild.voice_client
+        if not vc or not vc.is_connected() or not vc.channel:
+            return
+        if (before.channel and before.channel.id == vc.channel.id) or (after.channel and after.channel.id == vc.channel.id):
+            humans = [m for m in vc.channel.members if not m.bot]
+            if not humans:
+                self._schedule_idle_disconnect(gid, delay=180)
+            else:
+                self._cancel_idle_timer(gid)
 
     async def load_app_emojis(self):
         """Fetch Application Emojis (m_play, m_pause, etc.) once connected so buttons render crisp vector icons."""
@@ -1434,17 +1566,40 @@ class Music(commands.Cog):
                     break
                 await asyncio.sleep(0.03)
 
+    def _reset_guild_playback_state(self, state: dict, clear_queue: bool = False, clear_session: bool = False):
+        state["loop"] = False
+        state["current"] = None
+        state["transformer"] = None
+        state["_rapid_fail_count"] = 0
+        state["_intentional_skip"] = False
+        if clear_queue:
+            state["queue"].clear()
+        if clear_session:
+            state["last_played"] = None
+            state["session_requester_id"] = None
+            state["_card_cache"] = None
+        self.reset_track_timer(state)
+
+    def _create_audio_source(self, guild_id: int, song: Song, seek_seconds: int = 0) -> discord.PCMVolumeTransformer:
+        ok, reason = is_safe_public_url(song.url)
+        if not ok:
+            raise ValueError(f"Blocked unsafe stream URL: {reason}")
+        state = self.get_state(guild_id)
+        vol = float(state.get("volume", 1.0) or 1.0)
+        ffmpeg_opts = self.get_ffmpeg_options(guild_id, seek_seconds=seek_seconds, stream_url=song.url)
+        raw_source = discord.FFmpegPCMAudio(song.url, **ffmpeg_opts)
+        return discord.PCMVolumeTransformer(raw_source, volume=vol)
+
     def _make_after_callback(self, guild_id: int, token: int, song: Song, notify_err: bool = False):
         def _after(err):
             state = self.get_state(guild_id)
             if state.get("_play_token") != token:
                 return
             if state.get("_switching_filter") or state.get("_stopping"):
-                state["_stopping"] = False
                 return
             played_secs = max(0.0, time.time() - float(state.get("_playback_started_at") or time.time()))
             expected_dur = int(getattr(song, "duration", 0) or 0)
-            was_intentional = bool(state.pop("_intentional_skip", False))
+            was_intentional = bool(state.get("_intentional_skip", False))
             is_rapid_fail = (not was_intentional) and (
                 err is not None or (played_secs < 4.0 and (expected_dur == 0 or expected_dur >= 12))
             )
@@ -1477,6 +1632,16 @@ class Music(commands.Cog):
             return True, ""
 
         state = self.get_state(guild_id)
+        vc = guild.voice_client if guild else None
+        is_active = bool(
+            state.get("current")
+            or state.get("_starting_playback")
+            or state.get("_fetching_autoplay")
+            or (vc and vc.is_connected() and (vc.is_playing() or vc.is_paused()))
+        )
+        if not is_active and not extra_owner_id:
+            return True, ""
+
         current = state.get("current") or state.get("last_played")
         owner_id = extra_owner_id
         if not owner_id:
@@ -1487,12 +1652,12 @@ class Music(commands.Cog):
             if not owner_id:
                 owner_id = state.get("session_requester_id")
 
-        if not current and not owner_id:
+        if not owner_id:
             return True, ""
-        if owner_id and owner_id == user.id:
+        if owner_id == user.id:
             return True, ""
 
-        owner_mention = f"<@{owner_id}>" if owner_id else "the track requester"
+        owner_mention = f"<@{owner_id}>"
         return False, f"Only {owner_mention}, a **Server Administrator**, or the **Server Owner** can use these music controls."
 
     async def _enforce_control_permission(self, interaction: discord.Interaction) -> bool:
@@ -1779,7 +1944,8 @@ class Music(commands.Cog):
                     cand_norm = re.sub(r'[^a-z0-9]', '', clean_t.lower())
                     if len(clean_norm) >= 4 and clean_norm in cand_norm:
                         continue
-                    stream_url = decrypt_saavn_url(enc_url)
+                    allow_320 = more.get('320kbps') in (True, "true", "True")
+                    stream_url = decrypt_saavn_url(enc_url, allow_320=allow_320)
                     if not stream_url:
                         continue
                     plays = int(item.get('play_count') or 0)
@@ -1977,8 +2143,10 @@ class Music(commands.Cog):
 
     @staticmethod
     def enqueue_user_song(state: dict, song: Song) -> int:
-        """Prioritize human-requested tracks ahead of unplayed Autoplay suggestions and return 1-based queue position."""
+        """Prioritize human-requested tracks ahead of unplayed Autoplay suggestions and enforce queue cap."""
         state["queue"] = [s for s in state.get("queue", []) if not getattr(s, "is_autoplay", False)]
+        if len(state["queue"]) >= MAX_QUEUE_SIZE:
+            raise ValueError(f"Queue limit reached ({MAX_QUEUE_SIZE} tracks max).")
         state["queue"].append(song)
         return len(state["queue"])
 
@@ -2069,9 +2237,13 @@ class Music(commands.Cog):
 
         def _extract():
             is_url = query.startswith("http://") or query.startswith("https://")
+            if is_url:
+                safe_ok, safe_err = is_safe_public_url(query)
+                if not safe_ok:
+                    raise ValueError(safe_err)
             is_yt_url = is_url and ("youtube.com" in query.lower() or "youtu.be" in query.lower())
             cookie_path = get_cookie_file()
-            format_chain = 'bestaudio[acodec=opus]/bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best'
+            format_chain = 'bestaudio[acodec=opus][abr>=110]/bestaudio[abr>=128]/bestaudio[acodec=opus]/bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best'
             active_cookie_path = cookie_path if (cookie_path and os.path.isfile(cookie_path) and os.path.getsize(cookie_path) > 0) else None
 
             DIRECT_AUDIO_EXTS = ('.mp3', '.m4a', '.wav', '.aac', '.ogg', '.flac', '.opus', '.m3u8')
@@ -2172,7 +2344,8 @@ class Music(commands.Cog):
                         if not enc_url:
                             return None
 
-                        stream_url = decrypt_saavn_url(enc_url)
+                        allow_320 = more.get('320kbps') in (True, "true", "True")
+                        stream_url = decrypt_saavn_url(enc_url, allow_320=allow_320)
                         if not stream_url:
                             return None
 
@@ -2208,7 +2381,7 @@ class Music(commands.Cog):
                     'socket_timeout': 5,
                 }
                 sc_stream_opts = {
-                    'format': 'bestaudio/best',
+                    'format': 'bestaudio[protocol^=http][protocol!*=m3u8][abr>=128]/bestaudio[abr>=128]/bestaudio[protocol^=http][protocol!*=m3u8]/bestaudio/best',
                     'noplaylist': True,
                     'quiet': True,
                     'no_warnings': True,
@@ -2288,7 +2461,7 @@ class Music(commands.Cog):
                             dur_sec = int(dur / 1000) if dur > 10000 else int(dur)
                             if dur_sec and dur_sec < 55:
                                 continue
-                            print(f"[Music] SoundCloud resolved match: {full.get('title')}")
+                            print(f"[Music] SoundCloud resolved match: {full.get('title')} [{full.get('acodec', '?')} {full.get('abr', '?')}kbps]")
                             return {
                                 'title': full.get('title', 'Unknown Track'),
                                 'url': full.get('url'),
@@ -2312,7 +2485,6 @@ class Music(commands.Cog):
                     'quiet': True,
                     'no_warnings': True,
                     'geo_bypass': True,
-                    'nocheckcertificate': True,
                     'socket_timeout': 6
                 }
                 if ipv4_only:
@@ -2570,25 +2742,25 @@ class Music(commands.Cog):
 
     async def _fetch_song_thumbnail(self, thumb_url: Optional[str], size: int = 204) -> Image.Image:
         """Fetch, center-crop, and round-mask the track thumbnail; fallback to vinyl emblem."""
-        if thumb_url and isinstance(thumb_url, str) and thumb_url.startswith(("http://", "https://")):
+        if thumb_url and isinstance(thumb_url, str) and thumb_url.startswith(("http://", "https://")) and is_safe_public_url(thumb_url)[0]:
             try:
-                async with aiohttp.ClientSession() as session:
-                    async with session.get(thumb_url, timeout=aiohttp.ClientTimeout(total=5)) as resp:
-                        if resp.status == 200:
-                            data = await resp.read()
-                            raw = Image.open(io.BytesIO(data)).convert("RGBA")
-                            # Center-crop square (removes YouTube 16:9 black letterbox bars nicely)
-                            w, h = raw.size
-                            side = min(w, h)
-                            left = (w - side) // 2
-                            top = (h - side) // 2
-                            cropped = raw.crop((left, top, left + side, top + side))
-                            resized = cropped.resize((size, size), Image.Resampling.LANCZOS)
-                            mask = Image.new("L", (size, size), 0)
-                            ImageDraw.Draw(mask).rounded_rectangle((0, 0, size - 1, size - 1), radius=20, fill=255)
-                            out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-                            out.paste(resized, (0, 0), mask)
-                            return out
+                session = self._get_http_session()
+                async with session.get(thumb_url, timeout=aiohttp.ClientTimeout(total=5)) as resp:
+                    if resp.status == 200:
+                        data = await resp.read()
+                        raw = Image.open(io.BytesIO(data)).convert("RGBA")
+                        # Center-crop square (removes YouTube 16:9 black letterbox bars nicely)
+                        w, h = raw.size
+                        side = min(w, h)
+                        left = (w - side) // 2
+                        top = (h - side) // 2
+                        cropped = raw.crop((left, top, left + side, top + side))
+                        resized = cropped.resize((size, size), Image.Resampling.LANCZOS)
+                        mask = Image.new("L", (size, size), 0)
+                        ImageDraw.Draw(mask).rounded_rectangle((0, 0, size - 1, size - 1), radius=20, fill=255)
+                        out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+                        out.paste(resized, (0, 0), mask)
+                        return out
             except Exception:
                 pass
 
@@ -2756,128 +2928,128 @@ class Music(commands.Cog):
         duration = int(getattr(song, "duration", 0) or 0)
         elapsed = int(self.get_elapsed_seconds(state, duration)) if state else 0
 
-        img = base_img.copy()
-        draw = ImageDraw.Draw(img)
-
-        font_badge = get_unicode_font(12, bold=True)
-        font_title = get_unicode_font(25, bold=True)
-        font_sub = get_unicode_font(15, bold=False)
-        font_meta = get_unicode_font(13, bold=True)
-        font_time = get_unicode_font(14, bold=True)
-
-        tx = 256
-        right_edge = W - 28
-        content_w = right_edge - tx
-
-        # ── Top Pills (Status + Loop/Autoplay on left, Volume + EQ on right) ──
-        status_label = "PAUSED" if is_paused else "NOW PLAYING"
-        status_rgb = (245, 158, 11) if is_paused else (tar, tag, tab)
-        left_pills = [(status_label, status_rgb)]
-        if is_loop:
-            left_pills.append(("LOOP", (56, 189, 248)))
-        if is_auto:
-            left_pills.append(("AUTOPLAY", (168, 85, 247)))
-
-        px = tx
-        py = 30
-        for p_txt, p_col in left_pills:
-            bb = font_badge.getbbox(p_txt)
-            pw = (bb[2] - bb[0]) + 20
-            cr, cg, cb = p_col
-            draw.rounded_rectangle((px, py, px + pw, py + 26), radius=13, fill=(cr, cg, cb, 55), outline=(cr, cg, cb, 215), width=1)
-            self._draw_shadow_text(draw, (px + 10, py + 6), p_txt, font_badge, (cr, cg, cb, 255))
-            px += pw + 8
-
-        right_pills = [
-            (f"VOL {int(vol * 100)}%", (253, 224, 71)),
-            (f"EQ: {eq_short.upper()}", (186, 230, 253)),
-        ]
-        rx = right_edge
-        for p_txt, p_col in reversed(right_pills):
-            bb = font_badge.getbbox(p_txt)
-            pw = (bb[2] - bb[0]) + 20
-            rpx = rx - pw
-            cr, cg, cb = p_col
-            draw.rounded_rectangle((rpx, py, rpx + pw, py + 26), radius=13, fill=(cr, cg, cb, 45), outline=(cr, cg, cb, 190), width=1)
-            self._draw_shadow_text(draw, (rpx + 10, py + 6), p_txt, font_badge, (cr, cg, cb, 255))
-            rx = rpx - 8
-
-        # ── Track Title & Requester Subtitle ──
-        raw_title = clean_display_name(getattr(song, "title", "Unknown Track"), max_len=80)
-        title_str = self._truncate_text_to_width(raw_title, font_title, content_w)
-        # Adaptive title color: bright crisp white with subtle accent glow
-        title_fill = (255, 255, 255, 255)
-        self._draw_shadow_text(draw, (tx, 76), title_str, font_title, title_fill, glow_color=(ar, ag, ab, 90))
-
-        if getattr(song, "is_autoplay", False):
-            req_name = "Autoplay Discovery"
-        else:
-            req_obj = getattr(song, "requester", None)
-            req_name = f"@{clean_display_name(req_obj.display_name, max_len=20)}" if req_obj and hasattr(req_obj, "display_name") else "DJ"
-
-        sub_str = self._truncate_text_to_width(f"Requested by {req_name}  •  48kHz Studio Master", font_sub, content_w)
-        sub_col = (210, 232, 255, 245) if has_custom_bg else (175, 185, 202, 255)
-        self._draw_shadow_text(draw, (tx, 116), sub_str, font_sub, sub_col)
-
-        # Queue count hint
-        q_len = len(state.get("queue", [])) if state else 0
-        q_hint = f"{q_len} track{'s' if q_len != 1 else ''} up next in queue" if q_len > 0 else "No tracks queued after this"
-        self._draw_shadow_text(draw, (tx, 144), q_hint, font_meta, (tar, tag, tab, 240))
-
-        # ── Live Progress Bar ──
-        bar_x = tx
-        bar_y = 182
-        bar_w = content_w
-        bar_h = 16
-        bar_r = bar_h // 2
-
-        track_fill = (10, 14, 24, 175) if has_custom_bg else (30, 34, 46, 230)
-        draw.rounded_rectangle((bar_x, bar_y, bar_x + bar_w, bar_y + bar_h), radius=bar_r, fill=track_fill, outline=(tar, tag, tab, 110), width=1)
-
-        if duration > 0:
-            ratio = max(0.0, min(1.0, elapsed / duration))
-        else:
-            ratio = 1.0
-
-        fill_px = max(bar_h, int(bar_w * ratio)) if ratio > 0 else 0
-        if fill_px > 0:
-            grad = Image.new("RGBA", (fill_px, bar_h), (0, 0, 0, 0))
-            gd = ImageDraw.Draw(grad)
-            for i in range(fill_px):
-                t = i / max(1, fill_px - 1)
-                v_g = min(1.0, v_a + (1.0 - v_a) * t * 0.55)
-                s_g = s_a * (1.0 - t * 0.25)
-                rr, gg, bb = colorsys.hsv_to_rgb(h_a, s_g, v_g)
-                gd.line([(i, 0), (i, bar_h - 1)], fill=(int(rr * 255), int(gg * 255), int(bb * 255), 255))
-            mask = Image.new("L", (fill_px, bar_h), 0)
-            ImageDraw.Draw(mask).rounded_rectangle((0, 0, fill_px - 1, bar_h - 1), radius=bar_r, fill=255)
-            grad.putalpha(mask)
-            img.paste(grad, (bar_x, bar_y), grad)
+        def _render_sync() -> io.BytesIO:
+            img = base_img.copy()
             draw = ImageDraw.Draw(img)
 
-            # Luminous playhead dot
-            kx = min(bar_x + bar_w - bar_r, bar_x + fill_px)
-            ky = bar_y + bar_h // 2
-            kr = bar_r + 3
-            draw.ellipse((kx - kr, ky - kr, kx + kr, ky + kr), fill=(tar, tag, tab, 235))
-            draw.ellipse((kx - bar_r + 1, ky - bar_r + 1, kx + bar_r - 1, ky + bar_r - 1), fill=(255, 255, 255, 255))
+            font_badge = get_unicode_font(12, bold=True)
+            font_title = get_unicode_font(25, bold=True)
+            font_sub = get_unicode_font(15, bold=False)
+            font_meta = get_unicode_font(13, bold=True)
+            font_time = get_unicode_font(14, bold=True)
 
-        # ── Timestamps ──
-        e_m, e_s = divmod(elapsed, 60)
-        elapsed_str = f"{e_m:02d}:{e_s:02d}"
-        if duration > 0:
-            d_m, d_s = divmod(duration, 60)
-            dur_str = f"{d_m:02d}:{d_s:02d}"
-        else:
-            dur_str = "LIVE"
+            tx = 256
+            right_edge = W - 28
+            content_w = right_edge - tx
 
-        self._draw_shadow_text(draw, (bar_x, 208), elapsed_str, font_time, (255, 255, 255, 255))
-        db_box = font_time.getbbox(dur_str)
-        self._draw_shadow_text(draw, (bar_x + bar_w - (db_box[2] - db_box[0]), 208), dur_str, font_time, (tar, tag, tab, 255))
+            # ── Top Pills (Status + Loop/Autoplay on left, Volume + EQ on right) ──
+            status_label = "PAUSED" if is_paused else "NOW PLAYING"
+            status_rgb = (245, 158, 11) if is_paused else (tar, tag, tab)
+            left_pills = [(status_label, status_rgb)]
+            if is_loop:
+                left_pills.append(("LOOP", (56, 189, 248)))
+            if is_auto:
+                left_pills.append(("AUTOPLAY", (168, 85, 247)))
 
-        buf = io.BytesIO()
-        img.save(buf, format="PNG", optimize=False, compress_level=1)
-        buf.seek(0)
+            px = tx
+            py = 30
+            for p_txt, p_col in left_pills:
+                bb = font_badge.getbbox(p_txt)
+                pw = (bb[2] - bb[0]) + 20
+                cr, cg, cb = p_col
+                draw.rounded_rectangle((px, py, px + pw, py + 26), radius=13, fill=(cr, cg, cb, 55), outline=(cr, cg, cb, 215), width=1)
+                self._draw_shadow_text(draw, (px + 10, py + 6), p_txt, font_badge, (cr, cg, cb, 255))
+                px += pw + 8
+
+            right_pills = [
+                (f"VOL {int(vol * 100)}%", (253, 224, 71)),
+                (f"EQ: {eq_short.upper()}", (186, 230, 253)),
+            ]
+            rx = right_edge
+            for p_txt, p_col in reversed(right_pills):
+                bb = font_badge.getbbox(p_txt)
+                pw = (bb[2] - bb[0]) + 20
+                rpx = rx - pw
+                cr, cg, cb = p_col
+                draw.rounded_rectangle((rpx, py, rpx + pw, py + 26), radius=13, fill=(cr, cg, cb, 45), outline=(cr, cg, cb, 190), width=1)
+                self._draw_shadow_text(draw, (rpx + 10, py + 6), p_txt, font_badge, (cr, cg, cb, 255))
+                rx = rpx - 8
+
+            # ── Track Title & Requester Subtitle ──
+            raw_title = clean_display_name(getattr(song, "title", "Unknown Track"), max_len=80)
+            title_str = self._truncate_text_to_width(raw_title, font_title, content_w)
+            title_fill = (255, 255, 255, 255)
+            self._draw_shadow_text(draw, (tx, 76), title_str, font_title, title_fill, glow_color=(ar, ag, ab, 90))
+
+            if getattr(song, "is_autoplay", False):
+                req_name = "Autoplay Discovery"
+            else:
+                req_obj = getattr(song, "requester", None)
+                req_name = f"@{clean_display_name(req_obj.display_name, max_len=20)}" if req_obj and hasattr(req_obj, "display_name") else "DJ"
+
+            sub_str = self._truncate_text_to_width(f"Requested by {req_name}  •  48kHz Studio Master", font_sub, content_w)
+            sub_col = (210, 232, 255, 245) if has_custom_bg else (175, 185, 202, 255)
+            self._draw_shadow_text(draw, (tx, 116), sub_str, font_sub, sub_col)
+
+            q_len = len(state.get("queue", [])) if state else 0
+            q_hint = f"{q_len} track{'s' if q_len != 1 else ''} up next in queue" if q_len > 0 else "No tracks queued after this"
+            self._draw_shadow_text(draw, (tx, 144), q_hint, font_meta, (tar, tag, tab, 240))
+
+            # ── Live Progress Bar ──
+            bar_x = tx
+            bar_y = 182
+            bar_w = content_w
+            bar_h = 16
+            bar_r = bar_h // 2
+
+            track_fill = (10, 14, 24, 175) if has_custom_bg else (30, 34, 46, 230)
+            draw.rounded_rectangle((bar_x, bar_y, bar_x + bar_w, bar_y + bar_h), radius=bar_r, fill=track_fill, outline=(tar, tag, tab, 110), width=1)
+
+            if duration > 0:
+                ratio = max(0.0, min(1.0, elapsed / duration))
+            else:
+                ratio = 1.0
+
+            fill_px = max(bar_h, int(bar_w * ratio)) if ratio > 0 else 0
+            if fill_px > 0:
+                grad = Image.new("RGBA", (fill_px, bar_h), (0, 0, 0, 0))
+                gd = ImageDraw.Draw(grad)
+                for i in range(fill_px):
+                    t = i / max(1, fill_px - 1)
+                    v_g = min(1.0, v_a + (1.0 - v_a) * t * 0.55)
+                    s_g = s_a * (1.0 - t * 0.25)
+                    rr, gg, bb = colorsys.hsv_to_rgb(h_a, s_g, v_g)
+                    gd.line([(i, 0), (i, bar_h - 1)], fill=(int(rr * 255), int(gg * 255), int(bb * 255), 255))
+                mask = Image.new("L", (fill_px, bar_h), 0)
+                ImageDraw.Draw(mask).rounded_rectangle((0, 0, fill_px - 1, bar_h - 1), radius=bar_r, fill=255)
+                grad.putalpha(mask)
+                img.paste(grad, (bar_x, bar_y), grad)
+                draw = ImageDraw.Draw(img)
+
+                kx = min(bar_x + bar_w - bar_r, bar_x + fill_px)
+                ky = bar_y + bar_h // 2
+                kr = bar_r + 3
+                draw.ellipse((kx - kr, ky - kr, kx + kr, ky + kr), fill=(tar, tag, tab, 235))
+                draw.ellipse((kx - bar_r + 1, ky - bar_r + 1, kx + bar_r - 1, ky + bar_r - 1), fill=(255, 255, 255, 255))
+
+            e_m, e_s = divmod(elapsed, 60)
+            elapsed_str = f"{e_m:02d}:{e_s:02d}"
+            if duration > 0:
+                d_m, d_s = divmod(duration, 60)
+                dur_str = f"{d_m:02d}:{d_s:02d}"
+            else:
+                dur_str = "LIVE"
+
+            self._draw_shadow_text(draw, (bar_x, 208), elapsed_str, font_time, (255, 255, 255, 255))
+            db_box = font_time.getbbox(dur_str)
+            self._draw_shadow_text(draw, (bar_x + bar_w - (db_box[2] - db_box[0]), 208), dur_str, font_time, (tar, tag, tab, 255))
+
+            out_buf = io.BytesIO()
+            img.save(out_buf, format="PNG", optimize=False, compress_level=1)
+            out_buf.seek(0)
+            return out_buf
+
+        buf = await asyncio.to_thread(_render_sync)
         return discord.File(fp=buf, filename="now_playing.png")
 
     async def refresh_now_playing_card(self, guild_id: int, message: Optional[discord.Message] = None, view: Optional[discord.ui.View] = None):
@@ -2984,19 +3156,18 @@ class Music(commands.Cog):
 
             if state.get("_stopping"):
                 state["_stopping"] = False
-                state["current"] = None
-                state["transformer"] = None
+                self._reset_guild_playback_state(state, clear_queue=True, clear_session=True)
                 return
+
+            state["_intentional_skip"] = False
 
             if rapid_fail:
                 state["_rapid_fail_count"] = int(state.get("_rapid_fail_count", 0)) + 1
                 print(f"[Music Playback Guard] Rapid stream failure #{state['_rapid_fail_count']} for guild {guild_id}")
                 if state["_rapid_fail_count"] >= 3:
                     self._next_play_token(state)
-                    state["current"] = None
-                    state["transformer"] = None
-                    state["_rapid_fail_count"] = 0
                     state["queue"] = [s for s in state.get("queue", []) if not getattr(s, "is_autoplay", False)]
+                    self._reset_guild_playback_state(state, clear_queue=False, clear_session=(not state["queue"]))
                     if vc and vc.channel:
                         await self.clear_voice_channel_status(vc.channel)
                     if state.get("channel"):
@@ -3031,8 +3202,7 @@ class Music(commands.Cog):
                 asyncio.create_task(self.ensure_autoplay_queued(guild_id))
                 return
             else:
-                state["current"] = None
-                state["transformer"] = None
+                self._reset_guild_playback_state(state, clear_queue=False, clear_session=True)
                 if vc and vc.channel:
                     await self.clear_voice_channel_status(vc.channel)
                 return
@@ -3061,9 +3231,7 @@ class Music(commands.Cog):
                     return
 
                 vol = state.get("volume", 1.0)
-                ffmpeg_opts = self.get_ffmpeg_options(guild_id)
-                raw_source = discord.FFmpegPCMAudio(next_song.url, **ffmpeg_opts)
-                source = discord.PCMVolumeTransformer(raw_source, volume=vol)
+                source = self._create_audio_source(guild_id, next_song)
                 state["transformer"] = source
 
                 if vc.ws:
@@ -3238,11 +3406,8 @@ class Music(commands.Cog):
         state = self.get_state(interaction.guild.id)
         self._next_play_token(state)
         state["_stopping"] = True
-        state["loop"] = False
-        state["queue"].clear()
-        state["current"] = None
-        state["transformer"] = None
-        state["_rapid_fail_count"] = 0
+        self._reset_guild_playback_state(state, clear_queue=True, clear_session=True)
+        self._cancel_idle_timer(interaction.guild.id)
 
         if vc and vc.is_connected():
             if vc.channel:
@@ -3313,6 +3478,22 @@ class Music(commands.Cog):
             await reply_box(interaction, msg, title="VOICE CHANNEL REQUIRED", status="warning", ephemeral=True)
             return
 
+        music = music.strip()
+        if not music or len(music) > MAX_QUERY_LENGTH:
+            await reply_box(
+                interaction,
+                f"Please enter a song name or public URL under {MAX_QUERY_LENGTH} characters.",
+                title="INVALID QUERY",
+                status="warning",
+                ephemeral=True
+            )
+            return
+        if music.startswith(("http://", "https://")):
+            ok_u, err_u = is_safe_public_url(music)
+            if not ok_u:
+                await reply_box(interaction, err_u, title="BLOCKED URL", status="danger", ephemeral=True)
+                return
+
         await interaction.response.defer()
 
         vc, warn = await self.ensure_voice_connection(interaction)
@@ -3376,7 +3557,10 @@ class Music(commands.Cog):
         )
 
         if vc.is_playing() or vc.is_paused():
-            pos = self.enqueue_user_song(state, song)
+            try:
+                pos = self.enqueue_user_song(state, song)
+            except ValueError as q_err:
+                return await reply_box(interaction, str(q_err), title="QUEUE FULL", status="warning", ephemeral=True)
             mins, secs = divmod(song.duration or 0, 60)
             embed = discord.Embed(
                 title="◈  ADDED TO QUEUE",
@@ -3393,15 +3577,14 @@ class Music(commands.Cog):
                 state["current"] = song
                 self._record_requester(state, song)
                 state["_rapid_fail_count"] = 0
+                state["_intentional_skip"] = False
                 new_token = self._next_play_token(state)
                 state["_starting_playback"] = True
                 after_play = self._make_after_callback(interaction.guild.id, new_token, song, notify_err=True)
 
                 try:
                     vol = state.get("volume", 1.0)
-                    ffmpeg_opts = self.get_ffmpeg_options(interaction.guild.id)
-                    raw_source = discord.FFmpegPCMAudio(song.url, **ffmpeg_opts)
-                    source = discord.PCMVolumeTransformer(raw_source, volume=vol)
+                    source = self._create_audio_source(interaction.guild.id, song)
                     state["transformer"] = source
 
                     if vc.ws:
@@ -3452,7 +3635,9 @@ class Music(commands.Cog):
     async def _enqueue_spotify_batch(self, guild_id: int, tracks: list, requester: discord.Member):
         state = self.get_state(guild_id)
         for t in tracks[:50]:
-            if state.get("_stopping"):
+            guild = self.bot.get_guild(guild_id)
+            vc = guild.voice_client if guild else None
+            if state.get("_stopping") or not vc or not vc.is_connected() or len(state.get("queue", [])) >= MAX_QUEUE_SIZE:
                 break
             try:
                 info = await self.extract_audio_info(t["search_query"])
@@ -3468,6 +3653,8 @@ class Music(commands.Cog):
                     )
                     self.enqueue_user_song(state, song)
                     print(f"[Music] Enqueued Spotify batch track: '{song.title}' (queue: {len(state['queue'])})")
+            except ValueError:
+                break
             except Exception as e:
                 print(f"[Music] Spotify batch track error for '{t.get('title')}': {e}")
             await asyncio.sleep(0.5)
@@ -3636,11 +3823,8 @@ class Music(commands.Cog):
         state = self.get_state(interaction.guild.id)
         self._next_play_token(state)
         state["_stopping"] = True
-        state["loop"] = False
-        state["queue"].clear()
-        state["current"] = None
-        state["transformer"] = None
-        state["_rapid_fail_count"] = 0
+        self._reset_guild_playback_state(state, clear_queue=True, clear_session=True)
+        self._cancel_idle_timer(interaction.guild.id)
 
         if vc and (vc.is_playing() or vc.is_paused()):
             if vc.channel:
@@ -3688,9 +3872,7 @@ class Music(commands.Cog):
                     new_token = self._next_play_token(state)
                     await self._stop_vc_cleanly(vc, state, invalidate_token=False)
 
-                    ffmpeg_opts = self.get_ffmpeg_options(interaction.guild.id, seek_seconds=ss_pos)
-                    raw_source = discord.FFmpegPCMAudio(current.url, **ffmpeg_opts)
-                    source = discord.PCMVolumeTransformer(raw_source, volume=vol)
+                    source = self._create_audio_source(interaction.guild.id, current, seek_seconds=ss_pos)
                     state["transformer"] = source
 
                     if vc.ws:
@@ -3823,11 +4005,19 @@ class Music(commands.Cog):
 
         vc, warn = await self.ensure_voice_connection(interaction)
         if not vc:
-            return await reply_box(interaction, warn or "Could not connect to voice channel.", title="CONNECTION FAILED", status="danger")
+            is_busy = bool(warn and "already connected" in warn.lower())
+            return await reply_box(
+                interaction,
+                warn or "Could not connect to voice channel.",
+                title="VOICE CHANNEL BUSY" if is_busy else "CONNECTION FAILED",
+                status="warning" if is_busy else "danger"
+            )
 
         state = self.get_state(interaction.guild_id)
         state["channel"] = interaction.channel
         state["_stopping"] = False
+        if not vc.is_playing() and not vc.is_paused() and not state.get("current"):
+            state["session_requester_id"] = interaction.user.id
 
         added = 0
         for item in pl_tracks:
@@ -3838,11 +4028,14 @@ class Music(commands.Cog):
                 duration=item.get("duration", 0),
                 requester=interaction.user
             )
-            self.enqueue_user_song(state, song)
-            added += 1
+            try:
+                self.enqueue_user_song(state, song)
+                added += 1
+            except ValueError:
+                break
 
         if not vc.is_playing() and not vc.is_paused():
-            self.play_next(interaction.guild_id)
+            self.play_next(interaction.guild_id, expected_token=state.get("_play_token"))
 
         embed = make_box_embed(
             title="Playlist Loaded",
