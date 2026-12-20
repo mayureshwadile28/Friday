@@ -475,61 +475,69 @@ def resolve_spotify_url(url: str) -> Optional[dict]:
     return None
 
 
-# Studio Audiophile DSP & Equalization Profiles (Pure Studio Master Engine)
+# Studio Audiophile DSP & Equalization Profiles (Zero-Crackle Loud 48kHz Engine)
 AUDIO_FILTERS = {
     "studio": {
         "name": "Studio Master (Pure 48kHz High-Fidelity)",
         "emoji": "🎧",
-        "description": "Pristine 48kHz stereo audio with lookahead anti-clipping headroom",
-        "af": "aresample=48000,alimiter=limit=0.95:attack=5:release=50"
+        "description": "Loud, crisp 48kHz stereo audio with zero-crackle lookahead limiter",
+        "base_gain": 1.35,
+        "af": "aresample=48000:async=1"
     },
     "bassboost": {
         "name": "Bass Boost",
         "emoji": "🔊",
         "description": "Deep sub-bass punch with anti-clipping headroom",
-        "af": "equalizer=f=60:width_type=h:width=60:g=4,equalizer=f=120:width_type=h:width=80:g=2.5,volume=0.82,aresample=48000,alimiter=limit=0.95:attack=5:release=50"
+        "base_gain": 1.05,
+        "af": "equalizer=f=60:width_type=h:width=60:g=4.5,equalizer=f=120:width_type=h:width=80:g=2.5,aresample=48000:async=1"
     },
     "vocal": {
         "name": "Vocal / Acoustic",
         "emoji": "🎙️",
         "description": "Enhanced vocal presence and instrument clarity",
-        "af": "equalizer=f=3000:width_type=o:width=2.0:g=2.0,aresample=48000,alimiter=limit=0.95:attack=5:release=50"
+        "base_gain": 1.25,
+        "af": "equalizer=f=3000:width_type=o:width=2.0:g=2.0,aresample=48000:async=1"
     },
     "nightcore": {
         "name": "Nightcore",
         "emoji": "🌙",
         "description": "High-energy speedup (1.25x tempo + higher pitch)",
-        "af": "aresample=48000,asetrate=48000*1.25,aresample=48000,alimiter=limit=0.95:attack=5:release=50"
+        "base_gain": 1.2,
+        "af": "aresample=48000,asetrate=48000*1.25,aresample=48000:async=1"
     },
     "lofi": {
         "name": "Lo-Fi / Warm Chill",
         "emoji": "☕",
         "description": "Warm vintage analog low-pass filter",
-        "af": "lowpass=f=3200,equalizer=f=100:width_type=o:width=1.0:g=2.5,aresample=48000,alimiter=limit=0.95:attack=5:release=50"
+        "base_gain": 1.25,
+        "af": "lowpass=f=3200,equalizer=f=100:width_type=o:width=1.0:g=2.5,aresample=48000:async=1"
     },
     "treble": {
         "name": "Treble Boost",
         "emoji": "⚡",
         "description": "Crisp high-frequency clarity and vocal sparkle",
-        "af": "equalizer=f=8000:width_type=h:width=1000:g=4.5,equalizer=f=14000:width_type=h:width=2000:g=3.5,volume=0.86,aresample=48000,alimiter=limit=0.95:attack=5:release=50"
+        "base_gain": 1.05,
+        "af": "equalizer=f=8000:width_type=h:width=1000:g=4.5,equalizer=f=14000:width_type=h:width=2000:g=3.5,aresample=48000:async=1"
     },
     "8d": {
         "name": "8D Surround",
         "emoji": "🌐",
         "description": "Rotating spatial binaural 8D surround sound",
-        "af": "apulsator=hz=0.125:amount=1,aresample=48000,alimiter=limit=0.95:attack=5:release=50"
+        "base_gain": 1.25,
+        "af": "apulsator=hz=0.125:amount=1,aresample=48000:async=1"
     },
     "flat": {
         "name": "Flat / Pure Raw",
         "emoji": "🎚️",
-        "description": "Untouched original source stream",
+        "description": "Untouched original source stream (48kHz stereo)",
+        "base_gain": 1.0,
         "af": ""
     }
 }
 EQ_CYCLE = ["studio", "bassboost", "vocal", "nightcore", "lofi", "treble", "8d", "flat"]
 
-def get_ffmpeg_options(filter_key="studio", seek_seconds=0, stream_url: str = ""):
-    """Builds clean FFmpeg options with stream-aware reconnect flags and anti-clipping DSP."""
+def get_ffmpeg_options(filter_key="studio", seek_seconds=0, stream_url: str = "", extra_gain: float = 1.0):
+    """Builds low-CPU, crackle-free 48kHz FFmpeg options with float-domain loudness & level=disabled limiter."""
     before_parts = []
     if seek_seconds > 0:
         before_parts.append(f'-ss {int(seek_seconds)}')
@@ -541,14 +549,24 @@ def get_ffmpeg_options(filter_key="studio", seek_seconds=0, stream_url: str = ""
         before_parts.append('-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -nostdin')
     before = ' '.join(before_parts)
 
-    af = AUDIO_FILTERS.get(filter_key, {}).get("af", "")
-    if filter_key == "studio" and _ffmpeg_has_soxr():
-        af = "aresample=48000:resampler=soxr:precision=28,alimiter=limit=0.95:attack=5:release=50"
+    preset = AUDIO_FILTERS.get(filter_key, AUDIO_FILTERS["studio"])
+    base_af = preset.get("af", "")
+    base_gain = float(preset.get("base_gain", 1.0) or 1.0)
+    safe_extra = max(1.0, min(2.0, float(extra_gain or 1.0)))
+    total_gain = round(base_gain * safe_extra, 2)
 
-    if af:
-        options = f'-vn -sn -dn -af {af}'
+    af_parts = []
+    if base_af:
+        af_parts.append(base_af)
+    if total_gain != 1.0 or base_af:
+        if total_gain != 1.0:
+            af_parts.append(f"volume={total_gain:.2f}")
+        af_parts.append("alimiter=limit=0.95:attack=5:release=50:level=disabled")
+
+    if af_parts:
+        options = f"-vn -sn -dn -ar 48000 -ac 2 -af {','.join(af_parts)}"
     else:
-        options = '-vn -sn -dn'
+        options = "-vn -sn -dn -ar 48000 -ac 2"
     return {'before_options': before, 'options': options}
 
 FFMPEG_OPTIONS = get_ffmpeg_options("studio")
@@ -979,11 +997,7 @@ class MusicControlView(discord.ui.View):
             state = cog.get_state(gid)
             current_vol = state.get("volume", 1.0)
             new_vol = max(0.2, round(current_vol - 0.15, 2))
-            state["volume"] = new_vol
-            transformer = state.get("transformer")
-            if transformer:
-                transformer.volume = new_vol
-            await cog.refresh_now_playing_card(gid, message=interaction.message, view=self)
+            await cog.apply_volume(gid, new_vol, message=interaction.message, view=self)
             try:
                 await interaction.followup.send(embed=make_box_embed(title="Volume Lowered", description=f"Master volume adjusted to **{int(new_vol * 100)}%**.", status="audio"), ephemeral=True)
             except Exception:
@@ -1006,11 +1020,7 @@ class MusicControlView(discord.ui.View):
             state = cog.get_state(gid)
             current_vol = state.get("volume", 1.0)
             new_vol = min(2.0, round(current_vol + 0.15, 2))
-            state["volume"] = new_vol
-            transformer = state.get("transformer")
-            if transformer:
-                transformer.volume = new_vol
-            await cog.refresh_now_playing_card(gid, message=interaction.message, view=self)
+            await cog.apply_volume(gid, new_vol, message=interaction.message, view=self)
             try:
                 await interaction.followup.send(embed=make_box_embed(title="Volume Raised", description=f"Master volume adjusted to **{int(new_vol * 100)}%**.", status="audio"), ephemeral=True)
             except Exception:
@@ -1585,10 +1595,78 @@ class Music(commands.Cog):
         if not ok:
             raise ValueError(f"Blocked unsafe stream URL: {reason}")
         state = self.get_state(guild_id)
-        vol = float(state.get("volume", 1.0) or 1.0)
-        ffmpeg_opts = self.get_ffmpeg_options(guild_id, seek_seconds=seek_seconds, stream_url=song.url)
+        user_vol = max(0.01, min(2.0, float(state.get("volume", 1.0) or 1.0)))
+        # Keep Python PCMVolumeTransformer <= 1.0 to avoid int16 hard-clipping crackle;
+        # apply any boost >100% inside FFmpeg's 32-bit float domain before alimiter (level=disabled).
+        extra_gain = user_vol if user_vol > 1.0 else 1.0
+        pcm_vol = 1.0 if user_vol > 1.0 else user_vol
+        state["_ffmpeg_extra_gain"] = extra_gain
+        ffmpeg_opts = self.get_ffmpeg_options(guild_id, seek_seconds=seek_seconds, stream_url=song.url, extra_gain=extra_gain)
         raw_source = discord.FFmpegPCMAudio(song.url, **ffmpeg_opts)
-        return discord.PCMVolumeTransformer(raw_source, volume=vol)
+        return discord.PCMVolumeTransformer(raw_source, volume=pcm_vol)
+
+    async def apply_volume(self, guild_id: int, new_vol: float, message=None, view=None):
+        """Update volume cleanly without Python int16 clipping crackle above 100%."""
+        state = self.get_state(guild_id)
+        new_vol = max(0.01, min(2.0, round(float(new_vol), 2)))
+        prev_extra = float(state.get("_ffmpeg_extra_gain", 1.0) or 1.0)
+        new_extra = new_vol if new_vol > 1.0 else 1.0
+        state["volume"] = new_vol
+
+        guild = self.bot.get_guild(guild_id)
+        vc = guild.voice_client if guild else None
+        current = state.get("current")
+
+        if vc and (vc.is_playing() or vc.is_paused()) and current and abs(new_extra - prev_extra) >= 0.01:
+            async with self._get_play_lock(guild_id):
+                elapsed = int(self.get_elapsed_seconds(state, current.duration or 0))
+                ss_pos = max(0, min(elapsed, (current.duration or 3600) - 2))
+                state["_switching_filter"] = True
+                try:
+                    new_token = self._next_play_token(state)
+                    await self._stop_vc_cleanly(vc, state, invalidate_token=False)
+                    source = self._create_audio_source(guild_id, current, seek_seconds=ss_pos)
+                    state["transformer"] = source
+                    self.reset_track_timer(state, seek_seconds=ss_pos)
+                    state["_playback_started_at"] = time.time()
+                    vc.play(source, after=self._make_after_callback(guild_id, new_token, current))
+                finally:
+                    state["_switching_filter"] = False
+        elif state.get("transformer"):
+            state["transformer"].volume = min(1.0, new_vol)
+
+        asyncio.create_task(self.refresh_now_playing_card(guild_id, message=message, view=view))
+
+    async def _send_now_playing_panel(self, guild_id: int, song: Song, vol: float, send_fn, expected_token: int):
+        """Render and send the Now Playing card asynchronously so audio starts instantly."""
+        state = self.get_state(guild_id)
+        old_msg = state.get("np_message")
+        if old_msg:
+            try:
+                await asyncio.wait_for(old_msg.delete(), timeout=2.5)
+            except Exception:
+                pass
+        if state.get("_play_token") != expected_token or state.get("_stopping"):
+            return
+        view = MusicControlView(self, guild_id)
+        try:
+            card_file = await asyncio.wait_for(self.generate_music_card(song, guild_id), timeout=10.0)
+            if state.get("_play_token") != expected_token or state.get("_stopping"):
+                return
+            msg = await send_fn(file=card_file, view=view)
+            if state.get("_play_token") == expected_token:
+                state["np_message"] = msg
+        except Exception as card_err:
+            print(f"[Music] Card render fallback: {card_err}")
+            if state.get("_play_token") != expected_token or state.get("_stopping"):
+                return
+            try:
+                embed = self.create_now_playing_embed(song, vol, guild_id)
+                msg = await send_fn(embed=embed, view=view)
+                if state.get("_play_token") == expected_token:
+                    state["np_message"] = msg
+            except Exception as e2:
+                print(f"[Music] Fallback Now Playing send failed: {e2}")
 
     def _make_after_callback(self, guild_id: int, token: int, song: Song, notify_err: bool = False):
         def _after(err):
@@ -2248,10 +2326,10 @@ class Music(commands.Cog):
             state["last_played"] = last_song
         await self.ensure_autoplay_queued(guild_id)
 
-    def get_ffmpeg_options(self, guild_id: int, seek_seconds: int = 0, stream_url: str = ""):
+    def get_ffmpeg_options(self, guild_id: int, seek_seconds: int = 0, stream_url: str = "", extra_gain: float = 1.0):
         state = self.get_state(guild_id)
         f_key = state.get("filter", "studio")
-        return get_ffmpeg_options(f_key, seek_seconds=seek_seconds, stream_url=stream_url)
+        return get_ffmpeg_options(f_key, seek_seconds=seek_seconds, stream_url=stream_url, extra_gain=extra_gain)
 
     def get_resp(self, guild_id: int, key: str, default: str, **kwargs) -> str:
         gid_str = str(guild_id)
@@ -3286,12 +3364,6 @@ class Music(commands.Cog):
                 source = self._create_audio_source(guild_id, next_song)
                 state["transformer"] = source
 
-                if vc.ws:
-                    try:
-                        await vc.ws.speak(discord.SpeakingState.voice)
-                    except Exception:
-                        pass
-
                 await self._stop_vc_cleanly(vc, state, invalidate_token=False)
 
                 if state.get("_stopping") or state.get("_play_token") != new_token:
@@ -3311,33 +3383,18 @@ class Music(commands.Cog):
                     asyncio.create_task(self.set_voice_channel_status(vc.channel, status_title))
 
                 vc.play(source, after=after_play)
+                if vc.ws:
+                    asyncio.create_task(vc.ws.speak(discord.SpeakingState.voice))
                 # Only fetch immediately if track has no known duration and queue is empty;
                 # normal tracks pre-fetch ~10-18s before ending inside music_card_updater.
                 if state.get("autoplay") and not state.get("queue") and not int(getattr(next_song, "duration", 0) or 0):
                     asyncio.create_task(self.ensure_autoplay_queued(guild_id))
 
                 if state["channel"]:
-                    view = MusicControlView(self, guild_id)
-
-                    old_msg = state.get("np_message")
-                    if old_msg:
-                        try:
-                            await old_msg.delete()
-                        except Exception:
-                            pass
-
-                    try:
-                        card_file = await self.generate_music_card(next_song, guild_id)
-                        msg = await state["channel"].send(file=card_file, view=view)
-                        state["np_message"] = msg
-                    except Exception as e:
-                        print(f"[Music] Card render note, using embed fallback: {e}")
-                        try:
-                            embed = self.create_now_playing_embed(next_song, vol, guild_id)
-                            msg = await state["channel"].send(embed=embed, view=view)
-                            state["np_message"] = msg
-                        except Exception as e2:
-                            print(f"[Music] Fallback Now Playing send failed: {e2}")
+                    ch_ref = state["channel"]
+                    asyncio.create_task(
+                        self._send_now_playing_panel(guild_id, next_song, vol, ch_ref.send, new_token)
+                    )
             except Exception as e:
                 print(f"[Music] Playback error on '{next_song.title}': {e}. Attempting stream refresh...")
                 if not getattr(next_song, "_refreshed", False):
@@ -3632,18 +3689,15 @@ class Music(commands.Cog):
                     source = self._create_audio_source(guild.id, song)
                     state["transformer"] = source
 
-                    if vc.ws:
-                        try:
-                            await asyncio.wait_for(vc.ws.speak(discord.SpeakingState.voice), timeout=2.0)
-                        except Exception:
-                            pass
-
                     await self._stop_vc_cleanly(vc, state, invalidate_token=False)
 
                     self.reset_track_timer(state)
                     state["_playback_started_at"] = time.time()
                     state["last_played"] = song
+                    # Start audio FIRST immediately; send speaking state & render panel in background!
                     vc.play(source, after=after_play)
+                    if vc.ws:
+                        asyncio.create_task(vc.ws.speak(discord.SpeakingState.voice))
                     if state.get("autoplay") and not state.get("queue") and not int(getattr(song, "duration", 0) or 0):
                         asyncio.create_task(self.ensure_autoplay_queued(guild.id))
 
@@ -3651,23 +3705,7 @@ class Music(commands.Cog):
                         status_title = f"♪ {song.title}"[:48]
                         asyncio.create_task(self.set_voice_channel_status(vc.channel, status_title))
 
-                    view = MusicControlView(self, guild.id)
-                    old_msg = state.get("np_message")
-                    if old_msg:
-                        try:
-                            await asyncio.wait_for(old_msg.delete(), timeout=3.0)
-                        except Exception:
-                            pass
-
-                    try:
-                        card_file = await asyncio.wait_for(self.generate_music_card(song, guild.id), timeout=10.0)
-                        msg = await send_fn(file=card_file, view=view)
-                        state["np_message"] = msg
-                    except Exception as card_err:
-                        print(f"[Music] Card render fallback in play: {card_err}")
-                        embed = self.create_now_playing_embed(song, vol, guild.id)
-                        msg = await send_fn(embed=embed, view=view)
-                        state["np_message"] = msg
+                    asyncio.create_task(self._send_now_playing_panel(guild.id, song, vol, send_fn, new_token))
                 except Exception as e:
                     await send_fn(
                         embed=make_box_embed(title="STREAM ERROR", description=f"Error initializing audio stream: {e}", status="danger")
@@ -3868,10 +3906,7 @@ class Music(commands.Cog):
                 await _send_prefix(embed=make_box_embed(title="INVALID VOLUME", description=f"Usage: `{music_prefix}vol <1-200>`", status="warning"))
                 return
             new_vol = round(pct / 100.0, 2)
-            state["volume"] = new_vol
-            if state.get("transformer"):
-                state["transformer"].volume = new_vol
-            await self.refresh_now_playing_card(message.guild.id)
+            await self.apply_volume(message.guild.id, new_vol)
             await _send_prefix(embed=make_box_embed(title="VOLUME ADJUSTED", description=f"Master volume set to **{pct}%**.", status="info"))
 
     async def _enqueue_spotify_batch(self, guild_id: int, tracks: list, requester: discord.Member):
@@ -3975,13 +4010,8 @@ class Music(commands.Cog):
             await reply_box(interaction, "Please specify a volume percentage between 1% and 200%.", title="INVALID VOLUME", status="warning", ephemeral=True)
             return
 
-        state = self.get_state(interaction.guild.id)
         new_vol = round(percent / 100.0, 2)
-        state["volume"] = new_vol
-        transformer = state.get("transformer")
-        if transformer:
-            transformer.volume = new_vol
-        await self.refresh_now_playing_card(interaction.guild.id)
+        await self.apply_volume(interaction.guild.id, new_vol)
 
         await reply_box(interaction, f"Master volume adjusted to **{percent}%**.", title="VOLUME ADJUSTED", status="info")
 
