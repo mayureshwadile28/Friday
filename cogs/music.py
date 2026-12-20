@@ -3005,7 +3005,7 @@ class Music(commands.Cog):
                             }
                     except Exception as yt_item_err:
                         err_low = str(yt_item_err).lower()
-                        if any(k in err_low for k in ('not a bot', 'requested format is not available', 'only images are available', 'needs to be reloaded')):
+                        if any(k in err_low for k in ('not a bot', 'requested format is not available', 'only images are available', 'needs to be reloaded', 'no player url available')):
                             raise
                         continue
                 return None
@@ -3111,17 +3111,40 @@ class Music(commands.Cog):
             if not fallback_text or fallback_text.startswith(("http://", "https://")):
                 raise Exception("YouTube stream unavailable right now and no fallback title could be resolved.")
 
+            # Resolve canonical (Artist, Title, Duration) from global iTunes catalog when YouTube is unavailable
+            # so SoundCloud/JioSaavn never pick unrelated songs (e.g. "FROSTY THE SNOWMAN" for "snowman").
+            canon_query = fallback_text
+            canon_artist = None
+            canon_dur = 0
+            if not is_url:
+                try:
+                    canon = self._itunes_canonical_lookup(fallback_text)
+                    if canon:
+                        c_art, c_track, c_dur = canon
+                        orig_stop = {'song', 'songs', 'video', 'audio', 'mp3', 'track', 'full', 'official', 'lyrics'}
+                        orig_words = [w.lower() for w in re.findall(r'\w+', fallback_text) if w.lower() not in orig_stop]
+                        if self.matches_core_query(c_track, f"{c_track} {c_art}", orig_words):
+                            canon_artist = c_art
+                            canon_dur = int(c_dur or 0)
+                            clean_c_track = re.sub(r'\s*\(From\s+["\'].*?["\']\)', '', c_track, flags=re.IGNORECASE).strip()
+                            canon_query = f"{c_art} {clean_c_track}".strip()
+                            print(f"[Music] Canonical match: '{fallback_text}' -> '{canon_query}' ({canon_dur}s)")
+                except Exception as canon_err:
+                    print(f"[Music] Canonical lookup note: {canon_err}")
+
             q_lower = fallback_text.lower()
             is_indian = any(k in q_lower for k in indian_keywords) or self._detect_language(fallback_text) in ("hindi", "punjabi")
 
             if is_indian:
                 if not saavn_checked:
-                    saavn_res = _extract_saavn(fallback_text)
+                    saavn_res = _extract_saavn(canon_query, required_artist=canon_artist)
                     if saavn_res:
                         print(f"[Music] Resolved via JioSaavn: {saavn_res.get('title')}")
                         return saavn_res
                 try:
-                    sc_res = _extract_sc(fallback_text)
+                    sc_res = _extract_sc(canon_query, required_artist=canon_artist, expected_dur=canon_dur)
+                    if not sc_res and canon_query != fallback_text:
+                        sc_res = _extract_sc(fallback_text)
                     if sc_res:
                         print(f"[Music] Resolved via SoundCloud: {sc_res.get('title')}")
                         return sc_res
@@ -3129,22 +3152,24 @@ class Music(commands.Cog):
                     print(f"[Music] SoundCloud extraction note: {e2}")
             else:
                 # Non-Indian queries try popular (>=100k plays) 320kbps JioSaavn studio originals first
-                # so blocked-YouTube VMs don't hit SoundCloud DRM errors and fall back to random reuploads.
+                # (when available in VM region), then SoundCloud guarded by canonical artist & duration.
                 if not saavn_checked:
-                    saavn_res = _extract_saavn(fallback_text, min_plays=100000)
+                    saavn_res = _extract_saavn(canon_query, required_artist=canon_artist, min_plays=100000)
                     if saavn_res:
                         print(f"[Music] Resolved via JioSaavn: {saavn_res.get('title')}")
                         return saavn_res
 
                 try:
-                    sc_res = _extract_sc(fallback_text)
+                    sc_res = _extract_sc(canon_query, required_artist=canon_artist, expected_dur=canon_dur)
+                    if not sc_res and canon_query != fallback_text:
+                        sc_res = _extract_sc(fallback_text)
                     if sc_res:
                         print(f"[Music] Resolved via SoundCloud: {sc_res.get('title')}")
                         return sc_res
                 except Exception as e2:
                     print(f"[Music] SoundCloud extraction note: {e2}")
 
-            raise Exception("Could not find an audio stream for this track. Please check the song name or provide a direct audio link.")
+            raise Exception("Could not find an exact playable original stream for this track (YouTube is rate-limiting this server and other sources only had DRM previews or wrong matches).")
 
         try:
             result = await asyncio.wait_for(loop.run_in_executor(None, _extract), timeout=30.0)
