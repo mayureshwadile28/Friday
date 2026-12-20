@@ -21,6 +21,7 @@ import shutil
 import socket
 import ipaddress
 import subprocess
+import threading
 from typing import Optional, Tuple, List, Dict, Any
 from PIL import Image, ImageDraw, ImageFilter, ImageEnhance, ImageStat
 from database import db
@@ -538,9 +539,12 @@ EQ_CYCLE = ["studio", "bassboost", "vocal", "nightcore", "lofi", "treble", "8d",
 
 def get_ffmpeg_options(filter_key="studio", seek_seconds=0, stream_url: str = "", extra_gain: float = 1.0):
     """Builds fast-start, zero-crackle 48kHz FFmpeg options without async=1 2x speed-bursts."""
-    before_parts = ['-probesize 32768 -analyzeduration 0']
+    before_parts = []
     if seek_seconds > 0:
-        before_parts.append(f'-ss {int(seek_seconds)}')
+        # Put -ss before -i with modest probing so remote seeks stay fast without losing container headers
+        before_parts.append(f'-ss {int(seek_seconds)} -probesize 131072 -analyzeduration 500000')
+    else:
+        before_parts.append('-probesize 32768 -analyzeduration 0')
     u_low = (stream_url or "").lower()
     is_hls = (".m3u8" in u_low) or ("manifest.googlevideo.com" in u_low) or ("/hls" in u_low)
     if is_hls:
@@ -563,10 +567,11 @@ def get_ffmpeg_options(filter_key="studio", seek_seconds=0, stream_url: str = ""
             af_parts.append(f"volume={total_gain:.2f}")
         af_parts.append("alimiter=limit=0.95:attack=5:release=50:level=disabled")
 
+    # discord.FFmpegPCMAudio already supplies -f s16le -ar 48000 -ac 2
     if af_parts:
-        options = f"-vn -sn -dn -ar 48000 -ac 2 -af {','.join(af_parts)}"
+        options = f"-vn -sn -dn -af {','.join(af_parts)}"
     else:
-        options = "-vn -sn -dn -ar 48000 -ac 2"
+        options = "-vn -sn -dn"
     return {'before_options': before, 'options': options}
 
 FFMPEG_OPTIONS = get_ffmpeg_options("studio")
@@ -582,6 +587,35 @@ class Song:
         self.thumbnail = thumbnail
         self.is_autoplay = is_autoplay
         self.uploader = uploader or ""
+
+
+class _PrimedAudioSource(discord.AudioSource):
+    """Wraps a PCMVolumeTransformer with a pre-verified first 20ms frame so swaps never go silent."""
+    def __init__(self, inner: discord.PCMVolumeTransformer, first_chunk: bytes):
+        self._inner = inner
+        self._first_chunk: Optional[bytes] = first_chunk
+
+    @property
+    def volume(self) -> float:
+        return self._inner.volume
+
+    @volume.setter
+    def volume(self, value: float) -> None:
+        self._inner.volume = value
+
+    def is_opus(self) -> bool:
+        return self._inner.is_opus()
+
+    def read(self) -> bytes:
+        if self._first_chunk is not None:
+            chunk = self._first_chunk
+            self._first_chunk = None
+            return chunk
+        return self._inner.read()
+
+    def cleanup(self) -> None:
+        self._first_chunk = None
+        self._inner.cleanup()
 
 
 def resolve_user_playlist_name(user_pls: dict, query: str) -> Optional[str]:
@@ -1253,54 +1287,42 @@ class MusicControlView(discord.ui.View):
                 pass
 
             new_eq = chosen
-            state["filter"] = new_eq
             profile = AUDIO_FILTERS.get(new_eq, AUDIO_FILTERS["studio"])
 
             vc = interaction.guild.voice_client if interaction.guild else None
 
-            if vc and (vc.is_playing() or vc.is_paused()) and current:
-                vol = state.get("volume", 1.0)
-                elapsed = int(cog.get_elapsed_seconds(state, current.duration or 0))
-                dur = current.duration or 3600
-                ss_pos = max(0, min(elapsed, dur - 2))
-
-                async def _apply_eq_seamless():
-                    async with cog._get_play_lock(gid):
-                        try:
-                            state["_switching_filter"] = True
-                            new_token = cog._next_play_token(state)
-                            await cog._stop_vc_cleanly(vc, state, invalidate_token=False)
-
-                            source = cog._create_audio_source(gid, current, seek_seconds=ss_pos)
-                            state["transformer"] = source
-                            cog.reset_track_timer(state, seek_seconds=ss_pos)
-                            state["_playback_started_at"] = time.time()
-
-                            if vc.ws:
-                                try:
-                                    await vc.ws.speak(discord.SpeakingState.voice)
-                                except Exception:
-                                    pass
-
-                            after_play = cog._make_after_callback(gid, new_token, current)
-                            vc.play(source, after=after_play)
-
-                            np_msg = interaction.message or state.get("np_message")
-                            await cog.refresh_now_playing_card(gid, message=np_msg, view=self)
-                        except Exception as err:
-                            print(f"[Music EQ Switch Error] {err}")
-                        finally:
-                            state["_switching_filter"] = False
-
-                asyncio.create_task(_apply_eq_seamless())
+            if vc and vc.is_connected() and current and not state.get("_stopping"):
+                ok, actual_seek, err_msg = await cog._restart_current_stream(
+                    gid,
+                    new_filter=new_eq,
+                    message=(interaction.message or state.get("np_message")),
+                    view=self
+                )
+                if ok:
+                    mins, secs = divmod(actual_seek, 60)
+                    desc = (
+                        f"Equalizer Profile: **{profile['name']}**\n"
+                        f"{profile['description']}\n"
+                        f"*Audio switched cleanly at `{mins:02d}:{secs:02d}`.*"
+                    )
+                    status = "audio"
+                    title = "Equalizer Updated"
+                else:
+                    desc = (
+                        f"Could not switch audio to **{profile['name']}** (`{err_msg}`).\n"
+                        f"*Previous playback state was preserved so audio doesn't cut out.*"
+                    )
+                    status = "warning"
+                    title = "Equalizer Switch Failed"
+            else:
+                state["filter"] = new_eq
+                desc = f"Equalizer Profile: **{profile['name']}**\n{profile['description']}\n*Will apply to the next track played.*"
+                status = "audio"
+                title = "Equalizer Updated"
 
             try:
                 await interaction.followup.send(
-                    embed=make_box_embed(
-                        title="Equalizer Updated",
-                        description=f"Equalizer Profile: **{profile['name']}**\n{profile['description']}\n*Seamless real-time mastering engaged without restarting track.*",
-                        status="audio"
-                    ),
+                    embed=make_box_embed(title=title, description=desc, status=status),
                     ephemeral=True
                 )
             except Exception:
@@ -1641,15 +1663,25 @@ class Music(commands.Cog):
     async def _stop_vc_cleanly(self, vc, state: dict, invalidate_token: bool = True):
         if invalidate_token:
             self._next_play_token(state)
-        if vc and (vc.is_playing() or vc.is_paused()):
+        if not vc:
+            return
+        old_player = getattr(vc, "_player", None)
+        if vc.is_playing() or vc.is_paused() or old_player is not None:
             try:
                 vc.stop()
             except Exception:
                 pass
-            for _ in range(15):
+            # discord.py's vc.stop() clears _player without joining the thread; wait briefly so
+            # the old AudioPlayer flushes trailing silence and exits before a new player starts.
+            if isinstance(old_player, threading.Thread) and old_player.is_alive():
+                try:
+                    await asyncio.to_thread(old_player.join, 0.5)
+                except Exception:
+                    pass
+            for _ in range(10):
                 if not (vc.is_playing() or vc.is_paused()):
                     break
-                await asyncio.sleep(0.03)
+                await asyncio.sleep(0.02)
 
     def _reset_guild_playback_state(self, state: dict, clear_queue: bool = False, clear_session: bool = False):
         state["loop"] = False
@@ -1665,20 +1697,192 @@ class Music(commands.Cog):
             state["_card_cache"] = None
         self.reset_track_timer(state)
 
-    def _create_audio_source(self, guild_id: int, song: Song, seek_seconds: int = 0) -> discord.PCMVolumeTransformer:
-        ok, reason = is_safe_public_url(song.url)
+    def _create_audio_source(
+        self,
+        guild_id: int,
+        song: Song,
+        seek_seconds: int = 0,
+        filter_key: Optional[str] = None,
+        volume: Optional[float] = None,
+        stream_url: Optional[str] = None,
+    ) -> discord.PCMVolumeTransformer:
+        target_url = stream_url or song.url
+        ok, reason = is_safe_public_url(target_url)
         if not ok:
             raise ValueError(f"Blocked unsafe stream URL: {reason}")
         state = self.get_state(guild_id)
-        user_vol = max(0.01, min(2.0, float(state.get("volume", 1.0) or 1.0)))
+        f_key = filter_key if filter_key is not None else state.get("filter", "studio")
+        user_vol = max(0.01, min(2.0, float((volume if volume is not None else state.get("volume", 1.0)) or 1.0)))
         # Keep Python PCMVolumeTransformer <= 1.0 to avoid int16 hard-clipping crackle;
         # apply any boost >100% inside FFmpeg's 32-bit float domain before alimiter (level=disabled).
         extra_gain = user_vol if user_vol > 1.0 else 1.0
         pcm_vol = 1.0 if user_vol > 1.0 else user_vol
-        state["_ffmpeg_extra_gain"] = extra_gain
-        ffmpeg_opts = self.get_ffmpeg_options(guild_id, seek_seconds=seek_seconds, stream_url=song.url, extra_gain=extra_gain)
-        raw_source = discord.FFmpegPCMAudio(song.url, **ffmpeg_opts)
+        ffmpeg_opts = get_ffmpeg_options(f_key, seek_seconds=seek_seconds, stream_url=target_url, extra_gain=extra_gain)
+        raw_source = discord.FFmpegPCMAudio(target_url, **ffmpeg_opts)
         return discord.PCMVolumeTransformer(raw_source, volume=pcm_vol)
+
+    async def _prime_audio_source(
+        self,
+        guild_id: int,
+        song: Song,
+        seek_seconds: int,
+        filter_key: str,
+        volume: float,
+        stream_url: str,
+        timeout: float = 8.0,
+    ) -> tuple[Optional[_PrimedAudioSource], str]:
+        """Start FFmpeg and confirm the first 20ms PCM frame arrives before tearing down active audio."""
+        src = None
+        try:
+            src = self._create_audio_source(
+                guild_id,
+                song,
+                seek_seconds=seek_seconds,
+                filter_key=filter_key,
+                volume=volume,
+                stream_url=stream_url,
+            )
+            first_chunk = await asyncio.wait_for(asyncio.to_thread(src.read), timeout=timeout)
+            if first_chunk:
+                return _PrimedAudioSource(src, first_chunk), ""
+            raw = getattr(src, "original", None)
+            err = getattr(raw, "_current_error", None)
+            err_msg = str(err) if err else "Empty PCM output from FFmpeg"
+            try:
+                src.cleanup()
+            except Exception:
+                pass
+            return None, err_msg
+        except asyncio.TimeoutError:
+            if src is not None:
+                try:
+                    src.cleanup()
+                except Exception:
+                    pass
+            return None, f"FFmpeg timed out after {timeout:.1f}s"
+        except Exception as e:
+            if src is not None:
+                try:
+                    src.cleanup()
+                except Exception:
+                    pass
+            return None, str(e)
+
+    async def _restart_current_stream(
+        self,
+        guild_id: int,
+        seek_seconds: Optional[int] = None,
+        new_filter: Optional[str] = None,
+        new_volume: Optional[float] = None,
+        message=None,
+        view=None,
+    ) -> tuple[bool, int, str]:
+        """Safely restart the active track for EQ or >100% volume changes with priming, thread join, and fallbacks."""
+        refresh_needed = False
+        result: tuple[bool, int, str] = (False, 0, "no_active_stream")
+        state = self.get_state(guild_id)
+
+        async with self._get_play_lock(guild_id):
+            guild = self.bot.get_guild(guild_id)
+            vc = guild.voice_client if guild else None
+            current = state.get("current")
+            if not vc or not vc.is_connected() or not current or state.get("_stopping"):
+                if new_filter is not None:
+                    state["filter"] = new_filter
+                if new_volume is not None:
+                    state["volume"] = max(0.01, min(2.0, round(float(new_volume), 2)))
+                return (False, 0, "no_active_stream")
+
+            target_filter = new_filter if new_filter is not None else state.get("filter", "studio")
+            target_volume = (
+                max(0.01, min(2.0, round(float(new_volume), 2)))
+                if new_volume is not None
+                else max(0.01, min(2.0, float(state.get("volume", 1.0) or 1.0)))
+            )
+            dur = int(getattr(current, "duration", 0) or 0)
+            if seek_seconds is None:
+                elapsed = int(self.get_elapsed_seconds(state, dur))
+                ss_pos = max(0, min(elapsed, dur - 2)) if dur > 2 else 0
+            else:
+                ss_pos = max(0, min(int(seek_seconds), dur - 2)) if dur > 2 else max(0, int(seek_seconds))
+
+            was_paused = bool(vc.is_paused())
+            used_url = current.url
+            actual_seek = ss_pos
+            primed, last_err = await self._prime_audio_source(
+                guild_id, current, ss_pos, target_filter, target_volume, used_url
+            )
+
+            # Fallback 1: refresh potentially expired stream URL and retry at the same seek offset
+            if primed is None:
+                print(f"[Music Switch] Priming failed for '{current.title}' (filter={target_filter}, ss={ss_pos}): {last_err}")
+                ref_target = (
+                    current.webpage_url
+                    if getattr(current, "webpage_url", None) and current.webpage_url.startswith(("http://", "https://"))
+                    else current.title
+                )
+                try:
+                    info = await self.extract_audio_info(ref_target, title_hint=current.title)
+                    if info and info.get("url"):
+                        used_url = info["url"]
+                        primed, last_err = await self._prime_audio_source(
+                            guild_id, current, ss_pos, target_filter, target_volume, used_url
+                        )
+                except Exception as ref_err:
+                    last_err = str(ref_err)
+                    print(f"[Music Switch] Stream refresh note: {ref_err}")
+
+            # Fallback 2: if seeking itself failed on this CDN/container, restart cleanly from 00:00
+            if primed is None and ss_pos > 0:
+                print(f"[Music Switch] Seek at {ss_pos}s failed; retrying from 00:00 for '{current.title}'.")
+                actual_seek = 0
+                primed, last_err = await self._prime_audio_source(
+                    guild_id, current, 0, target_filter, target_volume, used_url
+                )
+
+            if primed is None:
+                print(f"[Music Switch Error] All attempts failed for '{current.title}': {last_err}")
+                return (False, 0, last_err or "Stream failed to restart")
+
+            state["_switching_filter"] = True
+            try:
+                new_token = self._next_play_token(state)
+                await self._stop_vc_cleanly(vc, state, invalidate_token=False)
+
+                state["filter"] = target_filter
+                state["volume"] = target_volume
+                state["_ffmpeg_extra_gain"] = target_volume if target_volume > 1.0 else 1.0
+                if used_url and used_url != current.url:
+                    current.url = used_url
+                state["transformer"] = primed
+                self.reset_track_timer(state, seek_seconds=actual_seek)
+                state["_playback_started_at"] = time.time()
+
+                after_play = self._make_after_callback(guild_id, new_token, current)
+                vc.play(primed, after=after_play)
+                if was_paused:
+                    try:
+                        vc.pause()
+                        self.mark_paused(state)
+                    except Exception:
+                        pass
+
+                refresh_needed = True
+                result = (True, actual_seek, "")
+            except Exception as err:
+                try:
+                    primed.cleanup()
+                except Exception:
+                    pass
+                print(f"[Music Switch Error] {err}")
+                result = (False, 0, str(err))
+            finally:
+                # Clear _switching_filter immediately before any slow card render/upload!
+                state["_switching_filter"] = False
+
+        if refresh_needed:
+            asyncio.create_task(self.refresh_now_playing_card(guild_id, message=message, view=view))
+        return result
 
     async def apply_volume(self, guild_id: int, new_vol: float, message=None, view=None):
         """Update volume cleanly without Python int16 clipping crackle above 100%."""
@@ -1686,28 +1890,18 @@ class Music(commands.Cog):
         new_vol = max(0.01, min(2.0, round(float(new_vol), 2)))
         prev_extra = float(state.get("_ffmpeg_extra_gain", 1.0) or 1.0)
         new_extra = new_vol if new_vol > 1.0 else 1.0
-        state["volume"] = new_vol
 
         guild = self.bot.get_guild(guild_id)
         vc = guild.voice_client if guild else None
         current = state.get("current")
 
         if vc and (vc.is_playing() or vc.is_paused()) and current and abs(new_extra - prev_extra) >= 0.01:
-            async with self._get_play_lock(guild_id):
-                elapsed = int(self.get_elapsed_seconds(state, current.duration or 0))
-                ss_pos = max(0, min(elapsed, (current.duration or 3600) - 2))
-                state["_switching_filter"] = True
-                try:
-                    new_token = self._next_play_token(state)
-                    await self._stop_vc_cleanly(vc, state, invalidate_token=False)
-                    source = self._create_audio_source(guild_id, current, seek_seconds=ss_pos)
-                    state["transformer"] = source
-                    self.reset_track_timer(state, seek_seconds=ss_pos)
-                    state["_playback_started_at"] = time.time()
-                    vc.play(source, after=self._make_after_callback(guild_id, new_token, current))
-                finally:
-                    state["_switching_filter"] = False
-        elif state.get("transformer"):
+            await self._restart_current_stream(guild_id, new_volume=new_vol, message=message, view=view)
+            return
+
+        state["volume"] = new_vol
+        state["_ffmpeg_extra_gain"] = new_extra
+        if state.get("transformer"):
             state["transformer"].volume = min(1.0, new_vol)
 
         asyncio.create_task(self.refresh_now_playing_card(guild_id, message=message, view=view))
@@ -4239,50 +4433,32 @@ class Music(commands.Cog):
         if not await self._enforce_control_permission(interaction):
             return
         state = self.get_state(interaction.guild.id)
-        state["filter"] = preset
         profile = AUDIO_FILTERS.get(preset, AUDIO_FILTERS["studio"])
 
         vc = interaction.guild.voice_client
-        if vc and (vc.is_playing() or vc.is_paused()) and state.get("current"):
+        if vc and vc.is_connected() and state.get("current") and not state.get("_stopping"):
             await interaction.response.defer()
-            async with self._get_play_lock(interaction.guild.id):
-                current = state["current"]
-                vol = state.get("volume", 1.0)
-
-                elapsed = int(self.get_elapsed_seconds(state, current.duration or 0))
-                ss_pos = max(0, elapsed - 1)
-
-                state["_switching_filter"] = True
-                try:
-                    new_token = self._next_play_token(state)
-                    await self._stop_vc_cleanly(vc, state, invalidate_token=False)
-
-                    source = self._create_audio_source(interaction.guild.id, current, seek_seconds=ss_pos)
-                    state["transformer"] = source
-
-                    if vc.ws:
-                        try:
-                            asyncio.run_coroutine_threadsafe(vc.ws.speak(discord.SpeakingState.voice), self.bot.loop)
-                        except Exception:
-                            pass
-
-                    after_play = self._make_after_callback(interaction.guild.id, new_token, current)
-                    self.reset_track_timer(state, seek_seconds=ss_pos)
-                    state["_playback_started_at"] = time.time()
-                    vc.play(source, after=after_play)
-                finally:
-                    state["_switching_filter"] = False
-
-            await self.refresh_now_playing_card(interaction.guild.id)
-
-            mins, secs = divmod(ss_pos, 60)
-            await reply_box(
-                interaction,
-                f"DSP mastering switched to **{profile['name']}**.\n\n*{profile['description']}*\n• Resumed in real time at `{mins:02d}:{secs:02d}` without restarting track.",
-                title="EQ FILTER APPLIED",
-                status="success"
+            ok, actual_seek, err_msg = await self._restart_current_stream(
+                interaction.guild.id,
+                new_filter=preset,
             )
+            if ok:
+                mins, secs = divmod(actual_seek, 60)
+                await reply_box(
+                    interaction,
+                    f"DSP mastering switched to **{profile['name']}**.\n\n*{profile['description']}*\n• Resumed cleanly at `{mins:02d}:{secs:02d}`.",
+                    title="EQ FILTER APPLIED",
+                    status="success"
+                )
+            else:
+                await reply_box(
+                    interaction,
+                    f"Could not switch DSP mastering to **{profile['name']}** (`{err_msg}`).\nPrevious playback state was preserved.",
+                    title="EQ FILTER FAILED",
+                    status="warning"
+                )
         else:
+            state["filter"] = preset
             await reply_box(
                 interaction,
                 f"Master profile set to **{profile['name']}**.\n*{profile['description']}*\nWill apply to the next track played.",
