@@ -1450,6 +1450,35 @@ class Music(commands.Cog):
         (re.compile(r'\b18\+\b|\bnsfw\b|\bsexy\b|\bhot\s+(?:scene|video)\b|\berotic\b|\buncensored\b', re.I), 'nsfw'),
     ]
 
+    GENERIC_QUALIFIER_WORDS = {
+        'song', 'songs', 'video', 'audio', 'mp3', 'track', 'full', 'official',
+        'lyrics', 'lyric', 'coke', 'studio', 'bharat', 'pakistan', 'season',
+        'hindi', 'punjabi', 'bollywood', 'tamil', 'telugu', 'malayalam',
+        'english', 'new', 'latest', 'trending', 'viral', 't', 'series',
+        'tseries', 'zee', 'sony', 'yrf', 'tips', 'music', 'hd', '4k'
+    }
+
+    @classmethod
+    def matches_core_query(cls, title_text: str, full_text: str, q_words: list) -> bool:
+        """Reject candidates that only match generic qualifiers (e.g. 'coke studio') while missing the actual song name."""
+        if not q_words:
+            return False
+        t_low = (title_text or "").lower()
+        f_low = (full_text or "").lower()
+        core_words = [w for w in q_words if w not in cls.GENERIC_QUALIFIER_WORDS and len(w) >= 2]
+        if not core_words:
+            return sum(1 for w in q_words if w in f_low) >= max(1, (len(q_words) + 1) // 2)
+        # First core word (song name) must appear, or for multi-word queries at least 60% of core words incl. one in title
+        if core_words[0] not in f_low and not (len(core_words) >= 2 and sum(1 for w in core_words if w in t_low) >= math.ceil(len(core_words) * 0.6)):
+            return False
+        title_hits = sum(1 for w in core_words if w in t_low)
+        full_hits = sum(1 for w in core_words if w in f_low)
+        if title_hits == 0:
+            return False
+        if len(core_words) >= 2 and full_hits < math.ceil(len(core_words) * 0.6):
+            return False
+        return True
+
     @classmethod
     def score_variant_adjustment(cls, candidate_text: str, query_lower: str) -> int:
         """Heavily penalize mashups, remixes, covers, slowed/reverb, live, etc. unless the user asked for them."""
@@ -1462,8 +1491,9 @@ class Music(commands.Cog):
                     adj += 35  # User explicitly asked for this variant
                 else:
                     adj -= 220
-        # Penalize "Song A x Song B" mashup-style titles unless user typed " x " or mashup
-        if re.search(r'\s+x\s+', cand) and not re.search(r'\s+x\s+', ql) and 'mashup' not in ql:
+        # Penalize multi-song mashups ("Song A x Song B x Song C") without hurting single "Artist A x Artist B" collabs
+        x_count = len(re.findall(r'\s+x\s+', cand))
+        if x_count >= 2 and not re.search(r'\s+x\s+', ql) and 'mashup' not in ql:
             adj -= 180
         return adj
 
@@ -2497,10 +2527,10 @@ class Music(commands.Cog):
                             if req_art_words and not any(aw in full_text for aw in req_art_words):
                                 continue
 
+                            if not self.matches_core_query(clean_t, full_text, q_words):
+                                continue
                             matched_words = [w for w in q_words if w in full_text]
                             if not matched_words:
-                                continue
-                            if q_words[0] not in full_text and len(matched_words) < 2:
                                 continue
 
                             score = len(matched_words) * 20
@@ -2518,8 +2548,8 @@ class Music(commands.Cog):
                                 best_score = score
                                 best_candidate = item
 
-                        if not best_candidate or best_score < 55:
-                            print(f"[Music] Saavn skipped low-confidence match (score {best_score} < 55) for: '{search_text}'.")
+                        if not best_candidate or best_score < 65:
+                            print(f"[Music] Saavn skipped low-confidence match (score {best_score} < 65) for: '{search_text}'.")
                             return None
 
                         more = best_candidate.get('more_info', {})
@@ -2612,10 +2642,10 @@ class Music(commands.Cog):
                     if req_art_words and not any(aw in combined for aw in req_art_words):
                         continue
 
+                    if not self.matches_core_query(raw_title, combined, q_words):
+                        continue
                     matched = [w for w in q_words if w in combined]
                     if not matched:
-                        continue
-                    if len(q_words) >= 2 and len(matched) < min(2, len(q_words)):
                         continue
                     score = len(matched) * 25
                     clean_q_text = " ".join(q_words)
@@ -2733,6 +2763,8 @@ class Music(commands.Cog):
 
                     t = raw_t.lower()
                     channel = (entry.get('channel') or entry.get('uploader') or '').lower()
+                    if not self.matches_core_query(t, f"{t} {channel}", q_words):
+                        continue
                     score = sum(25 for w in q_words if w in t)
                     score += sum(15 for w in q_words if w in channel)
 
