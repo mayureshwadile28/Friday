@@ -5,6 +5,7 @@ import sqlite3
 import os
 import time
 import random
+import secrets
 import json
 import asyncio
 import io
@@ -3065,7 +3066,66 @@ class Economy(commands.Cog):
 
     # ───────────────────── Gambling & Mini-Games ─────────────────────
 
-    @casino_group.command(name="coinflip", description="Flip a coin: 48% Win Chance with 1.95x payout.")
+    async def _run_coinflip_roll(
+        self,
+        gid: str,
+        uid: str,
+        user_mention: str,
+        choice_val: str,
+        bet: int,
+        cfg: Dict[str, Any],
+        send_fn,
+        edit_fn
+    ):
+        """Fair 50/50 random coinflip rendered as OwO-style plain text with a rolling animation."""
+        cur_name = cfg.get("currency_name", "Coins")
+        cur_emoji = cfg.get("currency_emoji", "🪙")
+        mult = float(cfg.get("coinflip_win_multiplier", 1.95))
+
+        # True random 50/50 flip (never rigged by a fixed win-chance threshold)
+        self.db.delta_wallet(gid, uid, -bet)
+        flipped = secrets.choice(("heads", "tails"))
+        won = (flipped == choice_val)
+
+        if won:
+            payout = int(bet * mult)
+            profit = payout - bet
+            new_w = self.db.delta_wallet(gid, uid, payout)
+            self.db.log_tx(gid, uid, "coinflip_win", profit, new_w)
+            final_msg = (
+                f"{user_mention} spent **{bet:,}** {cur_emoji} and chose **{choice_val}**\n"
+                f"The coin spins... **{flipped}** and you **won** **{payout:,}** {cur_emoji}!! "
+                f"*(+{profit:,} {cur_name} • Wallet: {new_w:,})*"
+            )
+        else:
+            new_w = self.db.get_user(gid, uid)["wallet"]
+            self.db.log_tx(gid, uid, "coinflip_loss", -bet, new_w)
+            final_msg = (
+                f"{user_mention} spent **{bet:,}** {cur_emoji} and chose **{choice_val}**\n"
+                f"The coin spins... **{flipped}** and you lost it all... :c "
+                f"*(Wallet: {new_w:,} {cur_name})*"
+            )
+
+        msg = await send_fn(
+            f"{user_mention} spent **{bet:,}** {cur_emoji} and chose **{choice_val}**\n"
+            f"The coin spins... 🪙"
+        )
+        await asyncio.sleep(1.0)
+        try:
+            await edit_fn(
+                msg,
+                f"{user_mention} spent **{bet:,}** {cur_emoji} and chose **{choice_val}**\n"
+                f"The coin spins... 💫"
+            )
+        except Exception:
+            pass
+        await asyncio.sleep(1.2)
+        try:
+            await edit_fn(msg, final_msg)
+        except Exception:
+            pass
+
+    @casino_group.command(name="coinflip", description="Flip a fair random coin (50/50 heads or tails) with animated roll!")
     @app_commands.describe(choice="Call heads or tails.", bet="Amount of coins to bet.")
     @app_commands.choices(choice=[
         app_commands.Choice(name="Heads", value="heads"),
@@ -3076,7 +3136,7 @@ class Economy(commands.Cog):
             return
         gid = str(interaction.guild.id)
         uid = str(interaction.user.id)
-        
+
         cfg = self.get_config(gid)
         allowed_channels = cfg.get("coinflip_channels", [])
         if allowed_channels and str(interaction.channel_id) not in [str(c) for c in allowed_channels]:
@@ -3085,15 +3145,12 @@ class Economy(commands.Cog):
                 f"❌ Coinflip can only be played in: {ch_mentions}!",
                 ephemeral=True
             )
-            
+
         if bet <= 0:
             return await interaction.response.send_message("❌ Bet must be greater than zero.", ephemeral=True)
-            
+
         cur_name = cfg.get("currency_name", "Coins")
-        cur_emoji = cfg.get("currency_emoji", "🪙")
-        win_chance = float(cfg.get("coinflip_win_chance", 0.48))
-        mult = float(cfg.get("coinflip_win_multiplier", 1.95))
-        
+
         async with self._get_lock(gid, uid):
             profile = self.db.get_or_init_user(gid, uid)
             if profile["wallet"] < bet:
@@ -3101,43 +3158,17 @@ class Economy(commands.Cog):
                     f"❌ You only have **{profile['wallet']:,} {cur_name}** in your cash wallet!",
                     ephemeral=True
                 )
-                
-            # Lock bet immediately
-            self.db.delta_wallet(gid, uid, -bet)
-            
-            # Roll
-            won = random.random() < win_chance
-            flipped = choice.value if won else ("tails" if choice.value == "heads" else "heads")
-            
-            if won:
-                payout = int(bet * mult)
-                profit = payout - bet
-                new_w = self.db.delta_wallet(gid, uid, payout)
-                self.db.log_tx(gid, uid, "coinflip_win", profit, new_w)
-                
-                embed = discord.Embed(
-                    title="🪙 Coinflip Result: WINNER!",
-                    color=discord.Color.green(),
-                    description=(
-                        f"The coin landed on **{flipped.upper()}**!\n\n"
-                        f"🎉 You won **+{payout:,} {cur_emoji} {cur_name}**!\n"
-                        f"Net Profit: `+{profit:,} {cur_name}`"
-                    )
-                )
-            else:
-                new_w = self.db.get_user(gid, uid)["wallet"]
-                self.db.log_tx(gid, uid, "coinflip_loss", -bet, new_w)
-                
-                embed = discord.Embed(
-                    title="🪙 Coinflip Result: LOSS",
-                    color=discord.Color.red(),
-                    description=(
-                        f"The coin landed on **{flipped.upper()}**.\n\n"
-                        f"💔 You lost your bet of **{bet:,} {cur_emoji} {cur_name}**."
-                    )
-                )
-            embed.set_footer(text=f"Wallet: {new_w:,} coins • Odds: 48% with 1.95x payout")
-            await interaction.response.send_message(embed=embed)
+
+            async def _send_slash(text: str):
+                await interaction.response.send_message(text)
+                return await interaction.original_response()
+
+            async def _edit_slash(msg, text: str):
+                await msg.edit(content=text)
+
+            await self._run_coinflip_roll(
+                gid, uid, interaction.user.mention, choice.value, bet, cfg, _send_slash, _edit_slash
+            )
 
     @commands.command(name="cf", aliases=["coinflip"])
     async def cmd_coinflip(self, ctx: commands.Context, arg1: str = "", arg2: str = ""):
@@ -3148,20 +3179,20 @@ class Economy(commands.Cog):
         uid = str(ctx.author.id)
         cfg = self.get_config(gid)
         p = ctx.prefix or "!"
-        
+
         if not cfg.get("enabled", True):
             return
         if self.is_paused(gid):
             return await ctx.reply("⏸️ **The server economy is currently paused on emergency hold.** Please try again later!")
-            
+
         allowed_channels = cfg.get("coinflip_channels", [])
         if allowed_channels and str(ctx.channel.id) not in [str(c) for c in allowed_channels]:
             ch_mentions = ", ".join(f"<#{c}>" for c in allowed_channels)
             return await ctx.reply(f"❌ Coinflip can only be played in: {ch_mentions}!")
-            
+
         if not arg1 or not arg2:
             return await ctx.reply(f"🪙 **Usage:** `{p}cf <amount|all> <h|t>` (Example: `{p}cf 100 h` or `{p}cf all tails`)")
-            
+
         choice_val = None
         bet_raw = None
         for a in [arg1.lower().strip(), arg2.lower().strip()]:
@@ -3171,14 +3202,14 @@ class Economy(commands.Cog):
                 choice_val = "tails"
             else:
                 bet_raw = a
-                
+
         if not choice_val or not bet_raw:
             return await ctx.reply(f"❌ Invalid choice! Choose `heads` (`h`) or `tails` (`t`). **Usage:** `{p}cf <amount|all> <h|t>`")
-            
+
         async with self._get_lock(gid, uid):
             profile = self.db.get_or_init_user(gid, uid)
             wallet = profile["wallet"]
-            
+
             if bet_raw in ("all", "max"):
                 bet = wallet
             else:
@@ -3186,51 +3217,22 @@ class Economy(commands.Cog):
                     bet = int(bet_raw)
                 except ValueError:
                     return await ctx.reply("❌ Bet must be a positive integer or `all`.")
-                    
+
             if bet <= 0:
                 return await ctx.reply("❌ Bet must be greater than zero.")
             if wallet < bet:
                 cur_name = cfg.get("currency_name", "Coins")
                 return await ctx.reply(f"❌ You only have **{wallet:,} {cur_name}** in your cash wallet!")
-                
-            cur_name = cfg.get("currency_name", "Coins")
-            cur_emoji = cfg.get("currency_emoji", "🪙")
-            win_chance = float(cfg.get("coinflip_win_chance", 0.48))
-            mult = float(cfg.get("coinflip_win_multiplier", 1.95))
-            
-            self.db.delta_wallet(gid, uid, -bet)
-            won = random.random() < win_chance
-            flipped = choice_val if won else ("tails" if choice_val == "heads" else "heads")
-            
-            if won:
-                payout = int(bet * mult)
-                profit = payout - bet
-                new_w = self.db.delta_wallet(gid, uid, payout)
-                self.db.log_tx(gid, uid, "coinflip_win", profit, new_w)
-                
-                embed = discord.Embed(
-                    title="🪙 Coinflip Result: WINNER!",
-                    color=discord.Color.green(),
-                    description=(
-                        f"The coin landed on **{flipped.upper()}**!\n\n"
-                        f"🎉 {ctx.author.mention} won **+{payout:,} {cur_emoji} {cur_name}**!\n"
-                        f"Net Profit: `+{profit:,} {cur_name}`"
-                    )
-                )
-            else:
-                new_w = self.db.get_user(gid, uid)["wallet"]
-                self.db.log_tx(gid, uid, "coinflip_loss", -bet, new_w)
-                
-                embed = discord.Embed(
-                    title="🪙 Coinflip Result: LOSS",
-                    color=discord.Color.red(),
-                    description=(
-                        f"The coin landed on **{flipped.upper()}**.\n\n"
-                        f"💔 {ctx.author.mention} lost their bet of **{bet:,} {cur_emoji} {cur_name}**."
-                    )
-                )
-            embed.set_footer(text=f"Wallet: {new_w:,} coins • Odds: 48% with 1.95x payout")
-            await ctx.reply(embed=embed)
+
+            async def _send_ctx(text: str):
+                return await ctx.reply(text, mention_author=False)
+
+            async def _edit_ctx(msg, text: str):
+                await msg.edit(content=text)
+
+            await self._run_coinflip_roll(
+                gid, uid, ctx.author.mention, choice_val, bet, cfg, _send_ctx, _edit_ctx
+            )
 
     # ───────────────────── Member Economy Prefix Commands ─────────────────────
 

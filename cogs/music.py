@@ -482,49 +482,49 @@ AUDIO_FILTERS = {
         "emoji": "🎧",
         "description": "Loud, crisp 48kHz stereo audio with zero-crackle lookahead limiter",
         "base_gain": 1.35,
-        "af": "aresample=48000:async=1"
+        "af": ""
     },
     "bassboost": {
         "name": "Bass Boost",
         "emoji": "🔊",
         "description": "Deep sub-bass punch with anti-clipping headroom",
         "base_gain": 1.05,
-        "af": "equalizer=f=60:width_type=h:width=60:g=4.5,equalizer=f=120:width_type=h:width=80:g=2.5,aresample=48000:async=1"
+        "af": "equalizer=f=60:width_type=h:width=60:g=4.5,equalizer=f=120:width_type=h:width=80:g=2.5"
     },
     "vocal": {
         "name": "Vocal / Acoustic",
         "emoji": "🎙️",
         "description": "Enhanced vocal presence and instrument clarity",
         "base_gain": 1.25,
-        "af": "equalizer=f=3000:width_type=o:width=2.0:g=2.0,aresample=48000:async=1"
+        "af": "equalizer=f=3000:width_type=o:width=2.0:g=2.0"
     },
     "nightcore": {
         "name": "Nightcore",
         "emoji": "🌙",
         "description": "High-energy speedup (1.25x tempo + higher pitch)",
         "base_gain": 1.2,
-        "af": "aresample=48000,asetrate=48000*1.25,aresample=48000:async=1"
+        "af": "aresample=48000,asetrate=48000*1.25,aresample=48000"
     },
     "lofi": {
         "name": "Lo-Fi / Warm Chill",
         "emoji": "☕",
         "description": "Warm vintage analog low-pass filter",
         "base_gain": 1.25,
-        "af": "lowpass=f=3200,equalizer=f=100:width_type=o:width=1.0:g=2.5,aresample=48000:async=1"
+        "af": "lowpass=f=3200,equalizer=f=100:width_type=o:width=1.0:g=2.5"
     },
     "treble": {
         "name": "Treble Boost",
         "emoji": "⚡",
         "description": "Crisp high-frequency clarity and vocal sparkle",
         "base_gain": 1.05,
-        "af": "equalizer=f=8000:width_type=h:width=1000:g=4.5,equalizer=f=14000:width_type=h:width=2000:g=3.5,aresample=48000:async=1"
+        "af": "equalizer=f=8000:width_type=h:width=1000:g=4.5,equalizer=f=14000:width_type=h:width=2000:g=3.5"
     },
     "8d": {
         "name": "8D Surround",
         "emoji": "🌐",
         "description": "Rotating spatial binaural 8D surround sound",
         "base_gain": 1.25,
-        "af": "apulsator=hz=0.125:amount=1,aresample=48000:async=1"
+        "af": "apulsator=hz=0.125:amount=1"
     },
     "flat": {
         "name": "Flat / Pure Raw",
@@ -537,8 +537,8 @@ AUDIO_FILTERS = {
 EQ_CYCLE = ["studio", "bassboost", "vocal", "nightcore", "lofi", "treble", "8d", "flat"]
 
 def get_ffmpeg_options(filter_key="studio", seek_seconds=0, stream_url: str = "", extra_gain: float = 1.0):
-    """Builds low-CPU, crackle-free 48kHz FFmpeg options with float-domain loudness & level=disabled limiter."""
-    before_parts = []
+    """Builds fast-start, zero-crackle 48kHz FFmpeg options without async=1 2x speed-bursts."""
+    before_parts = ['-probesize 32768 -analyzeduration 0']
     if seek_seconds > 0:
         before_parts.append(f'-ss {int(seek_seconds)}')
     u_low = (stream_url or "").lower()
@@ -1638,8 +1638,12 @@ class Music(commands.Cog):
         asyncio.create_task(self.refresh_now_playing_card(guild_id, message=message, view=view))
 
     async def _send_now_playing_panel(self, guild_id: int, song: Song, vol: float, send_fn, expected_token: int):
-        """Render and send the Now Playing card asynchronously so audio starts instantly."""
+        """Render and send the Now Playing card asynchronously after giving FFmpeg a brief head start."""
+        # Yield CPU briefly so FFmpeg & AudioPlayer deliver initial frames with zero 2x catch-up burst
+        await asyncio.sleep(0.35)
         state = self.get_state(guild_id)
+        if state.get("_play_token") != expected_token or state.get("_stopping"):
+            return
         old_msg = state.get("np_message")
         if old_msg:
             try:
@@ -2508,7 +2512,7 @@ class Music(commands.Cog):
                     'quiet': True,
                     'no_warnings': True,
                     'ignoreerrors': True,
-                    'socket_timeout': 5,
+                    'socket_timeout': 4,
                 }
                 sc_stream_opts = {
                     'format': 'bestaudio[protocol^=http][protocol!*=m3u8][abr>=128]/bestaudio[abr>=128]/bestaudio[protocol^=http][protocol!*=m3u8]/bestaudio/best',
@@ -2516,7 +2520,7 @@ class Music(commands.Cog):
                     'quiet': True,
                     'no_warnings': True,
                     'ignoreerrors': True,
-                    'socket_timeout': 5,
+                    'socket_timeout': 4,
                 }
                 q_lower = search_text.lower()
                 stop_words = {'song', 'songs', 'video', 'audio', 'mp3', 'track', 'full', 'official'}
