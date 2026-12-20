@@ -2898,6 +2898,14 @@ class Music(commands.Cog):
                     base_opts['extractor_args'] = {'youtube': {'player_client': player_clients}}
                 if use_cookies and active_cookie_path:
                     base_opts['cookiefile'] = active_cookie_path
+                    js_rts = {}
+                    for rt in ('deno', 'node', 'bun', 'quickjs'):
+                        rt_path = shutil.which(rt)
+                        if rt_path:
+                            js_rts[rt] = {'path': rt_path}
+                    if js_rts:
+                        base_opts['js_runtimes'] = js_rts
+                        base_opts['remote_components'] = ['ejs:github']
 
                 if not is_search:
                     with yt_dlp.YoutubeDL(base_opts) as ydl:
@@ -2995,7 +3003,10 @@ class Music(commands.Cog):
                                 'channel': info.get('channel', ''),
                                 'categories': info.get('categories', []),
                             }
-                    except Exception:
+                    except Exception as yt_item_err:
+                        err_low = str(yt_item_err).lower()
+                        if any(k in err_low for k in ('not a bot', 'requested format is not available', 'only images are available', 'needs to be reloaded')):
+                            raise
                         continue
                 return None
 
@@ -3136,7 +3147,7 @@ class Music(commands.Cog):
             raise Exception("Could not find an audio stream for this track. Please check the song name or provide a direct audio link.")
 
         try:
-            result = await asyncio.wait_for(loop.run_in_executor(None, _extract), timeout=20.0)
+            result = await asyncio.wait_for(loop.run_in_executor(None, _extract), timeout=30.0)
             if result and result.get("url") and cache_key:
                 if len(self._track_cache) >= 64:
                     oldest_key = min(self._track_cache, key=lambda k: self._track_cache[k][0])
@@ -3144,7 +3155,7 @@ class Music(commands.Cog):
                 self._track_cache[cache_key] = (time.time() + 1200.0, dict(result))
             return result
         except asyncio.TimeoutError:
-            raise Exception("Audio lookup timed out after 20 seconds. Please retry or try another search query.")
+            raise Exception("Audio lookup timed out after 30 seconds. Please retry or try another search query.")
 
     @staticmethod
     def _extract_accent_color(img_obj: Optional[Image.Image], fallback: Tuple[int, int, int] = (139, 92, 246)) -> Tuple[int, int, int]:
