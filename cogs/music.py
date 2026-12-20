@@ -1419,8 +1419,53 @@ class Music(commands.Cog):
         self._play_locks: Dict[int, asyncio.Lock] = {}
         self._idle_tasks: Dict[int, asyncio.Task] = {}
         self._http_session: Optional[aiohttp.ClientSession] = None
+        self._yt_cooldown_until: float = 0.0
+        self._track_cache: Dict[str, Tuple[float, dict]] = {}
         self._app_emojis: Dict[str, Any] = {}
         self._app_emojis_loaded = False
+
+    VARIANT_PENALTY_RE = [
+        (re.compile(r'\bmashup\b', re.I), 'mashup'),
+        (re.compile(r'\bremix\b', re.I), 'remix'),
+        (re.compile(r'\bcover\b', re.I), 'cover'),
+        (re.compile(r'\blo-?fi\b', re.I), 'lofi'),
+        (re.compile(r'\bslowed\b|\breverb\b', re.I), 'slowed'),
+        (re.compile(r'\bsped\s*up\b|\bspeed\s*up\b', re.I), 'sped up'),
+        (re.compile(r'\bnightcore\b', re.I), 'nightcore'),
+        (re.compile(r'\bunplugged\b', re.I), 'unplugged'),
+        (re.compile(r'\bacoustic\b', re.I), 'acoustic'),
+        (re.compile(r'\breprise\b', re.I), 'reprise'),
+        (re.compile(r'\blive\b|\bconcert\b', re.I), 'live'),
+        (re.compile(r'\bkaraoke\b', re.I), 'karaoke'),
+        (re.compile(r'\binstrumental\b', re.I), 'instrumental'),
+        (re.compile(r'\b8d\b', re.I), '8d'),
+        (re.compile(r'\bbass\s*boost(?:ed)?\b', re.I), 'bass boost'),
+        (re.compile(r'\bmedley\b|\bjukebox\b|\bnon-?stop\b|\bfull\s+album\b', re.I), 'jukebox'),
+        (re.compile(r'\bdj\s*(?:mix|remix|set)?\b|\bbootleg\b|\bflip\b', re.I), 'dj'),
+        (re.compile(r'\btribute\b|\bparody\b|\breaction\b', re.I), 'parody'),
+        (re.compile(r'\bpiano\b|\bguitar\b|\bflute\b|\bviolin\b', re.I), 'instrumental'),
+        (re.compile(r'\bringtone\b|\bstatus\b|\bshorts\b|\btiktok\b|\breels\b|\b1\s*hour\b|\bbgm\b', re.I), 'short'),
+        (re.compile(r'\b(?:sad|female|male|different|extended|party|club|dance)\s+version\b', re.I), 'version'),
+        (re.compile(r'\bharddope\b|\blexmorris\b|\bslap\s+house\b|\bversion\b|\bedit\b', re.I), 'edit'),
+        (re.compile(r'\b18\+\b|\bnsfw\b|\bsexy\b|\bhot\s+(?:scene|video)\b|\berotic\b|\buncensored\b', re.I), 'nsfw'),
+    ]
+
+    @classmethod
+    def score_variant_adjustment(cls, candidate_text: str, query_lower: str) -> int:
+        """Heavily penalize mashups, remixes, covers, slowed/reverb, live, etc. unless the user asked for them."""
+        cand = (candidate_text or "").lower()
+        ql = (query_lower or "").lower()
+        adj = 0
+        for rx, _label in cls.VARIANT_PENALTY_RE:
+            if rx.search(cand):
+                if rx.search(ql):
+                    adj += 35  # User explicitly asked for this variant
+                else:
+                    adj -= 220
+        # Penalize "Song A x Song B" mashup-style titles unless user typed " x " or mashup
+        if re.search(r'\s+x\s+', cand) and not re.search(r'\s+x\s+', ql) and 'mashup' not in ql:
+            adj -= 180
+        return adj
 
     async def cog_load(self):
         try:
@@ -2366,8 +2411,15 @@ class Music(commands.Cog):
             return []
 
     async def extract_audio_info(self, query: str, title_hint: Optional[str] = None):
-        """Extract high-fidelity stream URL and rich metadata with multi-source cloud fallback."""
+        """Extract high-fidelity stream URL prioritizing original studio tracks with fast source routing."""
+        cache_key = (query or "").strip().lower()
+        now = time.time()
+        cached = self._track_cache.get(cache_key)
+        if cached and cached[0] > now:
+            return dict(cached[1])
+
         loop = asyncio.get_event_loop()
+        yt_in_cooldown = now < self._yt_cooldown_until
 
         def _extract():
             is_url = query.startswith("http://") or query.startswith("https://")
@@ -2454,14 +2506,11 @@ class Music(commands.Cog):
                             score = len(matched_words) * 20
                             if plays > 0:
                                 score += min(32, int(math.log10(plays) * 5))
-                            penalty_terms = ['different version', 'sad version', 'slowed', 'reverb', 'sped up', 'nightcore', 'remix', 'instrumental', 'cover', 'acoustic', 'mashup', 'slap', 'harddope', 'lexmorris']
-                            for pt in penalty_terms:
-                                if pt in full_text and pt not in search_text.lower():
-                                    score -= 45
+                            score += self.score_variant_adjustment(full_text, search_text)
 
                             clean_base = re.sub(r'[\(\[].*?[\)\]]', '', clean_t).strip().lower()
                             if clean_base == clean_query.lower():
-                                score += 35
+                                score += 55
                             elif clean_query.lower() in clean_base:
                                 score += 15
 
@@ -2576,10 +2625,8 @@ class Music(commands.Cog):
                         score += 20
                     if expected_dur > 45 and dur_sec > 45 and abs(dur_sec - expected_dur) <= 25:
                         score += 20
-                    for pt in ['cover', 'remix', 'drill', 'mashup', 'slowed', 'reverb', 'sped up', 'nightcore', 'bass boosted', '1 hour', 'edit']:
-                        if pt in combined and pt not in q_lower:
-                            score -= 40
-                    if score > 0:
+                    score += self.score_variant_adjustment(combined, q_lower)
+                    if score > -500:
                         scored.append((score, entry))
 
                 scored.sort(key=lambda x: x[0], reverse=True)
@@ -2619,7 +2666,7 @@ class Music(commands.Cog):
                     'quiet': True,
                     'no_warnings': True,
                     'geo_bypass': True,
-                    'socket_timeout': 6
+                    'socket_timeout': 3.5
                 }
                 if ipv4_only:
                     base_opts['source_address'] = '0.0.0.0'
@@ -2653,7 +2700,7 @@ class Music(commands.Cog):
                     'quiet': True,
                     'no_warnings': True,
                     'noplaylist': True,
-                    'socket_timeout': 6
+                    'socket_timeout': 3.5
                 }
                 if ipv4_only:
                     flat_opts['source_address'] = '0.0.0.0'
@@ -2701,9 +2748,7 @@ class Music(commands.Cog):
                     for good in ['official', 'vevo', 'topic', 'audio', 'video', 'coke studio', 't-series', 'sony', 'zee', 'yrf', 'tips']:
                         if good in t or good in channel:
                             score += 22
-                    for bad in ['cover', 'remix', 'slowed', 'reverb', 'sped up', 'nightcore', 'parody', 'reaction', 'karaoke', 'instrumental', 'status', 'shorts', 'ringtone', '1 hour', '18+', 'nsfw', 'sexy', 'hot scene', 'hot video', 'erotic', 'uncensored']:
-                        if (bad in t or bad in channel) and bad not in q_lower:
-                            score -= 75
+                    score += self.score_variant_adjustment(f"{t} {channel}", q_lower)
                     scored_yt.append((score, entry))
 
                 scored_yt.sort(key=lambda x: x[0], reverse=True)
@@ -2750,37 +2795,68 @@ class Music(commands.Cog):
 
             search_target = query if (is_url and not is_spotify) else search_title
 
-            if active_cookie_path:
+            indian_keywords = {
+                'arijit', 'shreya', 'kumar', 'singh', 'sonu', 'atif', 'badshah', 'neha', 'kakkar',
+                'jubin', 'nautiyal', 'diljit', 'dosanjh', 'sidhu', 'moosewala', 'ap dhillon',
+                'bollywood', 'hindi', 'punjabi', 'bhojpuri', 'tamil', 'telugu', 'malayalam',
+                'b praak', 'anuv jain', 'prateek kuhad', 'darshan raval', 'armaan malik', 'yo yo honey singh'
+            }
+            prelim_text = title_hint.strip() if title_hint else search_title
+            prelim_is_indian = (not is_url or is_spotify) and (
+                any(k in prelim_text.lower() for k in indian_keywords) or self._detect_language(prelim_text) in ("hindi", "punjabi")
+            )
+
+            # Fast path: JioSaavn 320kbps CDN returns official studio originals in ~0.3s for Indian queries
+            saavn_checked = False
+            if prelim_is_indian:
+                saavn_checked = True
+                saavn_fast = _extract_saavn(prelim_text)
+                if saavn_fast:
+                    print(f"[Music] Fast-resolved via JioSaavn: {saavn_fast.get('title')}")
+                    return saavn_fast
+
+            yt_attempted = False
+            yt_succeeded = False
+            if not yt_in_cooldown:
+                yt_attempted = True
+                if active_cookie_path:
+                    try:
+                        res_cookie = _extract_yt(search_target, use_cookies=True)
+                        if res_cookie:
+                            yt_succeeded = True
+                            print(f"[Music] Resolved via YouTube (authenticated): {res_cookie.get('title')}")
+                            return res_cookie
+                    except Exception as e_cook:
+                        print(f"[Music] YouTube cookie extraction note: {e_cook}")
+
                 try:
-                    res_cookie = _extract_yt(search_target, use_cookies=True)
-                    if res_cookie:
-                        print(f"[Music] Resolved via YouTube (authenticated): {res_cookie.get('title')}")
-                        return res_cookie
-                except Exception as e_cook:
-                    print(f"[Music] YouTube cookie extraction note: {e_cook}")
+                    yt_res = _extract_yt(search_target, use_cookies=False)
+                    if yt_res:
+                        yt_succeeded = True
+                        print(f"[Music] Resolved via YouTube: {yt_res.get('title')}")
+                        return yt_res
+                except Exception as e1:
+                    print(f"[Music] YouTube extraction note: {e1}")
 
-            try:
-                yt_res = _extract_yt(search_target, use_cookies=False)
-                if yt_res:
-                    print(f"[Music] Resolved via YouTube: {yt_res.get('title')}")
-                    return yt_res
-            except Exception as e1:
-                print(f"[Music] YouTube extraction note: {e1}")
-
-            # Try cookie-less Android VR / SDKless clients over IPv4 first (works without Deno/JS runtime or cookies)
-            for use_v4 in (True, False):
+                # Single fast cookie-less Android client fallback over IPv4
                 try:
                     yt_alt = _extract_yt(
                         search_target,
                         use_cookies=False,
                         player_clients=['android_sdkless', 'android_vr'],
-                        ipv4_only=use_v4
+                        ipv4_only=True
                     )
                     if yt_alt:
+                        yt_succeeded = True
                         print(f"[Music] Resolved via YouTube (android client): {yt_alt.get('title')}")
                         return yt_alt
                 except Exception as e_alt:
-                    print(f"[Music] YouTube alt client note (ipv4={use_v4}): {e_alt}")
+                    print(f"[Music] YouTube alt client note: {e_alt}")
+
+                if yt_attempted and not yt_succeeded:
+                    # Cooldown YouTube for 5 min so subsequent tracks start instantly via JioSaavn/SoundCloud
+                    self._yt_cooldown_until = time.time() + 300.0
+                    print("[Music] YouTube unavailable — routing directly to JioSaavn/SoundCloud for 5 minutes.")
 
             # CRITICAL: Never pass raw YouTube URLs into SoundCloud / JioSaavn keyword search
             fallback_text = title_hint.strip() if title_hint else search_title
@@ -2798,20 +2874,15 @@ class Music(commands.Cog):
             if not fallback_text or fallback_text.startswith(("http://", "https://")):
                 raise Exception("YouTube stream unavailable right now and no fallback title could be resolved.")
 
-            indian_keywords = {
-                'arijit', 'shreya', 'kumar', 'singh', 'sonu', 'atif', 'badshah', 'neha', 'kakkar',
-                'jubin', 'nautiyal', 'diljit', 'dosanjh', 'sidhu', 'moosewala', 'ap dhillon',
-                'bollywood', 'hindi', 'punjabi', 'bhojpuri', 'tamil', 'telugu', 'malayalam',
-                'b praak', 'anuv jain', 'prateek kuhad', 'darshan raval', 'armaan malik', 'yo yo honey singh'
-            }
             q_lower = fallback_text.lower()
             is_indian = any(k in q_lower for k in indian_keywords) or self._detect_language(fallback_text) in ("hindi", "punjabi")
 
             if is_indian:
-                saavn_res = _extract_saavn(fallback_text)
-                if saavn_res:
-                    print(f"[Music] Resolved via JioSaavn: {saavn_res.get('title')}")
-                    return saavn_res
+                if not saavn_checked:
+                    saavn_res = _extract_saavn(fallback_text)
+                    if saavn_res:
+                        print(f"[Music] Resolved via JioSaavn: {saavn_res.get('title')}")
+                        return saavn_res
                 try:
                     sc_res = _extract_sc(fallback_text)
                     if sc_res:
@@ -2837,9 +2908,15 @@ class Music(commands.Cog):
             raise Exception("Could not find an audio stream for this track. Please check the song name or provide a direct audio link.")
 
         try:
-            return await asyncio.wait_for(loop.run_in_executor(None, _extract), timeout=25.0)
+            result = await asyncio.wait_for(loop.run_in_executor(None, _extract), timeout=20.0)
+            if result and result.get("url") and cache_key:
+                if len(self._track_cache) >= 64:
+                    oldest_key = min(self._track_cache, key=lambda k: self._track_cache[k][0])
+                    self._track_cache.pop(oldest_key, None)
+                self._track_cache[cache_key] = (time.time() + 1200.0, dict(result))
+            return result
         except asyncio.TimeoutError:
-            raise Exception("Audio lookup timed out after 25 seconds. Please retry or try another search query.")
+            raise Exception("Audio lookup timed out after 20 seconds. Please retry or try another search query.")
 
     @staticmethod
     def _extract_accent_color(img_obj: Optional[Image.Image], fallback: Tuple[int, int, int] = (139, 92, 246)) -> Tuple[int, int, int]:
