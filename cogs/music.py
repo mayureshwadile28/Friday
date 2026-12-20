@@ -3117,7 +3117,14 @@ class Music(commands.Cog):
                 except Exception as e2:
                     print(f"[Music] SoundCloud extraction note: {e2}")
             else:
-                # Non-Indian queries prefer SoundCloud cleanly first, then popular (>=50k plays) JioSaavn
+                # Non-Indian queries try popular (>=100k plays) 320kbps JioSaavn studio originals first
+                # so blocked-YouTube VMs don't hit SoundCloud DRM errors and fall back to random reuploads.
+                if not saavn_checked:
+                    saavn_res = _extract_saavn(fallback_text, min_plays=100000)
+                    if saavn_res:
+                        print(f"[Music] Resolved via JioSaavn: {saavn_res.get('title')}")
+                        return saavn_res
+
                 try:
                     sc_res = _extract_sc(fallback_text)
                     if sc_res:
@@ -3125,11 +3132,6 @@ class Music(commands.Cog):
                         return sc_res
                 except Exception as e2:
                     print(f"[Music] SoundCloud extraction note: {e2}")
-
-                saavn_res = _extract_saavn(fallback_text, min_plays=50000)
-                if saavn_res:
-                    print(f"[Music] Resolved via JioSaavn: {saavn_res.get('title')}")
-                    return saavn_res
 
             raise Exception("Could not find an audio stream for this track. Please check the song name or provide a direct audio link.")
 
