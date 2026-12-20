@@ -2248,10 +2248,10 @@ class Music(commands.Cog):
             state["last_played"] = last_song
         await self.ensure_autoplay_queued(guild_id)
 
-    def get_ffmpeg_options(self, guild_id: int, seek_seconds: int = 0):
+    def get_ffmpeg_options(self, guild_id: int, seek_seconds: int = 0, stream_url: str = ""):
         state = self.get_state(guild_id)
         f_key = state.get("filter", "studio")
-        return get_ffmpeg_options(f_key, seek_seconds=seek_seconds)
+        return get_ffmpeg_options(f_key, seek_seconds=seek_seconds, stream_url=stream_url)
 
     def get_resp(self, guild_id: int, key: str, default: str, **kwargs) -> str:
         gid_str = str(guild_id)

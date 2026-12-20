@@ -10,6 +10,132 @@ from database import db
 from response_utils import make_box_embed, reply_box
 
 
+class PrefixBanConfirmView(discord.ui.View):
+    """60-second Yes/No confirmation view before executing a prefix `.ban` command."""
+
+    def __init__(self, author: discord.Member, target: discord.Member, reason: str, is_owner: bool):
+        super().__init__(timeout=60.0)
+        self.author = author
+        self.target = target
+        self.reason = reason
+        self.is_owner = is_owner
+        self.resolved = False
+        self.message: Optional[discord.Message] = None
+
+    def _disable_all(self):
+        for child in self.children:
+            child.disabled = True
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author.id:
+            await interaction.response.send_message(
+                f"Only {self.author.mention} can confirm or cancel this ban.",
+                ephemeral=True
+            )
+            return False
+        if self.resolved:
+            await interaction.response.send_message(
+                "This ban confirmation has already been resolved.",
+                ephemeral=True
+            )
+            return False
+        return True
+
+    @discord.ui.button(label="Yes, Ban", style=discord.ButtonStyle.danger, custom_id="prefix_ban_yes")
+    async def confirm_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.resolved = True
+        self._disable_all()
+        guild = interaction.guild
+        if not guild:
+            return await interaction.response.edit_message(
+                embed=make_box_embed(title="BAN CANCELLED", description="Guild context unavailable.", status="warning"),
+                view=self
+            )
+
+        # Re-verify hierarchy & presence in case anything changed during the 60s window
+        target_member = guild.get_member(self.target.id)
+        if target_member is None:
+            try:
+                target_member = await guild.fetch_member(self.target.id)
+            except discord.NotFound:
+                return await interaction.response.edit_message(
+                    embed=make_box_embed(
+                        title="BAN CANCELLED",
+                        description=f"{self.target.mention} (`{self.target.name}`) is no longer in the server.",
+                        status="info"
+                    ),
+                    view=self
+                )
+            except Exception:
+                target_member = self.target
+
+        if target_member.id == guild.owner_id:
+            return await interaction.response.edit_message(
+                embed=make_box_embed(title="BAN BLOCKED", description="You cannot ban the server owner.", status="warning"),
+                view=self
+            )
+        if not self.is_owner and interaction.user.top_role <= target_member.top_role:
+            return await interaction.response.edit_message(
+                embed=make_box_embed(title="BAN BLOCKED", description="You cannot ban someone with a higher or equal role hierarchy.", status="warning"),
+                view=self
+            )
+        if target_member.top_role >= guild.me.top_role:
+            return await interaction.response.edit_message(
+                embed=make_box_embed(title="BAN BLOCKED", description="Friday's role hierarchy is not high enough to ban this user.", status="warning"),
+                view=self
+            )
+
+        try:
+            await target_member.ban(reason=f"[Staff: {self.author.name} ({self.author.id})] via prefix: {self.reason}")
+            embed = make_box_embed(
+                title="BAN EXECUTED",
+                description=f"Successfully banned {target_member.mention} (`{target_member.name}`).\n\n**Staff:** {self.author.mention}\n**Reason:** {self.reason}",
+                status="danger"
+            )
+        except discord.Forbidden:
+            embed = make_box_embed(
+                title="BAN FAILED",
+                description="Failed to ban: Friday lacks **Ban Members** permission.",
+                status="warning"
+            )
+        except Exception as e:
+            embed = make_box_embed(
+                title="BAN FAILED",
+                description=f"Error banning member: `{e}`",
+                status="warning"
+            )
+        await interaction.response.edit_message(embed=embed, view=self)
+        self.stop()
+
+    @discord.ui.button(label="No, Cancel", style=discord.ButtonStyle.secondary, custom_id="prefix_ban_no")
+    async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.resolved = True
+        self._disable_all()
+        embed = make_box_embed(
+            title="BAN CANCELLED",
+            description=f"Cancelled by {self.author.mention}. {self.target.mention} (`{self.target.name}`) stays in the server.",
+            status="info"
+        )
+        await interaction.response.edit_message(embed=embed, view=self)
+        self.stop()
+
+    async def on_timeout(self):
+        if self.resolved:
+            return
+        self.resolved = True
+        self._disable_all()
+        if self.message:
+            try:
+                embed = make_box_embed(
+                    title="BAN TIMED OUT",
+                    description=f"No decision was made within **1 minute** — {self.target.mention} (`{self.target.name}`) stays in the server.",
+                    status="info"
+                )
+                await self.message.edit(embed=embed, view=self)
+            except Exception:
+                pass
+
+
 TIMEOUT_UNITS = {
     's', 'sec', 'secs', 'second', 'seconds',
     'm', 'min', 'mins', 'minute', 'minutes', 'minutr', 'minuts', 'mintes', 'mn',
@@ -1993,14 +2119,22 @@ class Moderation(commands.Cog):
             else:
                 await channel.send(f"ℹ️ {msg_text}")
 
-        # ── 4. BAN: !ban @user [reason] or !ban <id> [reason] ──
+        # ── 4. BAN: !ban @user / <id> / <nickname> / reply [reason] (with 60s Yes/No confirmation) ──
         elif cmd_name == "ban":
             target_member = None
             reason_words = list(args)
             if message.mentions:
                 target_member = message.mentions[0]
-                reason_words = [w for w in reason_words if not (w.startswith("<@") and w.endswith(">"))]
-            elif args and args[0].isdigit():
+                mention_tokens = {f"<@{target_member.id}>", f"<@!{target_member.id}>"}
+                removed_mention = False
+                filtered_words = []
+                for w in reason_words:
+                    if not removed_mention and w in mention_tokens:
+                        removed_mention = True
+                        continue
+                    filtered_words.append(w)
+                reason_words = filtered_words
+            elif args and args[0].isdigit() and len(args[0]) >= 15:
                 target_member = guild.get_member(int(args[0]))
                 if not target_member:
                     try:
@@ -2008,38 +2142,76 @@ class Moderation(commands.Cog):
                     except Exception:
                         pass
                 reason_words = args[1:]
+            elif message.reference and message.reference.resolved:
+                ref_author = getattr(message.reference.resolved, "author", None)
+                if isinstance(ref_author, discord.Member):
+                    target_member = ref_author
+            elif args:
+                # Resolve by nickname / username / display name (exact match first, then unique partial)
+                matched = None
+                for k in range(len(args), 0, -1):
+                    cand = " ".join(args[:k]).strip().lower()
+                    exact = [
+                        m for m in guild.members
+                        if cand in {
+                            (m.display_name or "").lower(),
+                            (m.name or "").lower(),
+                            (getattr(m, "global_name", None) or "").lower(),
+                        }
+                    ]
+                    if len(exact) == 1:
+                        matched = exact[0]
+                        reason_words = args[k:]
+                        break
+                    elif len(exact) > 1:
+                        await channel.send(f"Multiple members match **`{cand}`**. Please `@mention` or use their user ID.")
+                        return
+                if not matched:
+                    cand = args[0].strip().lower()
+                    partial = [
+                        m for m in guild.members
+                        if cand in (m.display_name or "").lower() or cand in (m.name or "").lower()
+                    ]
+                    if len(partial) == 1:
+                        matched = partial[0]
+                        reason_words = args[1:]
+                    elif len(partial) > 1:
+                        await channel.send(f"Multiple members match **`{cand}`**. Please `@mention` or use their user ID.")
+                        return
+                target_member = matched
 
             if not target_member:
-                await channel.send(f"❌ Usage: `{prefix}ban @user [reason]`")
+                await channel.send(f"Usage: `{prefix}ban @user | <nickname> | <id> [reason]` (or reply to their message with `{prefix}ban`).")
                 return
 
             if target_member.id == author.id:
-                await channel.send("❌ You cannot ban yourself.")
+                await channel.send("You cannot ban yourself.")
                 return
             if target_member.id == guild.owner_id:
-                await channel.send("❌ You cannot ban the server owner.")
+                await channel.send("You cannot ban the server owner.")
                 return
 
             reason = " ".join(reason_words).strip() or "Banned by staff via prefix command."
             if not is_owner and author.top_role <= target_member.top_role:
-                await channel.send("❌ You cannot ban someone with a higher or equal role hierarchy.")
+                await channel.send("You cannot ban someone with a higher or equal role hierarchy.")
                 return
             if target_member.top_role >= guild.me.top_role:
-                await channel.send("❌ Friday's role hierarchy is not high enough to ban this user.")
+                await channel.send("Friday's role hierarchy is not high enough to ban this user.")
                 return
 
-            try:
-                await target_member.ban(reason=f"[Staff: {author.name} ({author.id})] via prefix: {reason}")
-                ban_embed = make_box_embed(
-                    title="BAN EXECUTED",
-                    description=f"🔨 Successfully banned {target_member.mention} (`{target_member.name}`).\n\n**Staff:** {author.mention}\n**Reason:** {reason}",
-                    status="danger"
-                )
-                await channel.send(embed=ban_embed)
-            except discord.Forbidden:
-                await channel.send("❌ Failed to ban: Friday lacks Ban Members permission.")
-            except Exception as e:
-                await channel.send(f"❌ Error banning member: {e}")
+            confirm_view = PrefixBanConfirmView(author=author, target=target_member, reason=reason, is_owner=is_owner)
+            confirm_embed = make_box_embed(
+                title="CONFIRM BAN",
+                description=(
+                    f"Are you sure you want to ban {target_member.mention} (`{target_member.name}`)?\n\n"
+                    f"**Requested by:** {author.mention}\n"
+                    f"**Reason:** {reason}\n\n"
+                    f"*Choose **Yes, Ban** or **No, Cancel** within **1 minute** — otherwise they stay in the server.*"
+                ),
+                status="warning"
+            )
+            sent_msg = await channel.send(embed=confirm_embed, view=confirm_view)
+            confirm_view.message = sent_msg
 
         # ── 5. TM: !tm @user <duration> [reason] (supports '10s', '2 second', '10m', reply) ──
         elif cmd_name == "tm":
