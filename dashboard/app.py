@@ -3360,7 +3360,7 @@ def get_temp_voice_config(gid):
                         "owner_id": str(data.get("owner_id")),
                         "owner_name": owner.display_name if owner else f"User {data.get('owner_id')}",
                         "owner_avatar": str(owner.display_avatar.url) if owner and owner.display_avatar else None,
-                        "member_count": len(ch.members) if ch else 0,
+                        "member_count": len([m for m in ch.members if not m.bot]) if ch else 0,
                         "locked": bool(data.get("locked")),
                         "hidden": bool(data.get("hidden")),
                         "limit": ch.user_limit if ch else 0
@@ -3372,6 +3372,8 @@ def get_temp_voice_config(gid):
         "category_id": cfg.get("category_id"),
         "default_name": cfg.get("default_name", "🔊 {user}'s Room"),
         "user_limit": int(cfg.get("user_limit", 0)),
+        "vc_role_enabled": bool(cfg.get("vc_role_enabled", False)),
+        "vc_role_id": str(cfg.get("vc_role_id") or "") if cfg.get("vc_role_id") else None,
         "active_rooms": active_rooms
     })
 
@@ -3383,14 +3385,51 @@ def save_temp_voice_config(gid):
     if not hasattr(db, "temp_voice") or not isinstance(db.temp_voice, dict):
         db.temp_voice = {}
 
+    existing = db.temp_voice.get(gid_str, {})
+    if not isinstance(existing, dict):
+        existing = {}
+
+    old_role_id = str(existing.get("vc_role_id") or "").strip()
+    new_role_id = str(data.get("vc_role_id") if "vc_role_id" in data else old_role_id).strip()
+    new_role_id = new_role_id if new_role_id.isdigit() else None
+    new_role_enabled = bool(data.get("vc_role_enabled", existing.get("vc_role_enabled", False)))
+
     db.temp_voice[gid_str] = {
-        "enabled": bool(data.get("enabled", False)),
-        "hub_channel_id": data.get("hub_channel_id") or None,
-        "category_id": data.get("category_id") or None,
-        "default_name": (data.get("default_name") or "🔊 {user}'s Room").strip()[:80],
-        "user_limit": max(0, min(99, int(data.get("user_limit", 0))))
+        **existing,
+        "enabled": bool(data.get("enabled", existing.get("enabled", False))),
+        "hub_channel_id": data.get("hub_channel_id") if "hub_channel_id" in data else existing.get("hub_channel_id"),
+        "category_id": data.get("category_id") if "category_id" in data else existing.get("category_id"),
+        "default_name": (data.get("default_name") or existing.get("default_name") or "🔊 {user}'s Room").strip()[:80],
+        "user_limit": max(0, min(99, int(data.get("user_limit", existing.get("user_limit", 0))))),
+        "vc_role_enabled": new_role_enabled,
+        "vc_role_id": new_role_id
     }
     db.save_data()
+
+    # Immediately reconcile the public VC role across the guild if bot is online
+    if bot_instance and gid_str.isdigit():
+        async def _sync_vc_role():
+            guild = bot_instance.get_guild(int(gid_str))
+            if not guild:
+                return
+            cog = bot_instance.get_cog("TempVoice")
+            if not cog:
+                return
+            if old_role_id and old_role_id.isdigit() and old_role_id != (new_role_id or ""):
+                old_role = guild.get_role(int(old_role_id))
+                if old_role:
+                    for m in list(old_role.members):
+                        if not m.bot:
+                            try:
+                                await m.remove_roles(old_role, reason="Public VC role changed in dashboard")
+                            except Exception:
+                                pass
+            await cog.sync_guild_vc_roles(guild)
+        try:
+            asyncio.run_coroutine_threadsafe(_sync_vc_role(), bot_instance.loop)
+        except Exception:
+            pass
+
     return jsonify({"success": True, "message": "Voice Hub settings saved successfully!"})
 
 @app.route('/api/guild/<gid>/temp-voice/autohub', methods=['POST'])
@@ -5167,8 +5206,24 @@ def save_applications_config(gid):
         cfg["panel_channel_id"] = str(data["panel_channel_id"]).strip() if data["panel_channel_id"] else None
     if "review_channel_id" in data:
         cfg["review_channel_id"] = str(data["review_channel_id"]).strip() if data["review_channel_id"] else None
-    if "approved_role_id" in data:
-        cfg["approved_role_id"] = str(data["approved_role_id"]).strip() if data["approved_role_id"] else None
+    if "approved_role_ids" in data and isinstance(data["approved_role_ids"], list):
+        clean_rids = []
+        seen_rids = set()
+        for r in data["approved_role_ids"]:
+            rid_str = str(r or "").strip()
+            if rid_str.isdigit() and rid_str not in seen_rids:
+                seen_rids.add(rid_str)
+                clean_rids.append(rid_str)
+        cfg["approved_role_ids"] = clean_rids
+        cfg["approved_role_id"] = clean_rids[0] if clean_rids else None
+    elif "approved_role_id" in data:
+        single_rid = str(data["approved_role_id"]).strip() if data["approved_role_id"] else None
+        if single_rid and single_rid.isdigit():
+            cfg["approved_role_ids"] = [single_rid]
+            cfg["approved_role_id"] = single_rid
+        else:
+            cfg["approved_role_ids"] = []
+            cfg["approved_role_id"] = None
     if "delivery_mode" in data:
         cfg["delivery_mode"] = str(data["delivery_mode"]).strip() or "server"
 

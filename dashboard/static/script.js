@@ -51220,37 +51220,45 @@ async function loadTempVoiceSettings() {
 
 
         const limitInput = document.getElementById('tempVoiceLimitInput');
-
-
-
-
-
-
-
         if (limitInput) limitInput.value = (tvData.user_limit !== undefined) ? tvData.user_limit : 0;
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+        // Public VC Role ("In VC")
+        if (!Array.isArray(currentGuildRoles) || !currentGuildRoles.length) {
+            try {
+                const rResp = await fetch(`/api/guild/${currentGuildId}/roles?t=${Date.now()}`);
+                if (rResp.ok) currentGuildRoles = await rResp.json();
+            } catch (e) {}
+        }
+        const vcRoleToggle = document.getElementById('tempVoiceRoleEnabledToggle');
+        const vcRoleLabel = document.getElementById('tempVoiceRoleStatusLabel');
+        const vcRoleSelect = document.getElementById('tempVoiceRoleSelect');
+        if (vcRoleToggle) {
+            vcRoleToggle.checked = Boolean(tvData.vc_role_enabled);
+            if (!vcRoleToggle._dgBound) {
+                vcRoleToggle._dgBound = true;
+                vcRoleToggle.addEventListener('change', () => {
+                    if (vcRoleLabel) {
+                        vcRoleLabel.textContent = vcRoleToggle.checked ? 'Enabled' : 'Off';
+                        vcRoleLabel.style.color = vcRoleToggle.checked ? '#34d399' : 'var(--text-secondary)';
+                    }
+                });
+            }
+        }
+        if (vcRoleLabel) {
+            vcRoleLabel.textContent = tvData.vc_role_enabled ? 'Enabled' : 'Off';
+            vcRoleLabel.style.color = tvData.vc_role_enabled ? '#34d399' : 'var(--text-secondary)';
+        }
+        if (vcRoleSelect) {
+            const roles = Array.isArray(currentGuildRoles) ? currentGuildRoles : [];
+            vcRoleSelect.innerHTML = '<option value="">Select a role...</option>' +
+                roles
+                    .filter(r => r.name !== '@everyone' && !r.managed)
+                    .map(r => `<option value="${escapeHtml(String(r.id))}">@${escapeHtml(r.name)}</option>`)
+                    .join('');
+            if (tvData.vc_role_id) vcRoleSelect.value = String(tvData.vc_role_id);
+        }
 
         // Active Rooms
-
-
-
-
-
-
-
         renderActiveTempVoiceRooms(tvData.active_rooms || []);
 
 
@@ -52012,53 +52020,13 @@ function setupTempVoiceEvents() {
 
 
                 const payload = {
-
-
-
-
-
-
-
                     enabled: document.getElementById('tempVoiceEnabledToggle')?.checked || false,
-
-
-
-
-
-
-
                     hub_channel_id: document.getElementById('tempVoiceHubSelect')?.value || null,
-
-
-
-
-
-
-
                     category_id: document.getElementById('tempVoiceCategorySelect')?.value || null,
-
-
-
-
-
-
-
                     default_name: document.getElementById('tempVoiceNameInput')?.value || "🔊 {user}'s Room",
-
-
-
-
-
-
-
-                    user_limit: parseInt(document.getElementById('tempVoiceLimitInput')?.value || 0)
-
-
-
-
-
-
-
+                    user_limit: parseInt(document.getElementById('tempVoiceLimitInput')?.value || 0),
+                    vc_role_enabled: document.getElementById('tempVoiceRoleEnabledToggle')?.checked || false,
+                    vc_role_id: document.getElementById('tempVoiceRoleSelect')?.value || null
                 };
 
 
@@ -69318,16 +69286,41 @@ function populateAppSelects(panelCid, reviewCid, roleId) {
     }
 
     if (roleSelect) {
-        const cur = roleId !== undefined ? roleId : roleSelect.value;
-        let rHtml = '<option value="">No automatic role (review only)</option>';
+        let rHtml = '<option value="">Select a role to add...</option>';
         roles.forEach(r => {
-            if (r.name !== '@everyone') {
-                const isSel = String(r.id) === String(cur) ? 'selected' : '';
-                rHtml += `<option value="${r.id}" ${isSel}>@${escapeHtml(r.name)}</option>`;
+            if (r.name !== '@everyone' && !r.managed) {
+                rHtml += `<option value="${escapeHtml(String(r.id))}">@${escapeHtml(r.name)}</option>`;
             }
         });
         roleSelect.innerHTML = rHtml;
     }
+
+    // Bind Add Role button once
+    const addRoleBtn = document.getElementById('appAddApprovedRoleBtn');
+    if (addRoleBtn && !addRoleBtn._multiRoleBound) {
+        addRoleBtn._multiRoleBound = true;
+        addRoleBtn.addEventListener('click', () => {
+            const sel = document.getElementById('appApprovedRoleSelect');
+            const rid = sel ? String(sel.value || '').trim() : '';
+            if (!rid) {
+                if (typeof showToast === 'function') showToast('Please pick a role first.', 'warning');
+                return;
+            }
+            if (!window.applicationData) window.applicationData = {};
+            if (!Array.isArray(window.applicationData.approvedRoleIds)) {
+                window.applicationData.approvedRoleIds = [];
+            }
+            if (window.applicationData.approvedRoleIds.includes(rid)) {
+                if (typeof showToast === 'function') showToast('That role is already added.', 'info');
+                return;
+            }
+            window.applicationData.approvedRoleIds.push(rid);
+            if (sel) sel.value = '';
+            renderAppApprovedRoles();
+        });
+    }
+
+    renderAppApprovedRoles();
 
     // Auto-fetch if channels aren't populated in memory yet
     if (chans.length === 0 && currentGuildId) {
@@ -69346,6 +69339,43 @@ function populateAppSelects(panelCid, reviewCid, roleId) {
             }
         }).catch(() => {});
     }
+}
+
+function renderAppApprovedRoles() {
+    const container = document.getElementById('appApprovedRolesList');
+    if (!container) return;
+    const roleIds = (window.applicationData && Array.isArray(window.applicationData.approvedRoleIds))
+        ? window.applicationData.approvedRoleIds
+        : [];
+    const roles = (typeof currentGuildRoles !== 'undefined' && Array.isArray(currentGuildRoles)) ? currentGuildRoles : [];
+
+    if (!roleIds.length) {
+        container.innerHTML = '<span style="font-size: 12px; color: var(--text-muted);">No automatic role selected (review only).</span>';
+        return;
+    }
+
+    container.innerHTML = roleIds.map((rid, idx) => {
+        const found = roles.find(r => String(r.id) === String(rid));
+        const roleName = found ? found.name : `Role ${rid}`;
+        const roleColor = (found && found.color && found.color !== '#000000') ? found.color : '#818cf8';
+        return `
+            <span style="display: inline-flex; align-items: center; gap: 7px; padding: 5px 10px 5px 9px; border-radius: 999px; background: rgba(15, 23, 42, 0.75); border: 1px solid rgba(255, 255, 255, 0.14); font-size: 12.5px; font-weight: 600; color: #f1f5f9;">
+                <span style="width: 9px; height: 9px; border-radius: 50%; background: ${escapeHtml(roleColor)}; flex-shrink: 0;"></span>
+                @${escapeHtml(roleName)}
+                <button type="button" class="app-remove-role-btn" data-index="${idx}" title="Remove role" style="background: none; border: none; color: #94a3b8; cursor: pointer; font-size: 13px; line-height: 1; padding: 0 2px;">✕</button>
+            </span>
+        `;
+    }).join('');
+
+    container.querySelectorAll('.app-remove-role-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const idx = parseInt(btn.dataset.index || '-1', 10);
+            if (idx >= 0 && window.applicationData && Array.isArray(window.applicationData.approvedRoleIds)) {
+                window.applicationData.approvedRoleIds.splice(idx, 1);
+                renderAppApprovedRoles();
+            }
+        });
+    });
 }
 
 function renderAppQuestionsList() {
@@ -69909,11 +69939,16 @@ async function saveApplicationsConfig() {
 
     const mode = document.getElementById('appModeDmRadio')?.checked ? 'dm' : 'server';
 
+    const approvedRoleIds = (window.applicationData && Array.isArray(window.applicationData.approvedRoleIds))
+        ? window.applicationData.approvedRoleIds.filter(Boolean).map(String)
+        : [];
+
     const payload = {
         delivery_mode: mode,
         panel_channel_id: document.getElementById('appPanelChannelSelect')?.value || null,
         review_channel_id: document.getElementById('appReviewChannelSelect')?.value || null,
-        approved_role_id: document.getElementById('appApprovedRoleSelect')?.value || null,
+        approved_role_ids: approvedRoleIds,
+        approved_role_id: approvedRoleIds.length ? approvedRoleIds[0] : null,
         panel: {
             title: document.getElementById('appPanelTitleInput')?.value || '📋 Staff Application',
             description: document.getElementById('appPanelDescInput')?.value || '',
@@ -70065,7 +70100,14 @@ async function loadApplicationsSettings() {
             "How would you handle a conflict between two heated members in chat?"
         ];
 
-        // 1. Populate Channel and Role Selects
+        // 1. Populate Channel and Multi-Role Approval List
+        if (Array.isArray(cfg.approved_role_ids) && cfg.approved_role_ids.length) {
+            window.applicationData.approvedRoleIds = cfg.approved_role_ids.map(String);
+        } else if (cfg.approved_role_id) {
+            window.applicationData.approvedRoleIds = [String(cfg.approved_role_id)];
+        } else {
+            window.applicationData.approvedRoleIds = [];
+        }
         populateAppSelects(cfg.panel_channel_id, cfg.review_channel_id, cfg.approved_role_id);
 
         // 2. Delivery Mode (Server vs DM)

@@ -199,6 +199,7 @@ class VoiceControlView(discord.ui.View):
             status_msg = "🔒 Room is now **Locked**! Others cannot join without permission." if new_locked else "🔓 Room is now **Unlocked**! Anyone can join."
             await interaction.response.edit_message(view=self)
             await self.cog_ref.update_panel_embed(channel)
+            await self.cog_ref.sync_channel_vc_roles(channel)
             await interaction.followup.send(status_msg, ephemeral=True)
         except discord.Forbidden:
             await interaction.response.send_message("❌ Friday lacks `Manage Channels` permission.", ephemeral=True)
@@ -228,6 +229,7 @@ class VoiceControlView(discord.ui.View):
             status_msg = "👁️ Room is now **Hidden** from the channel list!" if new_hidden else "👁️ Room is now **Visible** to everyone!"
             await interaction.response.edit_message(view=self)
             await self.cog_ref.update_panel_embed(channel)
+            await self.cog_ref.sync_channel_vc_roles(channel)
             await interaction.followup.send(status_msg, ephemeral=True)
         except discord.Forbidden:
             await interaction.response.send_message("❌ Friday lacks `Manage Channels` permission.", ephemeral=True)
@@ -303,8 +305,30 @@ class VoiceControlView(discord.ui.View):
             ephemeral=False
         )
 
+def is_public_voice_channel(channel) -> bool:
+    """
+    Returns True only if @everyone can BOTH view and connect to this voice channel.
+    Automatically handles channel overwrites and category-inherited permissions.
+    """
+    if not channel or not getattr(channel, "guild", None):
+        return False
+    default_role = channel.guild.default_role
+    try:
+        perms = channel.permissions_for(default_role)
+        return bool(perms.view_channel and perms.connect)
+    except Exception:
+        return False
+
+
+def get_human_members(channel) -> list:
+    """Returns non-bot members currently inside a voice channel."""
+    if not channel:
+        return []
+    return [m for m in getattr(channel, "members", []) if not getattr(m, "bot", False)]
+
+
 class TempVoice(commands.Cog):
-    """Temporary Voice Channels (Join-to-Create) with in-chat interactive controls."""
+    """Temporary Voice Channels (Join-to-Create) with in-chat controls and public VC role sync."""
 
     def __init__(self, bot):
         self.bot = bot
@@ -313,6 +337,164 @@ class TempVoice(commands.Cog):
         if not isinstance(self.active_channels, dict):
             self.active_channels = {}
         self._creation_locks = set()
+
+    async def cog_load(self):
+        asyncio.create_task(self.sync_all_guilds_on_ready())
+
+    async def sync_all_guilds_on_ready(self):
+        """
+        Runs after startup/restart:
+        1. Deletes stale/empty/bot-only temp VCs left behind while Friday was offline.
+        2. Syncs the configured Public VC ('In VC') role for every human member in every guild.
+        """
+        try:
+            await self.bot.wait_until_ready()
+        except Exception:
+            return
+
+        # 1. Clean up stale / empty / bot-only temp voice channels
+        dirty = False
+        for ch_key, data in list(self.active_channels.items()):
+            if not str(ch_key).isdigit() or not isinstance(data, dict):
+                self.active_channels.pop(ch_key, None)
+                dirty = True
+                continue
+            gid_str = str(data.get("guild_id") or "")
+            guild = self.bot.get_guild(int(gid_str)) if gid_str.isdigit() else None
+            if not guild:
+                continue
+            vc = guild.get_channel(int(ch_key))
+            if not vc:
+                self.active_channels.pop(ch_key, None)
+                dirty = True
+                continue
+            if len(get_human_members(vc)) == 0:
+                try:
+                    await vc.delete(reason="Friday Voice Hub: Startup cleanup (no human members)")
+                    print(f"🧹 [TempVoice] Deleted stale empty/bot-only temp VC '{vc.name}' ({vc.id}) in '{guild.name}'")
+                except Exception as ex:
+                    print(f"⚠️ [TempVoice] Failed deleting stale temp VC {vc.id}: {ex}")
+                self.active_channels.pop(ch_key, None)
+                dirty = True
+        if dirty:
+            db.temp_voice_active = self.active_channels
+            db.save_data()
+
+        # 2. Reconcile Public VC role across all guilds
+        for guild in self.bot.guilds:
+            try:
+                await self.sync_guild_vc_roles(guild)
+            except Exception as e:
+                print(f"⚠️ [TempVoice] Startup VC role sync error in '{guild.name}': {e}")
+
+    def _get_vc_role(self, guild: discord.Guild):
+        """Returns the configured public VC discord.Role if enabled and valid, else None."""
+        cfg = self.get_guild_config(guild.id)
+        if not cfg.get("vc_role_enabled", False):
+            return None
+        rid = str(cfg.get("vc_role_id") or "").strip()
+        if not rid.isdigit():
+            return None
+        return guild.get_role(int(rid))
+
+    async def sync_member_vc_role(self, member: discord.Member, target_role=None):
+        """Assigns or removes the public VC role for a single human member."""
+        if not member or getattr(member, "bot", False) or not member.guild:
+            return
+        role = target_role if target_role is not None else self._get_vc_role(member.guild)
+        if not role:
+            return
+
+        voice_state = getattr(member, "voice", None)
+        current_vc = voice_state.channel if voice_state else None
+        should_have_role = bool(current_vc and is_public_voice_channel(current_vc))
+        has_role = role in member.roles
+
+        try:
+            if should_have_role and not has_role:
+                await member.add_roles(role, reason="Joined a public voice channel")
+            elif not should_have_role and has_role:
+                await member.remove_roles(role, reason="Left public voice channels")
+        except discord.Forbidden:
+            print(f"⚠️ [TempVoice] Missing permission to update VC role '{role.name}' for {member}")
+        except Exception as e:
+            print(f"⚠️ [TempVoice] Failed syncing VC role for {member}: {e}")
+
+    async def sync_channel_vc_roles(self, channel: discord.VoiceChannel):
+        """Re-evaluates the public VC role for everyone inside a channel (e.g. after lock/hide toggle)."""
+        if not channel or not getattr(channel, "guild", None):
+            return
+        role = self._get_vc_role(channel.guild)
+        if not role:
+            return
+        for member in get_human_members(channel):
+            await self.sync_member_vc_role(member, target_role=role)
+
+    async def sync_guild_vc_roles(self, guild: discord.Guild):
+        """Full reconciliation of the public VC role across a guild (used on restart & config save)."""
+        if not guild:
+            return
+        cfg = self.get_guild_config(guild.id)
+        rid = str(cfg.get("vc_role_id") or "").strip()
+        if not rid.isdigit():
+            return
+        role = guild.get_role(int(rid))
+        if not role:
+            return
+
+        enabled = bool(cfg.get("vc_role_enabled", False))
+        eligible_ids = set()
+        if enabled:
+            for vc in guild.voice_channels:
+                if is_public_voice_channel(vc):
+                    for m in get_human_members(vc):
+                        eligible_ids.add(m.id)
+                        if role not in m.roles:
+                            try:
+                                await m.add_roles(role, reason="Friday restart sync: currently in public VC")
+                            except Exception as e:
+                                print(f"⚠️ [TempVoice] Failed adding VC role to {m}: {e}")
+
+        # Remove from anyone who currently holds the role but is NOT in any public VC (or feature disabled)
+        for m in list(role.members):
+            if m.bot:
+                continue
+            if m.id not in eligible_ids:
+                try:
+                    await m.remove_roles(role, reason="Friday restart sync: not in a public VC")
+                except Exception as e:
+                    print(f"⚠️ [TempVoice] Failed removing VC role from {m}: {e}")
+
+    async def _cleanup_if_no_humans(self, guild: discord.Guild, vc_id: int, member_who_left=None):
+        """Deletes a tracked temporary VC once zero human members remain (even if bots are still inside)."""
+        ch_key = str(vc_id)
+        if ch_key not in self.active_channels:
+            return
+        await asyncio.sleep(2)
+        if ch_key not in self.active_channels:
+            return
+
+        fresh_vc = guild.get_channel(vc_id)
+        if not fresh_vc:
+            self.active_channels.pop(ch_key, None)
+            db.temp_voice_active = self.active_channels
+            db.save_data()
+            return
+
+        if len(get_human_members(fresh_vc)) == 0:
+            try:
+                self.active_channels.pop(ch_key, None)
+                db.temp_voice_active = self.active_channels
+                db.save_data()
+                await fresh_vc.delete(reason="Friday Voice Hub: Temp channel has no human members left")
+            except discord.NotFound:
+                pass
+            except Exception as ex:
+                print(f"⚠️ Error deleting empty temp VC {vc_id}: {ex}")
+        elif member_who_left is not None:
+            data = self.active_channels.get(ch_key)
+            if data and data.get("owner_id") == member_who_left.id:
+                await self.update_panel_embed(fresh_vc)
 
     def get_guild_config(self, guild_id: int) -> dict:
         return db.temp_voice.get(str(guild_id), {})
@@ -365,10 +547,24 @@ class TempVoice(commands.Cog):
 
     @commands.Cog.listener()
     async def on_voice_state_update(self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
+        guild = member.guild
+        if not guild:
+            return
+
+        # Always check temp VC cleanup on leave (EVEN when a bot disconnects!)
+        if before.channel and (not after.channel or before.channel.id != after.channel.id):
+            if str(before.channel.id) in self.active_channels:
+                asyncio.create_task(self._cleanup_if_no_humans(guild, before.channel.id, member_who_left=member))
+
+        # Bots do not trigger Join-to-Create room spawning or receive the public VC role
         if member.bot:
             return
 
-        guild = member.guild
+        # Sync Public VC ("In VC") role for ANY public voice channel (normal or Join-to-Create)
+        # Private / hidden / locked VCs are strictly ignored.
+        if (before.channel != after.channel):
+            await self.sync_member_vc_role(member)
+
         cfg = self.get_guild_config(guild.id)
         if not cfg or not cfg.get("enabled", False):
             return
@@ -487,28 +683,6 @@ class TempVoice(commands.Cog):
             finally:
                 self._creation_locks.discard(member.id)
 
-        # 2. Member left a temporary voice channel -> check if empty
-        if before.channel and str(before.channel.id) in self.active_channels:
-            vc = before.channel
-            # Wait 2 seconds for brief lag / reconnects
-            await asyncio.sleep(2)
-            if len(vc.members) == 0:
-                try:
-                    ch_key = str(vc.id)
-                    if ch_key in self.active_channels:
-                        del self.active_channels[ch_key]
-                        db.temp_voice_active = self.active_channels
-                        db.save_data()
-                    await vc.delete(reason="Friday Voice Hub: Temp channel empty")
-                except Exception as ex:
-                    print(f"⚠️ Error deleting empty temp VC {vc.id}: {ex}")
-            else:
-                # If owner left, update panel embed
-                ch_key = str(vc.id)
-                data = self.active_channels.get(ch_key)
-                if data and data.get("owner_id") == member.id:
-                    await self.update_panel_embed(vc)
-
     # ───────────────────── Slash Commands Group ─────────────────────
     voice_group = app_commands.Group(name="voice", description="Manage temporary voice rooms and Voice Hub")
 
@@ -532,7 +706,9 @@ class TempVoice(commands.Cog):
             await interaction.response.send_message("❌ Only Administrators can configure Voice Hub.", ephemeral=True)
             return
 
+        existing_cfg = self.get_guild_config(interaction.guild.id) or {}
         cfg = {
+            **existing_cfg,
             "enabled": True,
             "hub_channel_id": str(hub_channel.id),
             "category_id": str(category.id) if category else None,
@@ -575,7 +751,9 @@ class TempVoice(commands.Cog):
                 reason="Friday Voice Hub Auto-Setup"
             )
 
+            existing_cfg = self.get_guild_config(guild.id) or {}
             cfg = {
+                **existing_cfg,
                 "enabled": True,
                 "hub_channel_id": str(hub_vc.id),
                 "category_id": str(category.id),
@@ -651,6 +829,7 @@ class TempVoice(commands.Cog):
         await vc.set_permissions(interaction.guild.default_role, connect=False)
         await vc.set_permissions(interaction.user, connect=True)
         await self.update_panel_embed(vc)
+        await self.sync_channel_vc_roles(vc)
         await interaction.response.send_message("🔒 Your room is now **Locked**! Others cannot join.", ephemeral=True)
 
     @voice_group.command(name="unlock", description="Unlock your current temporary voice room")
@@ -671,6 +850,7 @@ class TempVoice(commands.Cog):
         data["locked"] = False
         await vc.set_permissions(interaction.guild.default_role, connect=True)
         await self.update_panel_embed(vc)
+        await self.sync_channel_vc_roles(vc)
         await interaction.response.send_message("🔓 Your room is now **Unlocked**! Anyone can join.", ephemeral=True)
 
     @voice_group.command(name="hide", description="Hide your temporary voice room from the channel list")
@@ -692,6 +872,7 @@ class TempVoice(commands.Cog):
         await vc.set_permissions(interaction.guild.default_role, view_channel=False)
         await vc.set_permissions(interaction.user, view_channel=True)
         await self.update_panel_embed(vc)
+        await self.sync_channel_vc_roles(vc)
         await interaction.response.send_message("👁️ Your room is now **Hidden** from the channel list!", ephemeral=True)
 
     @voice_group.command(name="unhide", description="Make your temporary voice room visible to everyone")
@@ -712,6 +893,7 @@ class TempVoice(commands.Cog):
         data["hidden"] = False
         await vc.set_permissions(interaction.guild.default_role, view_channel=True)
         await self.update_panel_embed(vc)
+        await self.sync_channel_vc_roles(vc)
         await interaction.response.send_message("👁️ Your room is now **Visible** to everyone!", ephemeral=True)
 
     @voice_group.command(name="limit", description="Set user limit for your temporary voice room")

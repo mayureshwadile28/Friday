@@ -59,7 +59,30 @@ def get_app_config(gid_str: str) -> dict:
         }
     if "delivery_mode" not in cfg:
         cfg["delivery_mode"] = "server"  # 'server' (private temp channel) or 'dm'
+    # Normalize multi-role approval list with backward compatibility for legacy single approved_role_id
+    cfg["approved_role_ids"] = get_approved_role_ids(cfg)
+    cfg["approved_role_id"] = cfg["approved_role_ids"][0] if cfg["approved_role_ids"] else None
     return cfg
+
+
+def get_approved_role_ids(cfg: dict) -> List[str]:
+    """Returns deduplicated list of role ID strings to grant on application approval."""
+    if not isinstance(cfg, dict):
+        return []
+    raw_list = cfg.get("approved_role_ids")
+    result: List[str] = []
+    seen = set()
+    if isinstance(raw_list, list):
+        for item in raw_list:
+            rid = str(item or "").strip()
+            if rid.isdigit() and rid not in seen:
+                seen.add(rid)
+                result.append(rid)
+    if not result:
+        legacy = str(cfg.get("approved_role_id") or "").strip()
+        if legacy.isdigit():
+            result.append(legacy)
+    return result
 
 
 def hex_to_int(color_str: str, default: int = 0x5865F2) -> int:
@@ -813,16 +836,30 @@ class Applications(commands.Cog):
             db.save_data()
 
             role_msg = ""
-            approved_role_id = cfg.get("approved_role_id")
-            granted_role = None
-            if approved_role_id and guild:
-                granted_role = guild.get_role(int(approved_role_id))
-                if granted_role and applicant:
+            approved_role_ids = get_approved_role_ids(cfg)
+            granted_roles: List[discord.Role] = []
+            failed_roles: List[str] = []
+            if approved_role_ids and guild and applicant:
+                for rid_str in approved_role_ids:
+                    role_obj = guild.get_role(int(rid_str))
+                    if not role_obj:
+                        continue
                     try:
-                        await applicant.add_roles(granted_role, reason=f"Staff application approved by {reviewer}")
-                        role_msg = f"\n**Role Granted:** {granted_role.mention}"
+                        await applicant.add_roles(role_obj, reason=f"Staff application approved by {reviewer}")
+                        granted_roles.append(role_obj)
                     except Exception as e:
-                        role_msg = f"\n⚠️ *Failed to grant role {granted_role.mention}: {e}*"
+                        failed_roles.append(f"{role_obj.mention} ({e})")
+            elif approved_role_ids and guild:
+                for rid_str in approved_role_ids:
+                    role_obj = guild.get_role(int(rid_str))
+                    if role_obj:
+                        granted_roles.append(role_obj)
+
+            if granted_roles:
+                label = "Roles Granted" if len(granted_roles) > 1 else "Role Granted"
+                role_msg += f"\n**{label}:** {', '.join(r.mention for r in granted_roles)}"
+            if failed_roles:
+                role_msg += f"\n⚠️ *Failed to grant role(s): {', '.join(failed_roles)}*"
 
             # Update Review Channel Embed
             embed = interaction.message.embeds[0] if interaction.message.embeds else discord.Embed()
@@ -856,13 +893,15 @@ class Applications(commands.Cog):
 
             # Post decision as an embedded box in review channel
             app_num = sub.get('number', 0)
+            assigned_roles_text = ", ".join(r.mention for r in granted_roles) if granted_roles else "None"
+            assigned_label = "Assigned Roles" if len(granted_roles) > 1 else "Assigned Role"
             app_log_embed = discord.Embed(
                 title=f"✅ Staff Application Approved • #{app_num:04d}",
                 description=(
                     f"**Applicant:** <@{applicant_id}> (`{applicant.name if applicant else applicant_id}`)\n"
                     f"**Reviewed By:** {reviewer.mention}\n"
                     f"**Decision:** ✅ **Approved**\n"
-                    f"**Assigned Role:** {granted_role.mention if granted_role else 'None'}\n"
+                    f"**{assigned_label}:** {assigned_roles_text}\n"
                     f"**Application Card:** [Jump to Application]({interaction.message.jump_url})"
                 ),
                 color=0x10b981,
@@ -884,9 +923,13 @@ class Applications(commands.Cog):
             color_int = hex_to_int(app_cfg.get("color", "#10b981"), 0x10b981)
 
             # In DMs, role mention <@&id> renders as @unknown-role because DMs have no server context.
-            # Using bold role name e.g. **Staff** or **Moderator** ensures clean, authentic rendering.
-            role_dm_str = f"**@{granted_role.name}**" if granted_role else "**Staff**"
-            role_name_str = granted_role.name if granted_role else "Staff"
+            # Using bold role name e.g. **@Staff** or **@Moderator** ensures clean, authentic rendering.
+            if granted_roles:
+                role_dm_str = ", ".join(f"**@{r.name}**" for r in granted_roles)
+                role_name_str = ", ".join(r.name for r in granted_roles)
+            else:
+                role_dm_str = "**Staff**"
+                role_name_str = "Staff"
 
             dm_title = clean_embed_title(replace_plain_emojis(
                 raw_title.replace("{server}", guild.name).replace("{user}", applicant.name if applicant else "Applicant"),
@@ -896,6 +939,7 @@ class Applications(commands.Cog):
                 raw_desc.replace("{server}", guild.name)
                         .replace("{user}", applicant.mention if applicant else f"<@{applicant_id}>")
                         .replace("{username}", applicant.name if applicant else "Applicant")
+                        .replace("{roles}", role_dm_str)
                         .replace("{role}", role_dm_str)
                         .replace("{role_name}", role_name_str),
                 bot=self.bot, guild=guild, guild_id=gid_str
@@ -1117,7 +1161,7 @@ class Applications(commands.Cog):
             ephemeral=True
         )
 
-    @app_group.command(name="role", description="Set the role automatically granted when an application is approved.")
+    @app_group.command(name="role", description="Add or replace the primary role automatically granted when an application is approved.")
     @app_commands.describe(role="Role to grant upon approval")
     @app_commands.default_permissions(administrator=True)
     async def set_role(self, interaction: discord.Interaction, role: discord.Role):
@@ -1125,11 +1169,17 @@ class Applications(commands.Cog):
             return
         gid_str = str(interaction.guild.id)
         cfg = get_app_config(gid_str)
-        cfg["approved_role_id"] = str(role.id)
+        role_ids = get_approved_role_ids(cfg)
+        rid_str = str(role.id)
+        if rid_str not in role_ids:
+            role_ids.append(rid_str)
+        cfg["approved_role_ids"] = role_ids
+        cfg["approved_role_id"] = role_ids[0]
         db.save_data()
 
+        role_mentions = ", ".join(f"<@&{r}>" for r in role_ids)
         await interaction.response.send_message(
-            f"✅ **Approval Role Set:** {role.mention}\nMembers will automatically receive this role when their application is approved by an administrator.",
+            f"✅ **Approval Role Added:** {role.mention}\n**All Assigned Roles ({len(role_ids)}):** {role_mentions}\nManage or remove multiple roles anytime from the Web Dashboard.",
             ephemeral=True
         )
 
@@ -1224,14 +1274,16 @@ class Applications(commands.Cog):
 
         panel_ch = interaction.guild.get_channel(int(cfg["panel_channel_id"])) if cfg.get("panel_channel_id") else None
         review_ch = interaction.guild.get_channel(int(cfg["review_channel_id"])) if cfg.get("review_channel_id") else None
-        role = interaction.guild.get_role(int(cfg["approved_role_id"])) if cfg.get("approved_role_id") else None
+        role_objs = [interaction.guild.get_role(int(rid)) for rid in get_approved_role_ids(cfg)]
+        role_objs = [r for r in role_objs if r]
+        roles_text = ", ".join(r.mention for r in role_objs) if role_objs else "*None*"
         mode = "🏢 In Server (Private Temp Channel)" if cfg.get("delivery_mode") == "server" else "📬 Direct Message (DM)"
 
         embed = discord.Embed(title="⚙️ Application Module Configuration", color=0x5865f2)
         embed.add_field(name="Delivery Mode", value=mode, inline=True)
         embed.add_field(name="Panel Channel", value=panel_ch.mention if panel_ch else "*Not set*", inline=True)
         embed.add_field(name="Review Channel", value=review_ch.mention if review_ch else "*Not set*", inline=True)
-        embed.add_field(name="Approval Role", value=role.mention if role else "*None*", inline=True)
+        embed.add_field(name="Approval Roles", value=roles_text, inline=True)
         embed.add_field(name="Questions Configured", value=str(len(cfg.get("questions", []))), inline=True)
 
         await interaction.response.send_message(embed=embed, ephemeral=True)

@@ -6022,14 +6022,22 @@ Thank you for reaching out! If you have further questions, feel free to open a n
             </div>
 
             <div style="margin-bottom: 16px;">
-                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-                    <label style="font-size: 12px; font-weight: 600; color: var(--text-muted); text-transform: uppercase;">Role Granted on Approval (Optional)</label>
-                    <span class="ticket-switch-badge teal">Auto-Assigned</span>
+                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; flex-wrap: wrap; gap: 6px;">
+                    <label style="font-size: 12px; font-weight: 600; color: var(--text-muted); text-transform: uppercase;">Roles Granted on Approval (Optional)</label>
+                    <span class="ticket-switch-badge teal">Multiple Roles</span>
                 </div>
-                <select class="text-input" id="appApprovedRoleSelect">
-                    <option value="">No automatic role (review only)</option>
-                </select>
-                <p style="font-size: 11px; color: var(--text-muted); margin-top: 5px;">When an administrator clicks [Approve], Friday automatically assigns this role to the applicant.</p>
+                <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
+                    <select class="custom-select select-styled" id="appApprovedRoleSelect" style="flex: 1; min-width: 220px; margin: 0;">
+                        <option value="">Select a role to add...</option>
+                    </select>
+                    <button type="button" class="btn-action-secondary" id="appAddApprovedRoleBtn" style="white-space: nowrap; height: 40px; padding: 0 16px; font-size: 13px;">
+                        + Add Role
+                    </button>
+                </div>
+                <div id="appApprovedRolesList" style="display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; min-height: 28px; align-items: center;">
+                    <span style="font-size: 12px; color: var(--text-muted);">No automatic role selected (review only).</span>
+                </div>
+                <p style="font-size: 11px; color: var(--text-muted); margin-top: 6px;">When an administrator clicks [Approve], Friday automatically assigns <strong>all</strong> selected roles above to the applicant.</p>
             </div>
 
             <!-- Delivery Mode Segmented Selector -->
@@ -11431,19 +11439,65 @@ Click the button below to submit your confidential application.
 
                     </div>
 
+                </div>
 
+            </div>
 
-                    <!-- Save Button -->
+            <!-- Public Voice Channel Role ("In VC") Card -->
 
-                    <button class="btn-action-primary" id="saveTempVoiceBtn" type="button" style="margin-top: 6px; width: 100%; justify-content: center; height: 40px;">
+            <div class="automation-card" style="margin-top: 16px;">
 
-                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path><polyline points="17 21 17 13 7 13 7 21"></polyline><polyline points="7 3 7 8 15 8"></polyline></svg>
+                <div style="display: flex; justify-content: space-between; align-items: center; gap: 14px; margin-bottom: 14px;">
 
-                        Save Voice Hub Settings
+                    <div>
 
-                    </button>
+                        <div class="automation-card-title" style="font-size: 15px; margin: 0 0 3px 0;">Public VC Role ("In VC")</div>
+
+                        <div style="font-size: 12px; color: var(--text-secondary);">Auto-assign a role when members join any public voice channel (normal or Join-to-Create) and remove it when they leave.</div>
+
+                    </div>
+
+                    <div style="display: flex; align-items: center; gap: 10px; flex-shrink: 0;">
+
+                        <span style="font-size: 12px; font-weight: 600; color: var(--text-secondary);" id="tempVoiceRoleStatusLabel">Off</span>
+
+                        <label class="switch">
+
+                            <input id="tempVoiceRoleEnabledToggle" type="checkbox"/>
+
+                            <span class="slider round"></span>
+
+                        </label>
+
+                    </div>
 
                 </div>
+
+                <div>
+
+                    <label class="form-sublabel">Role to Assign in Public VCs</label>
+
+                    <select class="custom-select select-styled searchable-select" id="tempVoiceRoleSelect" style="width: 100%;">
+
+                        <option value="">Select a role...</option>
+
+                    </select>
+
+                    <div style="font-size: 11px; color: var(--text-muted); margin-top: 6px; line-height: 1.5;">
+                        Private, hidden, or locked VCs are strictly ignored (so staff in private rooms stay hidden). Auto-syncs on bot restart and when saving settings.
+                    </div>
+
+                </div>
+
+                <!-- Save Button -->
+
+                <button class="btn-action-primary" id="saveTempVoiceBtn" type="button" style="margin-top: 16px; width: 100%; justify-content: center; height: 40px;">
+
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path><polyline points="17 21 17 13 7 13 7 21"></polyline><polyline points="7 3 7 8 15 8"></polyline></svg>
+
+                    Save Voice Hub &amp; VC Role Settings
+
+                </button>
 
             </div>
 
