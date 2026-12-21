@@ -18411,22 +18411,11 @@ function initAllRichEmojiEditors() {
 
 
     attachRichEmojiEditor('gwWinnerTitle', true);
-
-
-
-
-
-
-
     attachRichEmojiEditor('gwWinnerMessage');
-
-
-
-
-
-
-
     attachRichEmojiEditor('gwWinnerPing', true);
+    attachRichEmojiEditor('gwClaimPing', true);
+    attachRichEmojiEditor('gwClaimTitle', true);
+    attachRichEmojiEditor('gwClaimMessage');
 
 
 
@@ -62552,46 +62541,39 @@ async function loadGiveawaysData() {
 
 
         if (document.getElementById('gwWinnerTitle') && cfg.winner_title) {
-
-
-
-
-
-
-
             document.getElementById('gwWinnerTitle').value = cfg.winner_title;
-
-
-
-
-
-
-
             if (typeof document.getElementById('gwWinnerTitle')._syncToRich === 'function') {
-
-
-
-
-
-
-
                 document.getElementById('gwWinnerTitle')._syncToRich();
-
-
-
-
-
-
-
             }
-
-
-
-
-
-
-
         }
+
+        // Load Winner Claim Ticket Channel settings
+        if (typeof populateGwClaimSelects === 'function') {
+            populateGwClaimSelects(cfg.claim_category_id || '', cfg.claim_staff_role_id || '');
+        }
+        const claimToggle = document.getElementById('gwClaimEnabledToggle');
+        const claimStatus = document.getElementById('gwClaimStatusLabel');
+        const claimIsOn = cfg.claim_enabled !== false;
+        if (claimToggle) claimToggle.checked = claimIsOn;
+        if (claimStatus) {
+            claimStatus.textContent = claimIsOn ? 'Enabled' : 'Disabled';
+            claimStatus.style.color = claimIsOn ? '#34d399' : '#94a3b8';
+        }
+        const claimColor = cfg.claim_color || cfg.embed_color || '#f59e0b';
+        if (document.getElementById('gwClaimColor')) document.getElementById('gwClaimColor').value = claimColor;
+        if (document.getElementById('gwClaimColorPicker')) document.getElementById('gwClaimColorPicker').value = claimColor;
+
+        const syncClaimField = (id, val) => {
+            const el = document.getElementById(id);
+            if (!el) return;
+            if (val) el.value = val;
+            if (typeof el._syncToRich === 'function') el._syncToRich();
+        };
+        syncClaimField('gwClaimPing', cfg.claim_ping || '{winner} {host}');
+        syncClaimField('gwClaimTitle', cfg.claim_title || '🎉 Congratulations on Winning!');
+        syncClaimField('gwClaimMessage', cfg.claim_message || 'Congratulations {winner}! You won **{prize}** in **{server}**!\n\n{host} will help you claim your prize right here. Please share any details requested and stay patient!');
+        if (typeof bindGwClaimEvents === 'function') bindGwClaimEvents();
+        if (typeof updateGwClaimPreview === 'function') updateGwClaimPreview();
 
 
 
@@ -64857,6 +64839,13 @@ async function saveGwConfig(silent = false) {
 
 
         winner_ping: document.getElementById('gwWinnerPing')?.value.trim() || '🎉 **Congratulations** {winners}! You won **{prize}**! {emoji_prize}',
+        claim_enabled: document.getElementById('gwClaimEnabledToggle') ? document.getElementById('gwClaimEnabledToggle').checked : true,
+        claim_category_id: document.getElementById('gwClaimCategorySelect')?.value || null,
+        claim_staff_role_id: document.getElementById('gwClaimStaffRoleSelect')?.value || null,
+        claim_color: document.getElementById('gwClaimColor')?.value.trim() || '#f59e0b',
+        claim_ping: document.getElementById('gwClaimPing')?.value.trim() || '{winner} {host}',
+        claim_title: document.getElementById('gwClaimTitle')?.value.trim() || '🎉 Congratulations on Winning!',
+        claim_message: document.getElementById('gwClaimMessage')?.value.trim() || 'Congratulations {winner}! You won **{prize}** in **{server}**!\n\n{host} will help you claim your prize right here. Please share any details requested and stay patient!',
 
 
 
@@ -73522,6 +73511,112 @@ async function saveDailyGreetingsSettings() {
             saveBtn.disabled = false;
             saveBtn.innerHTML = oldText;
         }
+    }
+}
+
+// ───────────────────── Giveaway Winner Claim Ticket Helpers ─────────────────────
+
+function populateGwClaimSelects(selectedCatId, selectedRoleId) {
+    const catSel = document.getElementById('gwClaimCategorySelect');
+    if (catSel) {
+        const cats = (typeof currentGuildCategories !== 'undefined' && Array.isArray(currentGuildCategories)) ? currentGuildCategories : [];
+        catSel.innerHTML = '<option value="">Same as Giveaway Channel...</option>' +
+            cats.map(c => `<option value="${escapeHtml(String(c.id))}">📁 ${escapeHtml(c.name)}</option>`).join('');
+        if (selectedCatId) catSel.value = String(selectedCatId);
+    }
+
+    const roleSel = document.getElementById('gwClaimStaffRoleSelect');
+    if (roleSel) {
+        const roles = (typeof currentGuildRoles !== 'undefined' && Array.isArray(currentGuildRoles)) ? currentGuildRoles : [];
+        roleSel.innerHTML = '<option value="">Host &amp; Admins Only</option>' +
+            roles
+                .filter(r => r.name !== '@everyone' && !r.managed)
+                .map(r => `<option value="${escapeHtml(String(r.id))}">@${escapeHtml(r.name)}</option>`)
+                .join('');
+        if (selectedRoleId) roleSel.value = String(selectedRoleId);
+    }
+}
+
+function updateGwClaimPreview() {
+    const pingRaw = document.getElementById('gwClaimPing')?.value || '{winner} {host}';
+    const titleRaw = document.getElementById('gwClaimTitle')?.value || '🎉 Congratulations on Winning!';
+    const descRaw = document.getElementById('gwClaimMessage')?.value || '';
+    const color = document.getElementById('gwClaimColor')?.value || '#f59e0b';
+
+    const replaceVars = (str) => String(str)
+        .replace(/\{winner\}/g, '@Alex')
+        .replace(/\{winners\}/g, '@Alex')
+        .replace(/\{winner_name\}/g, 'Alex')
+        .replace(/\{host\}/g, '@Host')
+        .replace(/\{prize\}/g, 'Discord Nitro')
+        .replace(/\{server\}/g, 'Friday Server')
+        .replace(/\{giveaway_id\}/g, 'GW-4829')
+        .replace(/\{id\}/g, 'GW-4829')
+        .replace(/\{entries\}/g, '42')
+        .replace(/\{link\}/g, 'https://discord.com/channels/...');
+
+    const toHtml = (s) => (typeof renderDiscordMarkdown === 'function')
+        ? renderDiscordMarkdown(replaceVars(s))
+        : escapeHtml(replaceVars(s));
+
+    const pingEl = document.getElementById('gwClaimPingPreview');
+    const titleEl = document.getElementById('gwClaimTitlePreview');
+    const descEl = document.getElementById('gwClaimDescPreview');
+    const boxEl = document.getElementById('gwClaimEmbedPreview');
+
+    if (pingEl) pingEl.innerHTML = toHtml(pingRaw);
+    if (titleEl) titleEl.innerHTML = toHtml(titleRaw);
+    if (descEl) descEl.innerHTML = toHtml(descRaw);
+    if (boxEl && /^#[0-9a-fA-F]{6}$/.test(color.trim())) {
+        boxEl.style.borderLeftColor = color.trim();
+    }
+}
+
+let gwClaimEventsBound = false;
+function bindGwClaimEvents() {
+    if (gwClaimEventsBound) return;
+    gwClaimEventsBound = true;
+
+    const toggle = document.getElementById('gwClaimEnabledToggle');
+    const statusLabel = document.getElementById('gwClaimStatusLabel');
+    if (toggle && statusLabel) {
+        toggle.addEventListener('change', () => {
+            statusLabel.textContent = toggle.checked ? 'Enabled' : 'Disabled';
+            statusLabel.style.color = toggle.checked ? '#34d399' : '#94a3b8';
+        });
+    }
+
+    const picker = document.getElementById('gwClaimColorPicker');
+    const hexInput = document.getElementById('gwClaimColor');
+    if (picker && hexInput) {
+        picker.addEventListener('input', () => {
+            hexInput.value = picker.value;
+            updateGwClaimPreview();
+        });
+        hexInput.addEventListener('input', () => {
+            if (/^#[0-9a-fA-F]{6}$/.test(hexInput.value.trim())) {
+                picker.value = hexInput.value.trim();
+            }
+            updateGwClaimPreview();
+        });
+    }
+
+    ['gwClaimPing', 'gwClaimTitle', 'gwClaimMessage'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) {
+            if (typeof attachRichEmojiEditor === 'function') {
+                attachRichEmojiEditor(id, id !== 'gwClaimMessage');
+            }
+            el.addEventListener('input', updateGwClaimPreview);
+        }
+    });
+
+    const saveClaimBtn = document.getElementById('gwSaveClaimBtn');
+    const mainSaveBtn = document.getElementById('gwSaveConfigBtn');
+    if (saveClaimBtn && mainSaveBtn) {
+        saveClaimBtn.addEventListener('click', () => {
+            mainSaveBtn.click();
+        });
     }
 }
 

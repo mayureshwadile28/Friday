@@ -9637,6 +9637,208 @@ Click the button below to submit your confidential application.
 
 
 
+    <!-- ──────────────── WINNER PRIVATE CLAIM TICKET CHANNELS ──────────────── -->
+
+    <div class="card" style="border: 1px solid rgba(16, 185, 129, 0.28); background: linear-gradient(135deg, rgba(16, 26, 24, 0.92) 0%, rgba(18, 20, 26, 0.85) 100%); margin-bottom: 24px;">
+
+        <div style="display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 14px; margin-bottom: 18px;">
+
+            <div>
+
+                <h3 style="font-size: 16px; font-weight: 700; color: #ffffff; margin: 0 0 4px 0; display: flex; align-items: center; gap: 8px;">
+
+                    <span>🎟️</span> Winner Private Claim Ticket Channels
+
+                </h3>
+
+                <p style="font-size: 12.5px; color: var(--text-secondary); margin: 0;">
+
+                    Automatically creates one private channel per winner (<code>giveaway-membername</code>) when a giveaway ends, pings both the winner &amp; host, and replaces old claim channels on reroll.
+
+                </p>
+
+            </div>
+
+            <div style="display: flex; align-items: center; gap: 10px; flex-shrink: 0; background: rgba(255,255,255,0.03); padding: 7px 14px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.08);">
+
+                <span id="gwClaimStatusLabel" style="font-size: 12px; font-weight: 700; color: #34d399;">Enabled</span>
+
+                <label class="switch" title="Auto-create private winner claim channels">
+
+                    <input type="checkbox" id="gwClaimEnabledToggle" checked />
+
+                    <span class="slider round"></span>
+
+                </label>
+
+            </div>
+
+        </div>
+
+        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; margin-bottom: 16px;">
+
+            <div>
+
+                <label class="form-sublabel" style="display: block; font-size: 12px; font-weight: 600; color: var(--text-muted); text-transform: uppercase; margin-bottom: 6px;">Ticket Category (Optional)</label>
+
+                <select class="custom-select select-styled searchable-select" id="gwClaimCategorySelect" style="width: 100%;">
+
+                    <option value="">Same as Giveaway Channel...</option>
+
+                </select>
+
+                <span style="display: block; font-size: 11px; color: var(--text-muted); margin-top: 4px;">Where private winner channels will be created.</span>
+
+            </div>
+
+            <div>
+
+                <label class="form-sublabel" style="display: block; font-size: 12px; font-weight: 600; color: var(--text-muted); text-transform: uppercase; margin-bottom: 6px;">Extra Staff Role Access (Optional)</label>
+
+                <select class="custom-select select-styled searchable-select" id="gwClaimStaffRoleSelect" style="width: 100%;">
+
+                    <option value="">Host &amp; Admins Only</option>
+
+                </select>
+
+                <span style="display: block; font-size: 11px; color: var(--text-muted); margin-top: 4px;">This role can also view and close claim tickets.</span>
+
+            </div>
+
+            <div>
+
+                <label class="form-sublabel" style="display: block; font-size: 12px; font-weight: 600; color: var(--text-muted); text-transform: uppercase; margin-bottom: 6px;">Embed Border Color</label>
+
+                <div style="display: flex; align-items: center; gap: 8px;">
+
+                    <input type="color" id="gwClaimColorPicker" value="#f59e0b" style="width: 42px; height: 38px; padding: 2px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.15); background: transparent; cursor: pointer;" />
+
+                    <input type="text" id="gwClaimColor" class="text-input" value="#f59e0b" style="width: 110px; font-family: monospace; font-weight: 600; text-transform: uppercase;" placeholder="#F59E0B" />
+
+                </div>
+
+            </div>
+
+        </div>
+
+        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 18px; align-items: start;">
+
+            <div>
+
+                <div style="margin-bottom: 14px;">
+
+                    <label style="font-size: 12px; font-weight: 600; color: var(--text-muted); text-transform: uppercase; margin-bottom: 6px; display: block;">Top Ping Message</label>
+
+                    <div style="display: flex; gap: 6px; align-items: center;">
+
+                        <input class="text-input" id="gwClaimPing" type="text" value="{winner} {host}" style="flex: 1; font-size: 13px; font-weight: 600;" />
+
+                        <button class="btn-action-secondary emoji-picker-btn" id="gwClaimPingEmojiBtn" data-target="gwClaimPing" type="button" style="padding: 8px 12px; white-space: nowrap; font-size: 12px;">😊 Server Emojis</button>
+
+                    </div>
+
+                </div>
+
+                <div style="margin-bottom: 14px;">
+
+                    <label style="font-size: 12px; font-weight: 600; color: var(--text-muted); text-transform: uppercase; margin-bottom: 6px; display: block;">Claim Embed Title</label>
+
+                    <div style="display: flex; gap: 6px; align-items: center;">
+
+                        <input class="text-input" id="gwClaimTitle" type="text" value="🎉 Congratulations on Winning!" style="flex: 1; font-size: 13px; font-weight: 600;" />
+
+                        <button class="btn-action-secondary emoji-picker-btn" id="gwClaimTitleEmojiBtn" data-target="gwClaimTitle" type="button" style="padding: 8px 12px; white-space: nowrap; font-size: 12px;">😊 Server Emojis</button>
+
+                    </div>
+
+                </div>
+
+                <div style="margin-bottom: 12px;">
+
+                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+
+                        <label style="font-size: 12px; font-weight: 600; color: var(--text-muted); text-transform: uppercase;">Claim Embed Message</label>
+
+                        <span style="font-size: 11px; color: var(--text-muted);">Visual Emojis &amp; Markdown</span>
+
+                    </div>
+
+                    <div class="var-chips-row" style="margin-bottom: 8px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center;">
+
+                        <button class="resp-var-badge var-chip" data-target="gwClaimMessage" data-var="{winner}" type="button">+ {winner}</button>
+
+                        <button class="resp-var-badge var-chip" data-target="gwClaimMessage" data-var="{host}" type="button">+ {host}</button>
+
+                        <button class="resp-var-badge var-chip" data-target="gwClaimMessage" data-var="{prize}" type="button">+ {prize}</button>
+
+                        <button class="resp-var-badge var-chip" data-target="gwClaimMessage" data-var="{giveaway_id}" type="button">+ {giveaway_id}</button>
+
+                        <button class="resp-var-badge var-chip" data-target="gwClaimMessage" data-var="{server}" type="button">+ {server}</button>
+
+                        <button class="btn-action-secondary emoji-picker-btn" id="gwClaimMsgEmojiBtn" data-target="gwClaimMessage" type="button" style="margin-left: auto; padding: 5px 10px; font-size: 12px;">😊 Server Emojis</button>
+
+                    </div>
+
+                    <textarea class="text-input" id="gwClaimMessage" rows="4" style="width: 100%; box-sizing: border-box;">Congratulations {winner}! You won **{prize}** in **{server}**!
+
+{host} will help you claim your prize right here. Please share any details requested and stay patient!</textarea>
+
+                </div>
+
+            </div>
+
+            <!-- Live Discord Preview -->
+
+            <div style="background: #2b2d31; border-radius: 10px; padding: 14px 16px; border: 1px solid rgba(255,255,255,0.06);">
+
+                <div style="font-size: 10.5px; font-weight: 700; color: #949ba4; text-transform: uppercase; letter-spacing: 0.06em; margin-bottom: 8px;">Live Ticket Preview • #giveaway-alex</div>
+
+                <div id="gwClaimPingPreview" style="font-size: 13px; color: #c9cdfb; margin-bottom: 8px; line-height: 1.4;">@Alex @Host</div>
+
+                <div id="gwClaimEmbedPreview" style="background: #1e1f22; border-left: 4px solid #f59e0b; border-radius: 6px; padding: 12px 14px;">
+
+                    <div id="gwClaimTitlePreview" style="font-size: 14.5px; font-weight: 700; color: #ffffff; margin-bottom: 6px;">🎉 Congratulations on Winning!</div>
+
+                    <div id="gwClaimDescPreview" style="font-size: 13px; color: #dbdee1; line-height: 1.45; white-space: pre-wrap;"></div>
+
+                    <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 10px; padding-top: 8px; border-top: 1px solid rgba(255,255,255,0.06); font-size: 11.5px;">
+
+                        <div><div style="color: #949ba4; font-weight: 600;">🎁 Prize</div><div style="color: #fff; font-weight: 700;">Nitro</div></div>
+
+                        <div><div style="color: #949ba4; font-weight: 600;">👑 Host</div><div style="color: #c9cdfb; font-weight: 600;">@Host</div></div>
+
+                        <div><div style="color: #949ba4; font-weight: 600;">🆔 Giveaway ID</div><div style="color: #fff; font-family: monospace;">GW-4829</div></div>
+
+                    </div>
+
+                </div>
+
+                <div style="display: flex; gap: 8px; margin-top: 10px;">
+
+                    <span style="display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600; color: #fff; background: #4e5058; padding: 5px 11px; border-radius: 4px;">🔗 View Giveaway</span>
+
+                    <span style="display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600; color: #fff; background: #da373c; padding: 5px 11px; border-radius: 4px;">🔒 Close Ticket</span>
+
+                </div>
+
+            </div>
+
+        </div>
+
+        <div style="display: flex; justify-content: flex-end; margin-top: 14px;">
+
+            <button class="btn-action-primary" id="gwSaveClaimBtn" type="button" style="padding: 9px 18px; font-size: 13px;">
+
+                Save Claim Ticket Settings
+
+            </button>
+
+        </div>
+
+    </div>
+
+
+
     <!-- ──────────────── WINNER & REROLL ANNOUNCEMENT DESIGNER ──────────────── -->
 
     <div class="card" style="border: 1px solid rgba(245, 158, 11, 0.3); background: linear-gradient(135deg, rgba(28, 25, 23, 0.95) 0%, rgba(20, 20, 24, 0.8) 100%); margin-bottom: 24px;">

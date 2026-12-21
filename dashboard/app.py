@@ -4158,9 +4158,24 @@ def save_guild_giveaway_config(gid):
         val = str(body.get("default_banner", "")).strip()
         cfg["default_banner"] = val or None
 
-    # Announcement, Log, and Proposal formatting templates
+    # Winner Claim Ticket Channel settings
+    if "claim_enabled" in body:
+        cfg["claim_enabled"] = bool(body.get("claim_enabled", True))
+    if "claim_category_id" in body:
+        val = str(body.get("claim_category_id") or "").strip()
+        cfg["claim_category_id"] = val if val.isdigit() else None
+    if "claim_staff_role_id" in body:
+        val = str(body.get("claim_staff_role_id") or "").strip()
+        cfg["claim_staff_role_id"] = val if val.isdigit() else None
+    if "claim_color" in body:
+        val = str(body.get("claim_color") or "").strip()
+        if val:
+            cfg["claim_color"] = val
+
+    # Announcement, Log, Proposal, and Claim Ticket formatting templates
     for text_key in [
         "winner_title", "winner_message", "winner_ping", "reroll_title", "reroll_message", "reroll_ping",
+        "claim_title", "claim_message", "claim_ping",
         "participants_header", "participants_empty", "no_entries_title", "no_entries_message",
         "log_created_title", "log_created_message", "log_concluded_title", "log_concluded_message",
         "log_reroll_title", "log_reroll_message", "req_submitted_message", "req_approval_title",
@@ -4716,6 +4731,16 @@ def reroll_guild_giveaway(gid):
                 view = discord.ui.View()
                 view.add_item(discord.ui.Button(label="View Giveaway Message", url=jump_url, emoji="🔗", style=discord.ButtonStyle.link))
                 await ch.send(content=f"🎲 **Giveaway Rerolled!** Congratulations {mentions}!", embed=embed, view=view)
+
+                # Delete old winner claim ticket channels and create new ones for rerolled winners
+                deleted_tickets = 0
+                created_tickets = []
+                try:
+                    gw_cog = bot_instance.get_cog("Giveaways")
+                    if gw_cog and hasattr(gw_cog, "handle_reroll_claim_tickets"):
+                        deleted_tickets, created_tickets = await gw_cog.handle_reroll_claim_tickets(guild, key, gw, new_winners)
+                except Exception as ct_err:
+                    print(f"[Giveaways] Error replacing claim tickets on dashboard reroll: {ct_err}")
 
                 # Log reroll to #giveaway-logs channel
                 try:

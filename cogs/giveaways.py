@@ -1,6 +1,7 @@
 import discord
 from discord.ext import commands, tasks
 from discord import app_commands
+import asyncio
 import os
 import time
 import random
@@ -9,6 +10,216 @@ import uuid
 from typing import Optional, List, Dict, Any
 from datetime import datetime, timezone
 from database import db
+from emoji_utils import replace_plain_emojis, clean_embed_title, normalize_discord_markdown
+
+DEFAULT_CLAIM_TITLE = "🎉 Congratulations on Winning!"
+DEFAULT_CLAIM_PING = "{winner} {host}"
+DEFAULT_CLAIM_MESSAGE = (
+    "Congratulations {winner}! You won **{prize}** in **{server}**!\n\n"
+    "{host} will help you claim your prize right here. Please share any details requested and stay patient!"
+)
+DEFAULT_CLAIM_COLOR = "#f59e0b"
+
+
+def sanitize_claim_channel_name(member_name: str, existing_names: Optional[set] = None) -> str:
+    """Builds a safe Discord text channel name: giveaway-{member-name} (collision-safe)."""
+    cleaned = re.sub(r"[^a-z0-9]+", "-", str(member_name or "").lower()).strip("-")
+    if not cleaned:
+        cleaned = "winner"
+    base = f"giveaway-{cleaned}"[:90].rstrip("-")
+    if not existing_names:
+        return base
+    lower_existing = {str(n).lower() for n in existing_names}
+    if base.lower() not in lower_existing:
+        return base
+    for idx in range(2, 100):
+        suffix = f"-{idx}"
+        cand = f"{base[:95 - len(suffix)]}{suffix}"
+        if cand.lower() not in lower_existing:
+            return cand
+    return f"{base[:85]}-{uuid.uuid4().hex[:6]}"
+
+
+def hex_str_to_color(val: str, default: int = 0xF59E0B) -> discord.Color:
+    try:
+        s = str(val or "").strip().lstrip("#")
+        if len(s) == 6:
+            return discord.Color(int(s, 16))
+    except Exception:
+        pass
+    return discord.Color(default)
+
+
+def render_claim_ticket_text(
+    template: str,
+    winner_mention: str,
+    winner_name: str,
+    host_mention: str,
+    prize: str,
+    guild_name: str,
+    giveaway_id: str,
+    jump_url: str,
+    entries_count: int,
+) -> str:
+    """Substitutes dynamic placeholders inside claim ticket title, ping, and body templates."""
+    if not template:
+        return ""
+    return (
+        str(template)
+        .replace("{winner}", winner_mention)
+        .replace("{winners}", winner_mention)
+        .replace("{winner_name}", winner_name)
+        .replace("{host}", host_mention)
+        .replace("{prize}", prize)
+        .replace("{server}", guild_name)
+        .replace("{giveaway_id}", giveaway_id)
+        .replace("{id}", giveaway_id)
+        .replace("{link}", jump_url)
+        .replace("{entries}", str(entries_count))
+    )
+
+
+def sync_claim_channels_across_aliases(message_id, claim_channels: list, primary_gw: Optional[dict] = None):
+    """Keeps claim_channels consistent across any duplicate alias keys sharing the same message_id."""
+    if primary_gw is not None:
+        primary_gw["claim_channels"] = claim_channels
+    if message_id:
+        for _k, v in list(getattr(db, "giveaways", {}).items()):
+            if isinstance(v, dict) and str(v.get("message_id")) == str(message_id):
+                v["claim_channels"] = claim_channels
+
+
+def _find_giveaway_for_claim_channel(guild_id: int, channel_id: int):
+    """Finds (key, gw_dict) owning a giveaway claim ticket channel."""
+    all_gw = getattr(db, "giveaways", {}) or {}
+    cid_str = str(channel_id)
+    gid_str = str(guild_id)
+    for k, gw in all_gw.items():
+        if not isinstance(gw, dict) or k.startswith("req_"):
+            continue
+        if str(gw.get("guild_id") or "") not in ("", gid_str):
+            continue
+        for entry in (gw.get("claim_channels") or []):
+            eid = entry.get("channel_id") if isinstance(entry, dict) else entry
+            if str(eid) == cid_str:
+                return k, gw
+    return None, None
+
+
+class GiveawayClaimCloseConfirmView(discord.ui.View):
+    """Ephemeral confirmation before permanently deleting a giveaway winner claim channel."""
+    def __init__(self, channel_id: int, gw_key: Optional[str] = None):
+        super().__init__(timeout=45)
+        self.channel_id = channel_id
+        self.gw_key = gw_key
+
+    @discord.ui.button(label="Confirm Close & Delete", style=discord.ButtonStyle.danger, emoji="🗑️")
+    async def confirm_close(self, interaction: discord.Interaction, button: discord.ui.Button):
+        channel = interaction.guild.get_channel(self.channel_id) if interaction.guild else None
+        if not channel:
+            await interaction.response.edit_message(content="This ticket channel has already been closed.", view=None)
+            return
+
+        await interaction.response.edit_message(content="Closing and deleting this prize claim channel in 3 seconds...", view=None)
+        try:
+            key, gw = _find_giveaway_for_claim_channel(interaction.guild.id, self.channel_id)
+            if gw:
+                remaining = [
+                    e for e in (gw.get("claim_channels") or [])
+                    if str(e.get("channel_id") if isinstance(e, dict) else e) != str(self.channel_id)
+                ]
+                sync_claim_channels_across_aliases(gw.get("message_id"), remaining, gw)
+                db.save_data()
+
+                cfg = get_giveaway_config(interaction.guild.id)
+                log_ch = await resolve_giveaway_log_channel(interaction.client, interaction.guild, cfg)
+                if log_ch:
+                    gw_id = str(gw.get("giveaway_id") or f"GW-{str(gw.get('message_id', ''))[-4:]}")
+                    log_embed = discord.Embed(
+                        title="🔒 Giveaway Claim Ticket Closed",
+                        description=(
+                            f"**Channel:** `#{channel.name}`\n"
+                            f"**Giveaway ID:** `{gw_id}`\n"
+                            f"**Prize:** {gw.get('prize', 'Unknown')}\n"
+                            f"**Closed By:** {interaction.user.mention}"
+                        ),
+                        color=discord.Color.greyple(),
+                        timestamp=datetime.now(timezone.utc),
+                    )
+                    await log_ch.send(embed=log_embed)
+        except Exception as e:
+            print(f"[Giveaways] Error logging claim ticket close: {e}")
+
+        await asyncio.sleep(3)
+        try:
+            await channel.delete(reason=f"Giveaway claim ticket closed by {interaction.user}")
+        except Exception:
+            pass
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel_close(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(content="Ticket close cancelled.", view=None)
+
+
+class GiveawayClaimCloseView(discord.ui.View):
+    """Persistent Close Ticket button posted inside every private giveaway winner claim channel."""
+    def __init__(self, jump_url: Optional[str] = None):
+        super().__init__(timeout=None)
+        if jump_url:
+            self.add_item(discord.ui.Button(
+                label="View Giveaway",
+                url=jump_url,
+                emoji="🔗",
+                style=discord.ButtonStyle.link,
+            ))
+
+    @discord.ui.button(
+        label="Close Ticket",
+        style=discord.ButtonStyle.danger,
+        emoji="🔒",
+        custom_id="gw_claim_close_ticket",
+    )
+    async def close_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
+        guild = interaction.guild
+        channel = interaction.channel
+        if not guild or not channel:
+            await interaction.response.send_message("This button only works inside a server channel.", ephemeral=True)
+            return
+
+        cfg = get_giveaway_config(guild.id)
+        staff_role_id = str(cfg.get("claim_staff_role_id") or "").strip()
+        key, gw = _find_giveaway_for_claim_channel(guild.id, channel.id)
+
+        host_id = None
+        if gw:
+            sponsor = gw.get("sponsor_id") or gw.get("host_id")
+            if sponsor and str(sponsor).isdigit():
+                host_id = int(sponsor)
+        if host_id is None and getattr(channel, "topic", None):
+            m = re.search(r"Host ID:\s*(\d+)", channel.topic)
+            if m:
+                host_id = int(m.group(1))
+
+        perms = interaction.user.guild_permissions
+        is_staff = (
+            interaction.user.id == guild.owner_id
+            or perms.administrator
+            or perms.manage_guild
+            or (host_id is not None and interaction.user.id == host_id)
+            or (staff_role_id.isdigit() and any(r.id == int(staff_role_id) for r in interaction.user.roles))
+        )
+        if not is_staff:
+            await interaction.response.send_message(
+                "Only the giveaway host, staff, or server administrators can close this claim ticket.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.send_message(
+            "Are you sure you want to close and delete this winner claim channel?",
+            view=GiveawayClaimCloseConfirmView(channel.id, key),
+            ephemeral=True,
+        )
 
 # ─────────────────────────────────────────────────────────────
 # Helper Utilities
@@ -1305,8 +1516,9 @@ class Giveaways(commands.Cog):
     async def cog_load(self):
         """Restore persistent views for active giveaways and pending requests across restarts."""
         try:
-            # Register persistent launch button
+            # Register persistent launch button & winner claim ticket close button
             self.bot.add_view(LaunchSetupButtonView())
+            self.bot.add_view(GiveawayClaimCloseView())
 
             # Register entry buttons for active giveaways
             giveaways_dict = getattr(db, "giveaways", {})
@@ -1605,6 +1817,13 @@ class Giveaways(commands.Cog):
             print(f"[Giveaways] Failed to send winner announcement: {e}")
 
         # Log conclusion to #giveaway-logs
+        created_claim_channels = []
+        if chosen:
+            try:
+                created_claim_channels = await self.create_winner_claim_tickets(guild, key, gw, chosen, is_reroll=False)
+            except Exception as e:
+                print(f"[Giveaways] Failed creating winner claim tickets: {e}")
+
         try:
             cfg = get_giveaway_config(guild_id)
             log_channel = await resolve_giveaway_log_channel(self.bot, guild, cfg)
@@ -1637,6 +1856,8 @@ class Giveaways(commands.Cog):
                 )
                 if gw_id not in formatted_log_desc:
                     formatted_log_desc = f"**Giveaway ID:** `{gw_id}`\n" + formatted_log_desc
+                if created_claim_channels:
+                    formatted_log_desc += "\n**Claim Ticket(s):** " + ", ".join(ch.mention for ch in created_claim_channels)
                 log_embed = discord.Embed(
                     title=raw_log_title.replace("{prize}", prize),
                     description=formatted_log_desc,
@@ -1648,6 +1869,260 @@ class Giveaways(commands.Cog):
                 await log_channel.send(embed=log_embed)
         except Exception as e:
             print(f"[Giveaways] Failed to send conclusion log: {e}")
+
+    # ─────────────────────────────────────────────────────────────
+    # Winner Private Claim Ticket Channels
+    # ─────────────────────────────────────────────────────────────
+
+    async def create_winner_claim_tickets(
+        self,
+        guild: discord.Guild,
+        key: str,
+        gw: dict,
+        winner_ids: list,
+        is_reroll: bool = False,
+    ) -> List[discord.TextChannel]:
+        """Creates one private claim ticket channel per winner, pinging winner & host with editable embed."""
+        if not guild or not winner_ids:
+            return []
+
+        cfg = get_giveaway_config(guild.id)
+        if not cfg.get("claim_enabled", True):
+            return []
+
+        # Resolve category (configured claim category, else giveaway channel's category)
+        category = None
+        cat_id = str(cfg.get("claim_category_id") or "").strip()
+        if cat_id.isdigit():
+            cand = guild.get_channel(int(cat_id))
+            if isinstance(cand, discord.CategoryChannel):
+                category = cand
+        if not category and gw.get("channel_id"):
+            gw_ch = guild.get_channel(int(gw["channel_id"])) if str(gw.get("channel_id")).isdigit() else None
+            if gw_ch and getattr(gw_ch, "category", None):
+                category = gw_ch.category
+
+        # Resolve host / sponsor member
+        sponsor_raw = gw.get("sponsor_id") or gw.get("host_id")
+        host_member = None
+        host_id_int = None
+        if sponsor_raw and str(sponsor_raw).isdigit() and str(sponsor_raw) != "0":
+            host_id_int = int(sponsor_raw)
+            host_member = guild.get_member(host_id_int)
+            if not host_member:
+                try:
+                    host_member = await guild.fetch_member(host_id_int)
+                except Exception:
+                    host_member = None
+        host_mention = host_member.mention if host_member else (f"<@{host_id_int}>" if host_id_int else (gw.get("host_name") or "Server Staff"))
+
+        # Resolve optional staff role
+        staff_role = None
+        staff_role_id = str(cfg.get("claim_staff_role_id") or "").strip()
+        if staff_role_id.isdigit():
+            staff_role = guild.get_role(int(staff_role_id))
+
+        prize = str(gw.get("prize") or "Prize")
+        message_id = gw.get("message_id") or key.split("_")[-1]
+        gw_channel_id = gw.get("channel_id")
+        gw_id = str(gw.get("giveaway_id") or gw.get("custom_id") or f"GW-{str(message_id)[-4:]}")
+        jump_url = f"https://discord.com/channels/{guild.id}/{gw_channel_id}/{message_id}" if gw_channel_id else ""
+        entries_count = len(gw.get("entries") or [])
+
+        raw_title = cfg.get("claim_title") or DEFAULT_CLAIM_TITLE
+        raw_desc = cfg.get("claim_message") or DEFAULT_CLAIM_MESSAGE
+        raw_ping = cfg.get("claim_ping") or DEFAULT_CLAIM_PING
+        embed_color = hex_str_to_color(cfg.get("claim_color") or cfg.get("embed_color") or DEFAULT_CLAIM_COLOR)
+
+        existing_names = {ch.name.lower() for ch in guild.text_channels}
+        claim_records = list(gw.get("claim_channels") or []) if not is_reroll else []
+        created_channels: List[discord.TextChannel] = []
+
+        for w_id in winner_ids:
+            try:
+                w_id_int = int(w_id)
+            except (TypeError, ValueError):
+                continue
+
+            winner_member = guild.get_member(w_id_int)
+            if not winner_member:
+                try:
+                    winner_member = await guild.fetch_member(w_id_int)
+                except Exception:
+                    print(f"[Giveaways] Winner {w_id_int} is no longer in '{guild.name}' — skipping claim ticket.")
+                    continue
+
+            ch_name = sanitize_claim_channel_name(winner_member.name or winner_member.display_name, existing_names)
+            existing_names.add(ch_name.lower())
+
+            overwrites = {
+                guild.default_role: discord.PermissionOverwrite(view_channel=False, read_messages=False),
+                winner_member: discord.PermissionOverwrite(
+                    view_channel=True,
+                    read_messages=True,
+                    send_messages=True,
+                    attach_files=True,
+                    embed_links=True,
+                    read_message_history=True,
+                ),
+                guild.me: discord.PermissionOverwrite(
+                    view_channel=True,
+                    read_messages=True,
+                    send_messages=True,
+                    manage_channels=True,
+                    manage_messages=True,
+                    embed_links=True,
+                    attach_files=True,
+                    read_message_history=True,
+                ),
+            }
+            if host_member and host_member.id != winner_member.id:
+                overwrites[host_member] = discord.PermissionOverwrite(
+                    view_channel=True,
+                    read_messages=True,
+                    send_messages=True,
+                    attach_files=True,
+                    embed_links=True,
+                    read_message_history=True,
+                )
+            if staff_role:
+                overwrites[staff_role] = discord.PermissionOverwrite(
+                    view_channel=True,
+                    read_messages=True,
+                    send_messages=True,
+                    manage_messages=True,
+                    attach_files=True,
+                    embed_links=True,
+                    read_message_history=True,
+                )
+
+            topic = f"Giveaway ID: {gw_id} | Winner ID: {w_id_int} | Host ID: {host_id_int or 0} | Key: {key}"
+            try:
+                claim_ch = await guild.create_text_channel(
+                    name=ch_name,
+                    category=category,
+                    overwrites=overwrites,
+                    topic=topic[:1024],
+                    reason=f"Giveaway winner claim ticket for {winner_member} ({gw_id})",
+                )
+            except Exception as e:
+                print(f"[Giveaways] Failed creating claim channel '{ch_name}' for {winner_member}: {e}")
+                continue
+
+            rendered_title = clean_embed_title(replace_plain_emojis(
+                render_claim_ticket_text(raw_title, winner_member.mention, winner_member.display_name, host_mention, prize, guild.name, gw_id, jump_url, entries_count),
+                bot=self.bot, guild=guild, guild_id=str(guild.id),
+            ))
+            rendered_desc = normalize_discord_markdown(replace_plain_emojis(
+                render_claim_ticket_text(raw_desc, winner_member.mention, winner_member.display_name, host_mention, prize, guild.name, gw_id, jump_url, entries_count),
+                bot=self.bot, guild=guild, guild_id=str(guild.id),
+            ))
+            rendered_ping = replace_plain_emojis(
+                render_claim_ticket_text(raw_ping, winner_member.mention, winner_member.display_name, host_mention, prize, guild.name, gw_id, jump_url, entries_count),
+                bot=self.bot, guild=guild, guild_id=str(guild.id),
+            )
+            if winner_member.mention not in rendered_ping:
+                rendered_ping = f"{winner_member.mention} {rendered_ping}".strip()
+            if host_member and host_member.mention not in rendered_ping:
+                rendered_ping = f"{rendered_ping} {host_member.mention}".strip()
+
+            embed = discord.Embed(
+                title=rendered_title or "🎉 Congratulations on Winning!",
+                description=rendered_desc,
+                color=embed_color,
+                timestamp=datetime.now(timezone.utc),
+            )
+            if winner_member.display_avatar:
+                embed.set_thumbnail(url=winner_member.display_avatar.url)
+            embed.add_field(name="🎁 Prize", value=f"**{prize}**", inline=True)
+            embed.add_field(name="👑 Host", value=host_mention, inline=True)
+            embed.add_field(name="🆔 Giveaway ID", value=f"`{gw_id}`", inline=True)
+            footer_label = "Rerolled Winner • Prize Claim Ticket" if is_reroll else "Friday Giveaway Engine • Prize Claim Ticket"
+            embed.set_footer(text=footer_label, icon_url=guild.icon.url if guild.icon else None)
+
+            try:
+                view = GiveawayClaimCloseView(jump_url=jump_url or None)
+                await claim_ch.send(
+                    content=rendered_ping,
+                    embed=embed,
+                    view=view,
+                    allowed_mentions=discord.AllowedMentions(users=True, roles=bool(staff_role), everyone=False),
+                )
+            except Exception as e:
+                print(f"[Giveaways] Failed sending claim embed in #{claim_ch.name}: {e}")
+
+            created_channels.append(claim_ch)
+            claim_records.append({
+                "channel_id": claim_ch.id,
+                "channel_name": claim_ch.name,
+                "winner_id": w_id_int,
+                "winner_name": winner_member.display_name,
+                "created_at": time.time(),
+                "is_reroll": is_reroll,
+            })
+
+        sync_claim_channels_across_aliases(message_id, claim_records, gw)
+        db.save_data()
+        return created_channels
+
+    async def delete_winner_claim_tickets(
+        self,
+        guild: discord.Guild,
+        key: str,
+        gw: dict,
+        reason: str = "Giveaway rerolled",
+    ) -> int:
+        """Deletes all existing private winner claim channels tracked for this giveaway."""
+        if not guild:
+            return 0
+        existing = list(gw.get("claim_channels") or [])
+        deleted = 0
+        for entry in existing:
+            cid = entry.get("channel_id") if isinstance(entry, dict) else entry
+            if not cid or not str(cid).isdigit():
+                continue
+            ch = guild.get_channel(int(cid))
+            if not ch:
+                try:
+                    ch = await guild.fetch_channel(int(cid))
+                except discord.NotFound:
+                    continue
+                except Exception:
+                    continue
+            try:
+                await ch.delete(reason=reason)
+                deleted += 1
+            except discord.NotFound:
+                pass
+            except Exception as e:
+                print(f"[Giveaways] Failed deleting old claim channel {cid}: {e}")
+
+        sync_claim_channels_across_aliases(gw.get("message_id") or key.split("_")[-1], [], gw)
+        db.save_data()
+        return deleted
+
+    async def handle_reroll_claim_tickets(
+        self,
+        guild: discord.Guild,
+        key: str,
+        gw: dict,
+        new_winners: list,
+    ):
+        """Deletes old winner claim tickets and creates fresh ones for rerolled winners."""
+        deleted_count = await self.delete_winner_claim_tickets(
+            guild,
+            key,
+            gw,
+            reason="Giveaway rerolled — replacing previous winner claim channels",
+        )
+        created_channels = await self.create_winner_claim_tickets(
+            guild,
+            key,
+            gw,
+            new_winners,
+            is_reroll=True,
+        )
+        return deleted_count, created_channels
 
     # ─────────────────────────────────────────────────────────────
     # Slash Commands Group (/giveaway ...)
@@ -2156,6 +2631,14 @@ class Giveaways(commands.Cog):
                                           .replace("{emoji_prize}", emoji_prize)
             await channel.send(content=ping_content, embed=embed, view=view)
 
+        # Delete previous winner claim ticket channels & create fresh ones for rerolled winners
+        deleted_tickets = 0
+        created_tickets = []
+        try:
+            deleted_tickets, created_tickets = await self.handle_reroll_claim_tickets(interaction.guild, key, gw, new_winners)
+        except Exception as e:
+            print(f"[Giveaways] Error replacing claim tickets on reroll: {e}")
+
         # Log reroll to #giveaway-logs
         try:
             cfg = get_giveaway_config(interaction.guild_id)
@@ -2184,6 +2667,11 @@ class Giveaways(commands.Cog):
                 )
                 if gw_id not in formatted_log:
                     formatted_log = f"**Giveaway ID:** `{gw_id}`\n" + formatted_log
+                if created_tickets or deleted_tickets:
+                    t_note = f"\n**Claim Tickets:** Deleted `{deleted_tickets}` old ticket(s)"
+                    if created_tickets:
+                        t_note += f" • Created: " + ", ".join(ch.mention for ch in created_tickets)
+                    formatted_log += t_note
                 log_embed = discord.Embed(
                     title=raw_reroll_log_title.replace("{prize}", prize),
                     description=formatted_log,
@@ -2196,10 +2684,16 @@ class Giveaways(commands.Cog):
         except Exception as e:
             print(f"[Giveaways] Failed to send reroll log: {e}")
 
+        ticket_summary = ""
+        if created_tickets:
+            ticket_summary = f"\n🎟️ Created {len(created_tickets)} new claim ticket(s) (deleted {deleted_tickets} old)."
+        elif deleted_tickets:
+            ticket_summary = f"\n🗑️ Deleted {deleted_tickets} previous claim ticket(s)."
+
         if interaction.response.is_done():
-            await interaction.followup.send(f"✅ Rerolled {count} new winner(s) for giveaway `[{gw_id}]` (**{prize}**)!", ephemeral=True)
+            await interaction.followup.send(f"✅ Rerolled {count} new winner(s) for giveaway `[{gw_id}]` (**{prize}**)!{ticket_summary}", ephemeral=True)
         else:
-            await interaction.response.send_message(f"✅ Rerolled {count} new winner(s) for giveaway `[{gw_id}]` (**{prize}**)!", ephemeral=True)
+            await interaction.response.send_message(f"✅ Rerolled {count} new winner(s) for giveaway `[{gw_id}]` (**{prize}**)!{ticket_summary}", ephemeral=True)
 
     @reroll_giveaway.autocomplete("giveaway")
     async def reroll_autocomplete(self, interaction: discord.Interaction, current: str) -> List[app_commands.Choice[str]]:
