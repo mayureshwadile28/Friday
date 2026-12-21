@@ -1729,6 +1729,7 @@ const tabTitles = {
 
 
     'announcementsSection': 'Announcements Dispatcher',
+    'dailyGreetingsSection': 'Daily Greetings & Summary',
     'mediaChannelsSection': 'Media Channels & Upload Alerts',
 
 
@@ -11962,6 +11963,7 @@ async function loadDataForActiveTab() {
 
 
     else if (activeTab === 'announcementsSection') await loadAnnouncementsSettings();
+    else if (activeTab === 'dailyGreetingsSection') await loadDailyGreetingsSettings();
     else if (activeTab === 'mediaChannelsSection') await loadMediaAnnouncementsSettings();
 
 
@@ -72956,6 +72958,438 @@ async function saveTtsSettings() {
         if (typeof showToast === 'function') showToast("Network error saving TTS settings.", "error");
     } finally {
         if (saveBtn) saveBtn.innerHTML = oldText;
+    }
+}
+
+// ───────────────────── Daily Greetings & Nightly Summary ─────────────────────
+
+let dgSlotsState = [];
+let dgTodayStats = { joins: 0, leaves: 0, bots_joined: 0, bots_left: 0 };
+let dgListenersBound = false;
+
+function dgBindGlobalListeners() {
+    if (dgListenersBound) return;
+    dgListenersBound = true;
+
+    const addBtn = document.getElementById('dgAddSlotBtn');
+    if (addBtn) {
+        addBtn.addEventListener('click', () => {
+            dgSyncStateFromDOM();
+            const newId = 'slot_' + Math.random().toString(36).slice(2, 10);
+            dgSlotsState.push({
+                id: newId,
+                name: 'Custom Greeting',
+                enabled: false,
+                time: '18:00',
+                channel_id: '',
+                ping_type: 'none',
+                ping_role_id: '',
+                mode: 'ai',
+                manual_message: 'Hey everyone! Hope you are all having a great time!',
+                ai_hint: 'A short, friendly, natural check-in in plain English.',
+                include_summary: false,
+                last_sent_date: ''
+            });
+            dgRenderSlots();
+            if (typeof showToast === 'function') showToast('Added a new greeting slot — remember to click Save All Settings!', 'info');
+        });
+    }
+
+    const saveBtn = document.getElementById('dgSaveAllBtn');
+    if (saveBtn) {
+        saveBtn.addEventListener('click', saveDailyGreetingsSettings);
+    }
+}
+
+function dgBuildChannelOptions(selectedId) {
+    const channels = Array.isArray(currentGuildChannels) ? currentGuildChannels : [];
+    let opts = `<option value="">-- Select Channel --</option>`;
+    for (const ch of channels) {
+        if (ch.type !== undefined && ch.type !== 0 && ch.type !== 5 && String(ch.type) !== 'text' && String(ch.type) !== 'news') continue;
+        const sel = String(ch.id) === String(selectedId) ? 'selected' : '';
+        opts += `<option value="${escapeHtml(String(ch.id))}" ${sel}>#${escapeHtml(ch.name || ch.id)}</option>`;
+    }
+    return opts;
+}
+
+function dgBuildRoleOptions(selectedId) {
+    const roles = Array.isArray(currentGuildRoles) ? currentGuildRoles : [];
+    let opts = `<option value="">-- Select Role --</option>`;
+    for (const r of roles) {
+        if (r.name === '@everyone' || r.managed) continue;
+        const sel = String(r.id) === String(selectedId) ? 'selected' : '';
+        opts += `<option value="${escapeHtml(String(r.id))}" ${sel}>@${escapeHtml(r.name || r.id)}</option>`;
+    }
+    return opts;
+}
+
+function dgUpdateStatsUI() {
+    const joinsEl = document.getElementById('dgStatJoins');
+    const leavesEl = document.getElementById('dgStatLeaves');
+    const botsEl = document.getElementById('dgStatBots');
+    const moodEl = document.getElementById('dgMoodPreviewBadge');
+
+    const j = Number(dgTodayStats.joins || 0);
+    const l = Number(dgTodayStats.leaves || 0);
+    const b = Number(dgTodayStats.bots_joined || 0);
+
+    if (joinsEl) joinsEl.textContent = String(j);
+    if (leavesEl) leavesEl.textContent = String(l);
+    if (botsEl) botsEl.textContent = String(b);
+
+    if (moodEl) {
+        if (j > l) {
+            moodEl.textContent = 'Friday Mood: Happy & Growing (+net)';
+            moodEl.style.color = '#34d399';
+            moodEl.style.borderColor = 'rgba(52, 211, 153, 0.35)';
+            moodEl.style.background = 'rgba(52, 211, 153, 0.1)';
+        } else if (l > j) {
+            moodEl.textContent = 'Friday Mood: Slightly Sad (-net)';
+            moodEl.style.color = '#fca5a5';
+            moodEl.style.borderColor = 'rgba(248, 113, 113, 0.35)';
+            moodEl.style.background = 'rgba(248, 113, 113, 0.1)';
+        } else {
+            moodEl.textContent = 'Friday Mood: Cozy & Calm (even)';
+            moodEl.style.color = '#cbd5e1';
+            moodEl.style.borderColor = 'rgba(255, 255, 255, 0.12)';
+            moodEl.style.background = 'rgba(255, 255, 255, 0.05)';
+        }
+    }
+}
+
+function dgSyncStateFromDOM() {
+    const container = document.getElementById('dgSlotsContainer');
+    if (!container) return;
+    const cards = container.querySelectorAll('.dg-slot-card');
+    if (!cards.length) return;
+
+    const updated = [];
+    cards.forEach(card => {
+        const idx = parseInt(card.dataset.index || '0', 10);
+        const orig = dgSlotsState[idx] || {};
+        const name = card.querySelector('.dg-slot-name')?.value?.trim() || 'Daily Greeting';
+        const enabled = Boolean(card.querySelector('.dg-slot-enabled')?.checked);
+        const time = card.querySelector('.dg-slot-time')?.value || '09:00';
+        const channel_id = card.querySelector('.dg-slot-channel')?.value || '';
+        const ping_type = card.querySelector('.dg-slot-ping-type')?.value || 'none';
+        const ping_role_id = card.querySelector('.dg-slot-ping-role')?.value || '';
+        const mode = card.querySelector('.dg-slot-mode')?.value || 'ai';
+        const manual_message = card.querySelector('.dg-slot-manual-msg')?.value || '';
+        const ai_hint = card.querySelector('.dg-slot-ai-hint')?.value || '';
+        const include_summary = Boolean(card.querySelector('.dg-slot-summary')?.checked);
+
+        updated.push({
+            id: orig.id || ('slot_' + Math.random().toString(36).slice(2, 10)),
+            name,
+            enabled,
+            time,
+            channel_id,
+            ping_type,
+            ping_role_id,
+            mode,
+            manual_message,
+            ai_hint,
+            include_summary,
+            last_sent_date: orig.last_sent_date || ''
+        });
+    });
+    dgSlotsState = updated;
+}
+
+function dgInsertAtInput(inputEl, textToInsert) {
+    if (!inputEl) return;
+    const richEl = inputEl.id ? document.getElementById(inputEl.id + '_rich') : null;
+    if (richEl && typeof insertEmojiOrTextIntoRichEditor === 'function') {
+        insertEmojiOrTextIntoRichEditor(richEl, textToInsert);
+        return;
+    }
+    const start = inputEl.selectionStart ?? inputEl.value.length;
+    const end = inputEl.selectionEnd ?? inputEl.value.length;
+    inputEl.value = inputEl.value.slice(0, start) + textToInsert + inputEl.value.slice(end);
+    inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+    inputEl.focus();
+}
+
+function dgRenderSlots() {
+    const container = document.getElementById('dgSlotsContainer');
+    if (!container) return;
+
+    if (!dgSlotsState.length) {
+        container.innerHTML = `
+            <div class="card" style="padding: 28px; text-align: center; color: var(--text-muted); font-size: 13px;">
+                No greeting slots configured yet. Click <strong>+ Add Slot</strong> above to create one!
+            </div>
+        `;
+        return;
+    }
+
+    container.innerHTML = dgSlotsState.map((slot, idx) => {
+        const isManual = slot.mode === 'manual';
+        const showRole = slot.ping_type === 'role';
+        const manualId = `dgManualInput_${idx}`;
+        const previewHtml = (typeof renderDiscordMarkdown === 'function')
+            ? renderDiscordMarkdown(slot.manual_message || '')
+            : escapeHtml(slot.manual_message || '');
+
+        const statusBadge = slot.enabled
+            ? `<span style="font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 999px; background: rgba(34, 197, 94, 0.14); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.3);">Active</span>`
+            : `<span style="font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 999px; background: rgba(148, 163, 184, 0.14); color: #94a3b8; border: 1px solid rgba(148, 163, 184, 0.25);">Paused</span>`;
+
+        const lastSentNote = slot.last_sent_date
+            ? `<span style="font-size: 11px; color: var(--text-muted);">Last sent: ${escapeHtml(slot.last_sent_date)}</span>`
+            : '';
+
+        return `
+        <div class="card dg-slot-card" data-index="${idx}" style="padding: 20px; border: 1px solid rgba(255,255,255,0.08);">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 16px;">
+                <div style="display: flex; align-items: center; gap: 10px; flex: 1; min-width: 220px;">
+                    <label class="toggle-switch" style="flex-shrink: 0;">
+                        <input type="checkbox" class="dg-slot-enabled" ${slot.enabled ? 'checked' : ''}>
+                        <span class="toggle-slider"></span>
+                    </label>
+                    <input type="text" class="form-input dg-slot-name" value="${escapeHtml(slot.name || '')}" placeholder="Slot Name (e.g. Good Morning)" style="max-width: 260px; font-weight: 600;">
+                    ${statusBadge}
+                    ${lastSentNote}
+                </div>
+                <div style="display: flex; align-items: center; gap: 8px;">
+                    <button type="button" class="btn-action-secondary dg-test-slot-btn" data-index="${idx}" style="padding: 7px 13px; font-size: 12px;">
+                        Send Test Now
+                    </button>
+                    <button type="button" class="btn-action-secondary dg-delete-slot-btn" data-index="${idx}" style="padding: 7px 12px; font-size: 12px; color: #f87171; border-color: rgba(248, 113, 113, 0.3);">
+                        Delete
+                    </button>
+                </div>
+            </div>
+
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px; margin-bottom: 14px;">
+                <div>
+                    <label style="display: block; font-size: 12px; color: var(--text-secondary); margin-bottom: 5px;">Time (IST 24-hour)</label>
+                    <input type="time" class="form-input dg-slot-time" value="${escapeHtml(slot.time || '09:00')}">
+                </div>
+                <div>
+                    <label style="display: block; font-size: 12px; color: var(--text-secondary); margin-bottom: 5px;">Channel</label>
+                    <select class="form-input dg-slot-channel">
+                        ${dgBuildChannelOptions(slot.channel_id)}
+                    </select>
+                </div>
+                <div>
+                    <label style="display: block; font-size: 12px; color: var(--text-secondary); margin-bottom: 5px;">Ping Target</label>
+                    <select class="form-input dg-slot-ping-type">
+                        <option value="none" ${slot.ping_type === 'none' ? 'selected' : ''}>No Ping</option>
+                        <option value="role" ${slot.ping_type === 'role' ? 'selected' : ''}>Specific Role</option>
+                        <option value="here" ${slot.ping_type === 'here' ? 'selected' : ''}>@here</option>
+                        <option value="everyone" ${slot.ping_type === 'everyone' ? 'selected' : ''}>@everyone</option>
+                    </select>
+                </div>
+                <div class="dg-role-wrap" style="display: ${showRole ? 'block' : 'none'};">
+                    <label style="display: block; font-size: 12px; color: var(--text-secondary); margin-bottom: 5px;">Select Role</label>
+                    <select class="form-input dg-slot-ping-role">
+                        ${dgBuildRoleOptions(slot.ping_role_id)}
+                    </select>
+                </div>
+                <div>
+                    <label style="display: block; font-size: 12px; color: var(--text-secondary); margin-bottom: 5px;">Message Mode</label>
+                    <select class="form-input dg-slot-mode">
+                        <option value="ai" ${slot.mode === 'ai' ? 'selected' : ''}>AI Generated (English, Plain Text)</option>
+                        <option value="manual" ${slot.mode === 'manual' ? 'selected' : ''}>Manual Custom Message</option>
+                    </select>
+                </div>
+            </div>
+
+            <div class="dg-ai-wrap" style="display: ${isManual ? 'none' : 'block'}; margin-bottom: 12px;">
+                <label style="display: block; font-size: 12px; color: var(--text-secondary); margin-bottom: 5px;">Optional AI Vibe / Note (guides Friday's daily message)</label>
+                <input type="text" class="form-input dg-slot-ai-hint" value="${escapeHtml(slot.ai_hint || '')}" placeholder="e.g. Warm, cheerful morning greeting like a close friend.">
+            </div>
+
+            <div class="dg-manual-wrap" style="display: ${isManual ? 'block' : 'none'}; margin-bottom: 12px;">
+                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; gap: 8px; flex-wrap: wrap;">
+                    <label style="font-size: 12px; color: var(--text-secondary); margin: 0;">Manual Plain-Text Message</label>
+                    <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+                        <button type="button" class="btn-action-secondary dg-emoji-btn" data-target="${manualId}" style="padding: 4px 10px; font-size: 12px;">😊 Server Emojis</button>
+                        <button type="button" class="resp-var-badge dg-var-btn" data-target="${manualId}" data-var="{joined}">{joined}</button>
+                        <button type="button" class="resp-var-badge dg-var-btn" data-target="${manualId}" data-var="{left}">{left}</button>
+                        <button type="button" class="resp-var-badge dg-var-btn" data-target="${manualId}" data-var="{bots_joined}">{bots_joined}</button>
+                        <button type="button" class="resp-var-badge dg-var-btn" data-target="${manualId}" data-var="{server}">{server}</button>
+                    </div>
+                </div>
+                <textarea id="${manualId}" class="form-input dg-slot-manual-msg" rows="3" placeholder="Type your custom greeting message here...">${escapeHtml(slot.manual_message || '')}</textarea>
+                <div class="dg-manual-preview" style="margin-top: 8px; padding: 10px 12px; border-radius: 8px; background: rgba(15, 23, 42, 0.55); border: 1px solid rgba(255,255,255,0.06); font-size: 13px; color: #e2e8f0; min-height: 36px; white-space: pre-wrap;">${previewHtml}</div>
+            </div>
+
+            <div style="display: flex; align-items: center; gap: 10px; padding-top: 8px; border-top: 1px solid rgba(255,255,255,0.06);">
+                <label class="toggle-switch" style="transform: scale(0.88);">
+                    <input type="checkbox" class="dg-slot-summary" ${slot.include_summary ? 'checked' : ''}>
+                    <span class="toggle-slider"></span>
+                </label>
+                <div>
+                    <div style="font-size: 12.5px; font-weight: 600; color: #e2e8f0;">Include short daily join/leave summary inside this message</div>
+                    <div style="font-size: 11.5px; color: var(--text-muted);">Recommended for Good Night. Friday reacts happily if more humans joined, slightly sad if more left, and playfully notes any bots like her added today.</div>
+                </div>
+            </div>
+        </div>
+        `;
+    }).join('');
+
+    // Wire dynamic per-card controls
+    container.querySelectorAll('.dg-slot-card').forEach(card => {
+        const idx = parseInt(card.dataset.index || '0', 10);
+        const pingSelect = card.querySelector('.dg-slot-ping-type');
+        const roleWrap = card.querySelector('.dg-role-wrap');
+        if (pingSelect && roleWrap) {
+            pingSelect.addEventListener('change', () => {
+                roleWrap.style.display = pingSelect.value === 'role' ? 'block' : 'none';
+            });
+        }
+
+        const modeSelect = card.querySelector('.dg-slot-mode');
+        const aiWrap = card.querySelector('.dg-ai-wrap');
+        const manualWrap = card.querySelector('.dg-manual-wrap');
+        if (modeSelect && aiWrap && manualWrap) {
+            modeSelect.addEventListener('change', () => {
+                const manual = modeSelect.value === 'manual';
+                aiWrap.style.display = manual ? 'none' : 'block';
+                manualWrap.style.display = manual ? 'block' : 'none';
+            });
+        }
+
+        const manualInput = card.querySelector('.dg-slot-manual-msg');
+        const previewEl = card.querySelector('.dg-manual-preview');
+        if (manualInput) {
+            if (typeof attachRichEmojiEditor === 'function') {
+                attachRichEmojiEditor(manualInput.id, false);
+            }
+            manualInput.addEventListener('input', () => {
+                if (previewEl) {
+                    previewEl.innerHTML = (typeof renderDiscordMarkdown === 'function')
+                        ? renderDiscordMarkdown(manualInput.value || '')
+                        : escapeHtml(manualInput.value || '');
+                }
+            });
+        }
+
+        const emojiBtn = card.querySelector('.dg-emoji-btn');
+        if (emojiBtn && manualInput) {
+            emojiBtn.addEventListener('click', () => {
+                if (typeof openEmojiPicker === 'function') {
+                    openEmojiPicker(emojiBtn, (emojiVal) => {
+                        dgInsertAtInput(manualInput, emojiVal);
+                    });
+                }
+            });
+        }
+
+        card.querySelectorAll('.dg-var-btn').forEach(vbtn => {
+            vbtn.addEventListener('click', () => {
+                const target = document.getElementById(vbtn.dataset.target);
+                dgInsertAtInput(target, vbtn.dataset.var || '');
+            });
+        });
+
+        const delBtn = card.querySelector('.dg-delete-slot-btn');
+        if (delBtn) {
+            delBtn.addEventListener('click', () => {
+                dgSyncStateFromDOM();
+                dgSlotsState.splice(idx, 1);
+                dgRenderSlots();
+            });
+        }
+
+        const testBtn = card.querySelector('.dg-test-slot-btn');
+        if (testBtn) {
+            testBtn.addEventListener('click', async () => {
+                dgSyncStateFromDOM();
+                const slot = dgSlotsState[idx];
+                if (!slot) return;
+                if (!slot.channel_id) {
+                    if (typeof showToast === 'function') showToast('Please pick a channel for this slot first!', 'warning');
+                    return;
+                }
+                const oldLabel = testBtn.innerHTML;
+                testBtn.disabled = true;
+                testBtn.innerHTML = 'Sending...';
+                try {
+                    const res = await fetch(`/api/guild/${currentGuildId}/daily-greetings/test`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ slot })
+                    });
+                    const data = await res.json();
+                    if (data.success) {
+                        if (typeof showToast === 'function') showToast(data.message || 'Test greeting sent!', 'success');
+                    } else {
+                        if (typeof showToast === 'function') showToast(data.error || 'Failed to send test greeting.', 'error');
+                    }
+                } catch (err) {
+                    if (typeof showToast === 'function') showToast('Network error sending test greeting.', 'error');
+                } finally {
+                    testBtn.disabled = false;
+                    testBtn.innerHTML = oldLabel;
+                }
+            });
+        }
+    });
+}
+
+async function loadDailyGreetingsSettings() {
+    dgBindGlobalListeners();
+    const gid = currentGuildId;
+    if (!gid) return;
+
+    try {
+        const res = await fetch(`/api/guild/${gid}/daily-greetings`);
+        const data = await res.json();
+        if (!data.success) return;
+
+        dgSlotsState = Array.isArray(data.slots) ? data.slots : [];
+        dgTodayStats = data.today_stats || { joins: 0, leaves: 0, bots_joined: 0, bots_left: 0 };
+
+        const timeBadge = document.getElementById('dgServerTimeBadge');
+        if (timeBadge && data.server_time_ist) {
+            timeBadge.textContent = `IST: ${data.server_time_ist}`;
+        }
+
+        dgUpdateStatsUI();
+        dgRenderSlots();
+    } catch (err) {
+        console.error('Error loading daily greetings settings:', err);
+        if (typeof showToast === 'function') showToast('Failed to load daily greetings.', 'error');
+    }
+}
+
+async function saveDailyGreetingsSettings() {
+    const gid = currentGuildId;
+    if (!gid) return;
+
+    dgSyncStateFromDOM();
+    const saveBtn = document.getElementById('dgSaveAllBtn');
+    const oldText = saveBtn ? saveBtn.innerHTML : '';
+    if (saveBtn) {
+        saveBtn.disabled = true;
+        saveBtn.innerHTML = 'Saving...';
+    }
+
+    try {
+        const res = await fetch(`/api/guild/${gid}/daily-greetings`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ slots: dgSlotsState })
+        });
+        const data = await res.json();
+        if (data.success) {
+            dgSlotsState = Array.isArray(data.slots) ? data.slots : dgSlotsState;
+            dgRenderSlots();
+            if (typeof showToast === 'function') showToast(data.message || 'Daily greetings saved!', 'success');
+        } else {
+            if (typeof showToast === 'function') showToast(data.error || 'Failed to save daily greetings.', 'error');
+        }
+    } catch (err) {
+        console.error('Error saving daily greetings:', err);
+        if (typeof showToast === 'function') showToast('Network error saving daily greetings.', 'error');
+    } finally {
+        if (saveBtn) {
+            saveBtn.disabled = false;
+            saveBtn.innerHTML = oldText;
+        }
     }
 }
 

@@ -297,6 +297,23 @@
 
                 </a>
 
+                <a class="nav-item" data-tab="dailyGreetingsSection" href="#">
+                    <div class="nav-icon-wrap" style="color: #fbbf24;">
+                        <svg fill="none" height="16" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24" width="16">
+                            <circle cx="12" cy="12" r="4"></circle>
+                            <path d="M12 2v2"></path>
+                            <path d="M12 20v2"></path>
+                            <path d="m4.93 4.93 1.41 1.41"></path>
+                            <path d="m17.66 17.66 1.41 1.41"></path>
+                            <path d="M2 12h2"></path>
+                            <path d="M20 12h2"></path>
+                            <path d="m6.34 17.66-1.41 1.41"></path>
+                            <path d="m19.07 4.93-1.41 1.41"></path>
+                        </svg>
+                    </div>
+                    Daily Greetings
+                </a>
+
                 <a class="nav-item" data-tab="mediaChannelsSection" href="#">
                     <div class="nav-icon-wrap" style="color: #38bdf8;">
                         <svg fill="none" height="16" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24" width="16">
@@ -4921,6 +4938,57 @@ We are excited to introduce seamless broadcast capability.
     </div>
 </div>
 
+</div>
+
+<!-- ======================= DAILY GREETINGS SECTION ======================= -->
+<div class="tab-content" id="dailyGreetingsSection" style="display:none;">
+    <div class="section-header" style="display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 14px;">
+        <div>
+            <h1 class="section-title">Daily Greetings & Nightly Summary</h1>
+            <p class="section-desc">Schedule unlimited plain-text English greetings (Good Morning, Good Afternoon, Good Night, or custom slots) with optional role pings, AI or manual messages, and a short human-like daily join/leave summary.</p>
+        </div>
+        <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+            <span id="dgServerTimeBadge" style="font-size: 12px; font-weight: 600; padding: 6px 12px; border-radius: 999px; background: rgba(251, 191, 36, 0.12); color: #fbbf24; border: 1px solid rgba(251, 191, 36, 0.28);">
+                IST: --:--
+            </span>
+            <button type="button" class="btn-action-secondary" id="dgAddSlotBtn" style="padding: 9px 15px; font-size: 13px;">
+                + Add Slot
+            </button>
+            <button type="button" class="btn-action-primary" id="dgSaveAllBtn" style="padding: 9px 18px; font-size: 13px;">
+                Save All Settings
+            </button>
+        </div>
+    </div>
+
+    <!-- Live Today Member Stats Bar -->
+    <div class="card" style="padding: 16px 20px; margin-bottom: 18px; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 14px;">
+        <div style="display: flex; align-items: center; gap: 18px; flex-wrap: wrap;">
+            <div>
+                <div style="font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-muted); margin-bottom: 2px;">Humans Joined Today</div>
+                <div id="dgStatJoins" style="font-size: 20px; font-weight: 700; color: #34d399;">0</div>
+            </div>
+            <div style="width: 1px; height: 30px; background: rgba(255,255,255,0.08);"></div>
+            <div>
+                <div style="font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-muted); margin-bottom: 2px;">Humans Left Today</div>
+                <div id="dgStatLeaves" style="font-size: 20px; font-weight: 700; color: #f87171;">0</div>
+            </div>
+            <div style="width: 1px; height: 30px; background: rgba(255,255,255,0.08);"></div>
+            <div>
+                <div style="font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-muted); margin-bottom: 2px;">Bots Joined Today</div>
+                <div id="dgStatBots" style="font-size: 20px; font-weight: 700; color: #60a5fa;">0</div>
+            </div>
+        </div>
+        <div id="dgMoodPreviewBadge" style="font-size: 12.5px; font-weight: 600; padding: 7px 14px; border-radius: 10px; background: rgba(255,255,255,0.05); color: #e2e8f0; border: 1px solid rgba(255,255,255,0.1);">
+            Friday Mood: Cozy &amp; Calm
+        </div>
+    </div>
+
+    <!-- Dynamic Unlimited Greeting Slots -->
+    <div id="dgSlotsContainer" style="display: flex; flex-direction: column; gap: 16px;">
+        <div class="card" style="padding: 28px; text-align: center; color: var(--text-muted); font-size: 13px;">
+            Loading daily greeting slots...
+        </div>
+    </div>
 </div>
 
 <!-- ======================= MEDIA CHANNELS & ALERTS SECTION ======================= -->

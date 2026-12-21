@@ -120,6 +120,8 @@ class Database:
         self.economy_log_channels = eco_log if isinstance(eco_log, dict) else {}
         tts_cfg = self.data.get("tts_config")
         self.tts_config = tts_cfg if isinstance(tts_cfg, dict) else {}
+        dg_cfg = self.data.get("daily_greetings")
+        self.daily_greetings = dg_cfg if isinstance(dg_cfg, dict) else {}
 
     def load_data(self):
         try:
@@ -200,7 +202,8 @@ class Database:
                 "economy_config": {},
                 "economy_channels": {},
                 "economy_log_channels": {},
-                "tts_config": {}
+                "tts_config": {},
+                "daily_greetings": {}
             }
 
     def reload(self):

@@ -6040,6 +6040,118 @@ def save_guild_tts_config(gid):
     return jsonify({"success": True, "message": "Friday TTS configuration saved successfully!"})
 
 
+# ───────────────────── Daily Greetings & Nightly Summary ─────────────────────
+
+@app.route('/api/guild/<gid>/daily-greetings', methods=['GET'])
+def get_guild_daily_greetings(gid):
+    gid_str = str(gid)
+    try:
+        db.reload()
+    except Exception:
+        pass
+
+    try:
+        from cogs.daily_greetings import ensure_guild_config, get_daily_member_stats, normalize_slot, KOLKATA_TZ
+        existed = gid_str in getattr(db, "daily_greetings", {}) and isinstance(db.daily_greetings.get(gid_str), dict)
+        cfg = ensure_guild_config(gid_str)
+        if not existed:
+            db.save_data()
+
+        slots = [normalize_slot(s) for s in cfg.get("slots", []) if isinstance(s, dict)]
+        stats = get_daily_member_stats(int(gid_str)) if gid_str.isdigit() else {"joins": 0, "leaves": 0, "bots_joined": 0, "bots_left": 0}
+        now_ist = datetime.datetime.now(KOLKATA_TZ)
+        return jsonify({
+            "success": True,
+            "slots": slots,
+            "today_stats": stats,
+            "timezone": "Asia/Kolkata",
+            "server_time_ist": now_ist.strftime("%H:%M IST"),
+            "today_date": now_ist.strftime("%Y-%m-%d")
+        })
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route('/api/guild/<gid>/daily-greetings', methods=['POST'])
+def save_guild_daily_greetings(gid):
+    gid_str = str(gid)
+    data = flask_request.json or {}
+    incoming_slots = data.get("slots")
+    if not isinstance(incoming_slots, list):
+        return jsonify({"success": False, "error": "Invalid slots payload."}), 400
+
+    try:
+        from cogs.daily_greetings import ensure_guild_config, normalize_slot
+        existing_cfg = ensure_guild_config(gid_str)
+        existing_sent_dates = {
+            str(s.get("id")): str(s.get("last_sent_date") or "")
+            for s in existing_cfg.get("slots", [])
+            if isinstance(s, dict) and s.get("id")
+        }
+
+        normalized = []
+        seen_ids = set()
+        for raw in incoming_slots:
+            if not isinstance(raw, dict):
+                continue
+            slot = normalize_slot(raw)
+            if slot["id"] in seen_ids:
+                import uuid as _uuid
+                slot["id"] = f"slot_{_uuid.uuid4().hex[:8]}"
+            seen_ids.add(slot["id"])
+            if not slot.get("last_sent_date") and slot["id"] in existing_sent_dates:
+                slot["last_sent_date"] = existing_sent_dates[slot["id"]]
+            normalized.append(slot)
+
+        if not hasattr(db, "daily_greetings") or not isinstance(db.daily_greetings, dict):
+            db.daily_greetings = {}
+        db.daily_greetings[gid_str] = {"slots": normalized}
+        db.save_data()
+        return jsonify({
+            "success": True,
+            "slots": normalized,
+            "message": f"Saved {len(normalized)} daily greeting slot{'s' if len(normalized) != 1 else ''}!"
+        })
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route('/api/guild/<gid>/daily-greetings/test', methods=['POST'])
+def test_guild_daily_greeting(gid):
+    gid_str = str(gid)
+    if not bot_instance:
+        return jsonify({"success": False, "error": "Bot is not connected yet."}), 503
+
+    data = flask_request.json or {}
+    raw_slot = data.get("slot") or {}
+    if not isinstance(raw_slot, dict):
+        return jsonify({"success": False, "error": "Missing slot configuration."}), 400
+
+    try:
+        from cogs.daily_greetings import normalize_slot, DailyGreetingsCog
+        slot = normalize_slot(raw_slot)
+        if not str(slot.get("channel_id") or "").isdigit():
+            return jsonify({"success": False, "error": "Please select a destination channel for this slot first."}), 400
+
+        async def _run_test():
+            cog = bot_instance.get_cog("DailyGreetings")
+            if not cog:
+                cog = DailyGreetingsCog(bot_instance)
+            return await cog.dispatch_slot(int(gid_str), slot)
+
+        fut = asyncio.run_coroutine_threadsafe(_run_test(), bot_instance.loop)
+        ok, detail, jump_url = fut.result(timeout=35)
+        if ok:
+            return jsonify({
+                "success": True,
+                "message": f"Test '{slot['name']}' sent! ({detail})",
+                "jump_url": jump_url
+            })
+        return jsonify({"success": False, "error": detail}), 400
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
 # ───────────────────── Bot Lifecycle ─────────────────────
 
 @app.route('/api/bot/stop', methods=['POST'])
