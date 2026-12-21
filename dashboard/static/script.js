@@ -72967,6 +72967,53 @@ let dgSlotsState = [];
 let dgTodayStats = { joins: 0, leaves: 0, bots_joined: 0, bots_left: 0 };
 let dgListenersBound = false;
 
+function dgGetDefaultSlots() {
+    return [
+        {
+            id: 'good_morning',
+            name: 'Good Morning',
+            enabled: false,
+            time: '08:00',
+            channel_id: '',
+            ping_type: 'none',
+            ping_role_id: '',
+            mode: 'ai',
+            manual_message: 'Good morning everyone! Hope you all have a lovely day ahead.',
+            ai_hint: '',
+            include_summary: false,
+            last_sent_date: ''
+        },
+        {
+            id: 'good_afternoon',
+            name: 'Good Afternoon',
+            enabled: false,
+            time: '13:00',
+            channel_id: '',
+            ping_type: 'none',
+            ping_role_id: '',
+            mode: 'ai',
+            manual_message: "Good afternoon everyone! Hope your day is going well — don't forget to grab lunch and take a quick break.",
+            ai_hint: '',
+            include_summary: false,
+            last_sent_date: ''
+        },
+        {
+            id: 'good_night',
+            name: 'Good Night',
+            enabled: false,
+            time: '23:00',
+            channel_id: '',
+            ping_type: 'none',
+            ping_role_id: '',
+            mode: 'ai',
+            manual_message: 'Good night everyone! Rest well and see you all tomorrow.',
+            ai_hint: '',
+            include_summary: true,
+            last_sent_date: ''
+        }
+    ];
+}
+
 function dgBindGlobalListeners() {
     if (dgListenersBound) return;
     dgListenersBound = true;
@@ -72986,7 +73033,7 @@ function dgBindGlobalListeners() {
                 ping_role_id: '',
                 mode: 'ai',
                 manual_message: 'Hey everyone! Hope you are all having a great time!',
-                ai_hint: 'A short, friendly, natural check-in in plain English.',
+                ai_hint: '',
                 include_summary: false,
                 last_sent_date: ''
             });
@@ -73132,49 +73179,49 @@ function dgRenderSlots() {
             : escapeHtml(slot.manual_message || '');
 
         const statusBadge = slot.enabled
-            ? `<span style="font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 999px; background: rgba(34, 197, 94, 0.14); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.3);">Active</span>`
-            : `<span style="font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 999px; background: rgba(148, 163, 184, 0.14); color: #94a3b8; border: 1px solid rgba(148, 163, 184, 0.25);">Paused</span>`;
+            ? `<span class="dg-status-badge" style="font-size: 11px; font-weight: 700; padding: 4px 10px; border-radius: 999px; background: rgba(16, 185, 129, 0.14); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.32);">Active</span>`
+            : `<span class="dg-status-badge" style="font-size: 11px; font-weight: 700; padding: 4px 10px; border-radius: 999px; background: rgba(148, 163, 184, 0.14); color: #94a3b8; border: 1px solid rgba(148, 163, 184, 0.25);">Off</span>`;
 
         const lastSentNote = slot.last_sent_date
-            ? `<span style="font-size: 11px; color: var(--text-muted);">Last sent: ${escapeHtml(slot.last_sent_date)}</span>`
+            ? `<span style="font-size: 11.5px; color: var(--text-muted);">Last sent: ${escapeHtml(slot.last_sent_date)}</span>`
             : '';
 
         return `
-        <div class="card dg-slot-card" data-index="${idx}" style="padding: 20px; border: 1px solid rgba(255,255,255,0.08);">
-            <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 16px;">
-                <div style="display: flex; align-items: center; gap: 10px; flex: 1; min-width: 220px;">
-                    <label class="toggle-switch" style="flex-shrink: 0;">
+        <div class="card dg-slot-card" data-index="${idx}" style="padding: 22px; background: rgba(15, 23, 42, 0.45); border: 1px solid var(--border-card);">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; margin-bottom: 18px;">
+                <div style="display: flex; align-items: center; gap: 12px; flex: 1; min-width: 240px;">
+                    <label class="switch" title="Turn this greeting slot ON or OFF">
                         <input type="checkbox" class="dg-slot-enabled" ${slot.enabled ? 'checked' : ''}>
-                        <span class="toggle-slider"></span>
+                        <span class="slider"></span>
                     </label>
-                    <input type="text" class="form-input dg-slot-name" value="${escapeHtml(slot.name || '')}" placeholder="Slot Name (e.g. Good Morning)" style="max-width: 260px; font-weight: 600;">
+                    <input type="text" class="text-input dg-slot-name" value="${escapeHtml(slot.name || '')}" placeholder="e.g. Good Morning" style="max-width: 260px; margin: 0; font-weight: 600;">
                     ${statusBadge}
                     ${lastSentNote}
                 </div>
                 <div style="display: flex; align-items: center; gap: 8px;">
-                    <button type="button" class="btn-action-secondary dg-test-slot-btn" data-index="${idx}" style="padding: 7px 13px; font-size: 12px;">
+                    <button type="button" class="btn-action-secondary dg-test-slot-btn" data-index="${idx}" style="padding: 8px 14px; font-size: 12.5px;">
                         Send Test Now
                     </button>
-                    <button type="button" class="btn-action-secondary dg-delete-slot-btn" data-index="${idx}" style="padding: 7px 12px; font-size: 12px; color: #f87171; border-color: rgba(248, 113, 113, 0.3);">
+                    <button type="button" class="btn-action-secondary dg-delete-slot-btn" data-index="${idx}" style="padding: 8px 12px; font-size: 12.5px; color: #f87171; border-color: rgba(248, 113, 113, 0.3);">
                         Delete
                     </button>
                 </div>
             </div>
 
-            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px; margin-bottom: 14px;">
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 14px; margin-bottom: 16px;">
                 <div>
-                    <label style="display: block; font-size: 12px; color: var(--text-secondary); margin-bottom: 5px;">Time (IST 24-hour)</label>
-                    <input type="time" class="form-input dg-slot-time" value="${escapeHtml(slot.time || '09:00')}">
+                    <label class="form-sublabel" style="display: block; font-size: 12px; font-weight: 600; color: var(--text-secondary); margin-bottom: 6px;">Time (IST 24-hour)</label>
+                    <input type="time" class="text-input dg-slot-time" value="${escapeHtml(slot.time || '09:00')}" style="width: 100%; margin: 0; color-scheme: dark; box-sizing: border-box;">
                 </div>
                 <div>
-                    <label style="display: block; font-size: 12px; color: var(--text-secondary); margin-bottom: 5px;">Channel</label>
-                    <select class="form-input dg-slot-channel">
+                    <label class="form-sublabel" style="display: block; font-size: 12px; font-weight: 600; color: var(--text-secondary); margin-bottom: 6px;">Channel</label>
+                    <select class="custom-select select-styled dg-slot-channel" style="width: 100%; margin: 0;">
                         ${dgBuildChannelOptions(slot.channel_id)}
                     </select>
                 </div>
                 <div>
-                    <label style="display: block; font-size: 12px; color: var(--text-secondary); margin-bottom: 5px;">Ping Target</label>
-                    <select class="form-input dg-slot-ping-type">
+                    <label class="form-sublabel" style="display: block; font-size: 12px; font-weight: 600; color: var(--text-secondary); margin-bottom: 6px;">Ping Target</label>
+                    <select class="custom-select select-styled dg-slot-ping-type" style="width: 100%; margin: 0;">
                         <option value="none" ${slot.ping_type === 'none' ? 'selected' : ''}>No Ping</option>
                         <option value="role" ${slot.ping_type === 'role' ? 'selected' : ''}>Specific Role</option>
                         <option value="here" ${slot.ping_type === 'here' ? 'selected' : ''}>@here</option>
@@ -73182,49 +73229,50 @@ function dgRenderSlots() {
                     </select>
                 </div>
                 <div class="dg-role-wrap" style="display: ${showRole ? 'block' : 'none'};">
-                    <label style="display: block; font-size: 12px; color: var(--text-secondary); margin-bottom: 5px;">Select Role</label>
-                    <select class="form-input dg-slot-ping-role">
+                    <label class="form-sublabel" style="display: block; font-size: 12px; font-weight: 600; color: var(--text-secondary); margin-bottom: 6px;">Select Role</label>
+                    <select class="custom-select select-styled dg-slot-ping-role" style="width: 100%; margin: 0;">
                         ${dgBuildRoleOptions(slot.ping_role_id)}
                     </select>
                 </div>
                 <div>
-                    <label style="display: block; font-size: 12px; color: var(--text-secondary); margin-bottom: 5px;">Message Mode</label>
-                    <select class="form-input dg-slot-mode">
-                        <option value="ai" ${slot.mode === 'ai' ? 'selected' : ''}>AI Generated (English, Plain Text)</option>
-                        <option value="manual" ${slot.mode === 'manual' ? 'selected' : ''}>Manual Custom Message</option>
+                    <label class="form-sublabel" style="display: block; font-size: 12px; font-weight: 600; color: var(--text-secondary); margin-bottom: 6px;">Message Mode</label>
+                    <select class="custom-select select-styled dg-slot-mode" style="width: 100%; margin: 0;">
+                        <option value="ai" ${slot.mode === 'ai' ? 'selected' : ''}>AI Generated (English)</option>
+                        <option value="manual" ${slot.mode === 'manual' ? 'selected' : ''}>Manual Message</option>
                     </select>
                 </div>
             </div>
 
-            <div class="dg-ai-wrap" style="display: ${isManual ? 'none' : 'block'}; margin-bottom: 12px;">
-                <label style="display: block; font-size: 12px; color: var(--text-secondary); margin-bottom: 5px;">Optional AI Vibe / Note (guides Friday's daily message)</label>
-                <input type="text" class="form-input dg-slot-ai-hint" value="${escapeHtml(slot.ai_hint || '')}" placeholder="e.g. Warm, cheerful morning greeting like a close friend.">
+            <div class="dg-ai-wrap form-field-full" style="display: ${isManual ? 'none' : 'block'}; margin-bottom: 16px;">
+                <label class="form-sublabel" style="display: block; font-size: 12px; font-weight: 600; color: var(--text-secondary); margin-bottom: 6px;">Optional AI Vibe / Note</label>
+                <input type="text" class="text-input dg-slot-ai-hint" value="${escapeHtml(slot.ai_hint || '')}" placeholder="Leave blank — Friday automatically reads the title (e.g. Good Morning, Good Night)!" style="width: 100%; margin: 0; box-sizing: border-box;">
+                <span style="display: block; font-size: 11.5px; color: var(--text-muted); margin-top: 5px;">Friday automatically understands the slot title and writes a fresh, short, plain-text English message each day.</span>
             </div>
 
-            <div class="dg-manual-wrap" style="display: ${isManual ? 'block' : 'none'}; margin-bottom: 12px;">
-                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; gap: 8px; flex-wrap: wrap;">
-                    <label style="font-size: 12px; color: var(--text-secondary); margin: 0;">Manual Plain-Text Message</label>
+            <div class="dg-manual-wrap form-field-full" style="display: ${isManual ? 'block' : 'none'}; margin-bottom: 16px;">
+                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; gap: 8px; flex-wrap: wrap;">
+                    <label class="form-sublabel" style="font-size: 12px; font-weight: 600; color: var(--text-secondary); margin: 0;">Manual Plain-Text Message</label>
                     <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
-                        <button type="button" class="btn-action-secondary dg-emoji-btn" data-target="${manualId}" style="padding: 4px 10px; font-size: 12px;">😊 Server Emojis</button>
+                        <button type="button" class="btn-action-secondary dg-emoji-btn" data-target="${manualId}" style="padding: 5px 10px; font-size: 12px;">😊 Server Emojis</button>
                         <button type="button" class="resp-var-badge dg-var-btn" data-target="${manualId}" data-var="{joined}">{joined}</button>
                         <button type="button" class="resp-var-badge dg-var-btn" data-target="${manualId}" data-var="{left}">{left}</button>
                         <button type="button" class="resp-var-badge dg-var-btn" data-target="${manualId}" data-var="{bots_joined}">{bots_joined}</button>
                         <button type="button" class="resp-var-badge dg-var-btn" data-target="${manualId}" data-var="{server}">{server}</button>
                     </div>
                 </div>
-                <textarea id="${manualId}" class="form-input dg-slot-manual-msg" rows="3" placeholder="Type your custom greeting message here...">${escapeHtml(slot.manual_message || '')}</textarea>
-                <div class="dg-manual-preview" style="margin-top: 8px; padding: 10px 12px; border-radius: 8px; background: rgba(15, 23, 42, 0.55); border: 1px solid rgba(255,255,255,0.06); font-size: 13px; color: #e2e8f0; min-height: 36px; white-space: pre-wrap;">${previewHtml}</div>
+                <textarea id="${manualId}" class="text-input dg-slot-manual-msg" rows="3" placeholder="Type your custom greeting message here..." style="width: 100%; margin: 0; box-sizing: border-box;">${escapeHtml(slot.manual_message || '')}</textarea>
+                <div class="dg-manual-preview" style="margin-top: 8px; padding: 10px 14px; border-radius: 8px; background: rgba(10, 14, 26, 0.55); border: 1px solid rgba(255,255,255,0.06); font-size: 13px; color: #e2e8f0; min-height: 38px; white-space: pre-wrap;">${previewHtml}</div>
             </div>
 
-            <div style="display: flex; align-items: center; gap: 10px; padding-top: 8px; border-top: 1px solid rgba(255,255,255,0.06);">
-                <label class="toggle-switch" style="transform: scale(0.88);">
-                    <input type="checkbox" class="dg-slot-summary" ${slot.include_summary ? 'checked' : ''}>
-                    <span class="toggle-slider"></span>
-                </label>
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 12px 14px; border-radius: 10px; background: rgba(10, 14, 26, 0.45); border: 1px solid rgba(255,255,255,0.06);">
                 <div>
-                    <div style="font-size: 12.5px; font-weight: 600; color: #e2e8f0;">Include short daily join/leave summary inside this message</div>
-                    <div style="font-size: 11.5px; color: var(--text-muted);">Recommended for Good Night. Friday reacts happily if more humans joined, slightly sad if more left, and playfully notes any bots like her added today.</div>
+                    <div style="font-size: 13px; font-weight: 600; color: #f1f5f9;">Include short daily join/leave summary inside this message</div>
+                    <div style="font-size: 12px; color: var(--text-muted); margin-top: 2px;">Recommended for Good Night. Happy if more humans joined, slightly sad if more left, and playfully notes any bots like her added today.</div>
                 </div>
+                <label class="switch" title="Include daily join/leave summary">
+                    <input type="checkbox" class="dg-slot-summary" ${slot.include_summary ? 'checked' : ''}>
+                    <span class="slider"></span>
+                </label>
             </div>
         </div>
         `;
@@ -73233,6 +73281,25 @@ function dgRenderSlots() {
     // Wire dynamic per-card controls
     container.querySelectorAll('.dg-slot-card').forEach(card => {
         const idx = parseInt(card.dataset.index || '0', 10);
+
+        const enabledToggle = card.querySelector('.dg-slot-enabled');
+        const statusBadge = card.querySelector('.dg-status-badge');
+        if (enabledToggle && statusBadge) {
+            enabledToggle.addEventListener('change', () => {
+                if (enabledToggle.checked) {
+                    statusBadge.textContent = 'Active';
+                    statusBadge.style.background = 'rgba(16, 185, 129, 0.14)';
+                    statusBadge.style.color = '#34d399';
+                    statusBadge.style.borderColor = 'rgba(16, 185, 129, 0.32)';
+                } else {
+                    statusBadge.textContent = 'Off';
+                    statusBadge.style.background = 'rgba(148, 163, 184, 0.14)';
+                    statusBadge.style.color = '#94a3b8';
+                    statusBadge.style.borderColor = 'rgba(148, 163, 184, 0.25)';
+                }
+            });
+        }
+
         const pingSelect = card.querySelector('.dg-slot-ping-type');
         const roleWrap = card.querySelector('.dg-role-wrap');
         if (pingSelect && roleWrap) {
@@ -73335,12 +73402,32 @@ async function loadDailyGreetingsSettings() {
     const gid = currentGuildId;
     if (!gid) return;
 
+    // Ensure channels & roles are populated even if user jumps straight to this tab
+    try {
+        if (!Array.isArray(currentGuildChannels) || !currentGuildChannels.length) {
+            const cResp = await fetch(`/api/guild/${gid}/channels`);
+            if (cResp.ok) currentGuildChannels = await cResp.json();
+        }
+        if (!Array.isArray(currentGuildRoles) || !currentGuildRoles.length) {
+            const rResp = await fetch(`/api/guild/${gid}/roles`);
+            if (rResp.ok) currentGuildRoles = await rResp.json();
+        }
+    } catch (e) {
+        console.warn('DailyGreetings prefetch channels/roles warning:', e);
+    }
+
     try {
         const res = await fetch(`/api/guild/${gid}/daily-greetings`);
         const data = await res.json();
-        if (!data.success) return;
+        if (!res.ok || !data.success) {
+            if (!dgSlotsState.length) dgSlotsState = dgGetDefaultSlots();
+            dgUpdateStatsUI();
+            dgRenderSlots();
+            if (typeof showToast === 'function') showToast(data.error || 'Could not load saved daily greetings (showing defaults).', 'warning');
+            return;
+        }
 
-        dgSlotsState = Array.isArray(data.slots) ? data.slots : [];
+        dgSlotsState = (Array.isArray(data.slots) && data.slots.length) ? data.slots : dgGetDefaultSlots();
         dgTodayStats = data.today_stats || { joins: 0, leaves: 0, bots_joined: 0, bots_left: 0 };
 
         const timeBadge = document.getElementById('dgServerTimeBadge');
@@ -73352,7 +73439,10 @@ async function loadDailyGreetingsSettings() {
         dgRenderSlots();
     } catch (err) {
         console.error('Error loading daily greetings settings:', err);
-        if (typeof showToast === 'function') showToast('Failed to load daily greetings.', 'error');
+        if (!dgSlotsState.length) dgSlotsState = dgGetDefaultSlots();
+        dgUpdateStatsUI();
+        dgRenderSlots();
+        if (typeof showToast === 'function') showToast('Failed to load daily greetings from server (showing defaults).', 'error');
     }
 }
 

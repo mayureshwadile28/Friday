@@ -6059,7 +6059,7 @@ def get_guild_daily_greetings(gid):
 
         slots = [normalize_slot(s) for s in cfg.get("slots", []) if isinstance(s, dict)]
         stats = get_daily_member_stats(int(gid_str)) if gid_str.isdigit() else {"joins": 0, "leaves": 0, "bots_joined": 0, "bots_left": 0}
-        now_ist = datetime.datetime.now(KOLKATA_TZ)
+        now_ist = datetime.now(KOLKATA_TZ)
         return jsonify({
             "success": True,
             "slots": slots,
