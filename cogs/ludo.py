@@ -1465,9 +1465,9 @@ class LudoLobbyView(discord.ui.View):
                 lines.append(f"{theme['emoji']} **{theme['name']} Slot:** 🤖 **{slot['name']}** `[ Ready ]`")
             elif slot["ready"]:
                 host_str = " *(Host)*" if slot["member"].id == self.host.id else ""
-                lines.append(f"{theme['emoji']} **{theme['name']} Slot:** {slot['member'].mention}{host_str} `[ ✅ Ready ]`")
+                lines.append(f"{theme['emoji']} **{theme['name']} Slot:** {slot['member'].mention}{host_str} ✅ `Ready`")
             else:
-                lines.append(f"{theme['emoji']} **{theme['name']} Slot:** {slot['member'].mention} `[ ⏳ Invited — Click Join ]`")
+                lines.append(f"{theme['emoji']} **{theme['name']} Slot:** {slot['member'].mention} ⏳ `Invited — Click Join`")
 
         ready_cnt = self.get_active_count()
         ready_humans = sum(1 for s in self.slots.values() if s is not None and s.get("ready") and not s.get("is_ai"))

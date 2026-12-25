@@ -405,6 +405,7 @@ def install_app_emoji_hook():
     _wrap_async(discord.abc.Messageable, "send", has_content_arg=True)
     _wrap_async(discord.Message, "reply", has_content_arg=True)
     _wrap_async(discord.Message, "edit", has_content_arg=False)
+    _wrap_async(discord.PartialMessage, "edit", has_content_arg=False)
     _wrap_async(discord.InteractionResponse, "send_message", has_content_arg=True)
     _wrap_async(discord.InteractionResponse, "edit_message", has_content_arg=False)
     _wrap_async(discord.Interaction, "edit_original_response", has_content_arg=False)

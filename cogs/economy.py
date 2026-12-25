@@ -2317,7 +2317,7 @@ class Economy(commands.Cog):
                 f"📋 **Order Reference:** `#{order_code}`\n"
                 f"💰 **Total Paid:** `{total_cost:,}` {cur_emoji} {cur_name}\n"
                 f"🕒 **Order Placed:** <t:{int(time.time())}:R>\n"
-                f"📌 **Status:** `⏳ Pending Delivery`"
+                f"📌 **Status:** ⏳ `Pending Delivery`"
             )
         )
         ticket_embed.add_field(
