@@ -927,7 +927,7 @@ class LudoView(discord.ui.View):
             track_cnt = sum(1 for pos in p["tokens"] if 0 <= pos < 56)
             active_marker = " 👈 *(Their Turn)*" if (col == cur_col and not g.game_over) else ""
             standings_lines.append(
-                f"{t['emoji']} **{p['name']}**: `🏠 Base: {base_cnt}` · `🛤️ Track: {track_cnt}` · `🏁 Home: {home_cnt}/{g.tokens_per_player}`{active_marker}"
+                f"{t['emoji']} **{p['name']}**: 🏠 `Base: {base_cnt}` · 🛤️ `Track: {track_cnt}` · 🏁 `Home: {home_cnt}/{g.tokens_per_player}`{active_marker}"
             )
 
         if status_text:
