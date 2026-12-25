@@ -1,6 +1,7 @@
 import os
 import struct
 import unicodedata
+from functools import lru_cache
 from PIL import ImageFont
 
 FONTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "fonts")
@@ -155,6 +156,7 @@ def sanitize_for_font(text: str) -> str:
         # Skip unsupported characters to prevent .notdef tofu box
     return "".join(out)
 
+@lru_cache(maxsize=32)
 def get_unicode_font(size: int, bold: bool = False):
     """
     Returns a TrueType font capable of rendering Unicode symbols,

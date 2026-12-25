@@ -481,8 +481,8 @@ AUDIO_FILTERS = {
     "studio": {
         "name": "Studio Master (Pure 48kHz High-Fidelity)",
         "emoji": "🎧",
-        "description": "Loud, crisp 48kHz stereo audio with zero-crackle lookahead limiter",
-        "base_gain": 1.35,
+        "description": "Crisp low-CPU 48kHz stereo audio (zero unnecessary DSP overhead)",
+        "base_gain": 1.0,
         "af": ""
     },
     "bassboost": {
@@ -568,10 +568,11 @@ def get_ffmpeg_options(filter_key="studio", seek_seconds=0, stream_url: str = ""
         af_parts.append("alimiter=limit=0.95:attack=5:release=50:level=disabled")
 
     # discord.FFmpegPCMAudio already supplies -f s16le -ar 48000 -ac 2
+    # -threads 1 prevents FFmpeg from spinning multiple decoder/filter threads on small VMs
     if af_parts:
-        options = f"-vn -sn -dn -af {','.join(af_parts)}"
+        options = f"-vn -sn -dn -threads 1 -af {','.join(af_parts)}"
     else:
-        options = "-vn -sn -dn"
+        options = "-vn -sn -dn -threads 1"
     return {'before_options': before, 'options': options}
 
 FFMPEG_OPTIONS = get_ffmpeg_options("studio")
@@ -587,6 +588,15 @@ class Song:
         self.thumbnail = thumbnail
         self.is_autoplay = is_autoplay
         self.uploader = uploader or ""
+
+
+class _FastPCMVolumeTransformer(discord.PCMVolumeTransformer):
+    """Skips Python audioop.mul on every 20ms frame when volume is 1.0 (cuts Python CPU)."""
+    def read(self) -> bytes:
+        ret = self.original.read()
+        if not ret or abs(self._volume - 1.0) < 0.005:
+            return ret
+        return discord.player.audioop.mul(ret, 2, min(self._volume, 2.0))
 
 
 class _PrimedAudioSource(discord.AudioSource):
@@ -1719,7 +1729,7 @@ class Music(commands.Cog):
         pcm_vol = 1.0 if user_vol > 1.0 else user_vol
         ffmpeg_opts = get_ffmpeg_options(f_key, seek_seconds=seek_seconds, stream_url=target_url, extra_gain=extra_gain)
         raw_source = discord.FFmpegPCMAudio(target_url, **ffmpeg_opts)
-        return discord.PCMVolumeTransformer(raw_source, volume=pcm_vol)
+        return _FastPCMVolumeTransformer(raw_source, volume=pcm_vol)
 
     async def _prime_audio_source(
         self,
@@ -3487,14 +3497,23 @@ class Music(commands.Cog):
 
             fill_px = max(bar_h, int(bar_w * ratio)) if ratio > 0 else 0
             if fill_px > 0:
-                grad = Image.new("RGBA", (fill_px, bar_h), (0, 0, 0, 0))
-                gd = ImageDraw.Draw(grad)
-                for i in range(fill_px):
-                    t = i / max(1, fill_px - 1)
-                    v_g = min(1.0, v_a + (1.0 - v_a) * t * 0.55)
-                    s_g = s_a * (1.0 - t * 0.25)
-                    rr, gg, bb = colorsys.hsv_to_rgb(h_a, s_g, v_g)
-                    gd.line([(i, 0), (i, bar_h - 1)], fill=(int(rr * 255), int(gg * 255), int(bb * 255), 255))
+                # Cache the full-width horizontal gradient once per track instead of running
+                # ~576 Python hsv_to_rgb calls on every progress bar refresh.
+                grad_key = (bar_w, bar_h, round(h_a, 4), round(s_a, 4), round(v_a, 4))
+                full_grad = state.get("_bar_grad_cache") if (state and state.get("_bar_grad_key") == grad_key) else None
+                if full_grad is None:
+                    full_grad = Image.new("RGBA", (bar_w, bar_h), (0, 0, 0, 0))
+                    gd = ImageDraw.Draw(full_grad)
+                    for i in range(bar_w):
+                        t = i / max(1, bar_w - 1)
+                        v_g = min(1.0, v_a + (1.0 - v_a) * t * 0.55)
+                        s_g = s_a * (1.0 - t * 0.25)
+                        rr, gg, bb = colorsys.hsv_to_rgb(h_a, s_g, v_g)
+                        gd.line([(i, 0), (i, bar_h - 1)], fill=(int(rr * 255), int(gg * 255), int(bb * 255), 255))
+                    if state:
+                        state["_bar_grad_key"] = grad_key
+                        state["_bar_grad_cache"] = full_grad
+                grad = full_grad.crop((0, 0, fill_px, bar_h))
                 mask = Image.new("L", (fill_px, bar_h), 0)
                 ImageDraw.Draw(mask).rounded_rectangle((0, 0, fill_px - 1, bar_h - 1), radius=bar_r, fill=255)
                 grad.putalpha(mask)
@@ -3549,9 +3568,9 @@ class Music(commands.Cog):
         finally:
             state["_updating_card"] = False
 
-    @tasks.loop(seconds=10)
+    @tasks.loop(seconds=30)
     async def music_card_updater(self):
-        """Update active music progress bars every 10 seconds while playing."""
+        """Update active music progress bars every 30 seconds while playing (low CPU/upload load)."""
         await self.bot.wait_until_ready()
         for gid, state in list(self.states.items()):
             try:
@@ -3572,9 +3591,9 @@ class Music(commands.Cog):
                 if elapsed >= 15:
                     state["_rapid_fail_count"] = 0
 
-                # Trigger Autoplay pre-fetch only in the last ~10-18s before the track ends
+                # Trigger Autoplay pre-fetch in the last ~38s before the track ends (matches 30s loop)
                 if state.get("autoplay") and not state.get("queue") and not state.get("_fetching_autoplay"):
-                    if dur > 0 and (dur - elapsed) <= 18:
+                    if dur > 0 and (dur - elapsed) <= 38:
                         asyncio.create_task(self.ensure_autoplay_queued(gid))
             except Exception as e:
                 print(f"[Music Updater Loop] Guild {gid} note: {e}")
