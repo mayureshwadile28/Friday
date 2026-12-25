@@ -1,13 +1,15 @@
 import discord
 import re
 import datetime
+from emoji_utils import apply_custom_emojis
 
 # Clean minimalist geometric / monochrome status symbols
+# (Mapped emojis automatically upgrade to Friday's Application Emojis on send)
 STATUS_SYMBOLS = {
     "success": "✓",
     "error": "✕",
-    "warning": "▲",
-    "info": "◈",
+    "warning": "⚠️",
+    "info": "ℹ️",
     "security": "⬡",
     "audio": "♫",
     "neutral": "•"
@@ -32,9 +34,12 @@ LEGACY_EMOJIS_PATTERN = re.compile(
 )
 
 def strip_legacy_emojis(text: str) -> str:
-    """Removes standard cartoon unicode emojis to maintain a clean, monochrome aesthetic."""
+    """Removes standard cartoon unicode emojis while preserving custom & mapped Friday emojis."""
     if not text:
         return ""
+    # Upgrade any mapped Unicode emojis (e.g. 🔒, 🔓, ✅, ❌) to Friday's Application Emojis
+    # BEFORE stripping legacy cartoon emojis so they survive inside box embeds.
+    text = apply_custom_emojis(text)
     # Preserve custom discord emojis <:name:id> and <a:name:id>
     parts = []
     last_end = 0
