@@ -4218,6 +4218,29 @@ class Music(commands.Cog):
                 await _send_prefix(embed=make_box_embed(title="PLAYBACK RESUMED", description="Music playback resumed.", status="success"))
             else:
                 await _send_prefix(embed=make_box_embed(title="PLAYBACK", description="Music is not currently paused.", status="warning"))
+        elif cmd_name == "join":
+            if not message.author.voice or not message.author.voice.channel:
+                msg = self.get_resp(message.guild.id, "music_not_in_vc", "You must be connected to a voice channel first.")
+                await _send_prefix(embed=make_box_embed(title="VOICE CHANNEL REQUIRED", description=msg, status="warning"))
+                return
+            channel = message.author.voice.channel
+            already_in_same = bool(vc and vc.is_connected() and vc.channel and vc.channel.id == channel.id)
+            vc, warn = await self._ensure_vc_for_member(message.guild, message.author)
+            if not vc:
+                is_busy = bool(warn and "already connected" in warn.lower())
+                await _send_prefix(embed=make_box_embed(
+                    title="VOICE CHANNEL BUSY" if is_busy else "CONNECTION FAILED",
+                    description=warn or "Could not connect to voice channel.",
+                    status="warning" if is_busy else "danger"
+                ))
+                return
+            if already_in_same:
+                msg = self.get_resp(message.guild.id, "music_already_connected", "Already connected to **{channel}**.", channel=channel.name)
+            else:
+                msg = self.get_resp(message.guild.id, "music_connected", "Connected to **{channel}**. Ready to stream high-fidelity audio.", channel=channel.name)
+            if warn:
+                msg = f"{msg}\n\n{warn}"
+            await _send_prefix(embed=make_box_embed(title="VOICE CONNECTED", description=msg, status="success"))
         elif cmd_name in ("leave", "dc"):
             self._next_play_token(state)
             state["_stopping"] = True

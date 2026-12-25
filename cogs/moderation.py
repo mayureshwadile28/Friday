@@ -209,6 +209,104 @@ def parse_timeout_duration(raw_dur: str) -> Tuple[Optional[int], Optional[str], 
     return secs, disp, None
 
 
+class PurgeConfirmView(discord.ui.View):
+    """Confirmation prompt shown when a staff member requests purging more than 50 messages."""
+    def __init__(self, author_id: int, channel: discord.TextChannel, count: int, target_user: discord.Member = None, gid: str = "", is_slash: bool = False):
+        super().__init__(timeout=30)
+        self.author_id = author_id
+        self.channel = channel
+        self.count = count
+        self.target_user = target_user
+        self.gid = gid
+        self.is_slash = is_slash
+        self.message = None
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message(
+                "Only the staff member who ran this purge command can confirm or cancel it.",
+                ephemeral=True
+            )
+            return False
+        return True
+
+    async def on_timeout(self):
+        if self.message and not self.is_slash:
+            try:
+                cancel_embed = make_box_embed(
+                    title="PURGE CANCELLED",
+                    description="Purge confirmation timed out. No messages were deleted.",
+                    status="warning"
+                )
+                await self.message.edit(embed=cancel_embed, view=None)
+                await self.message.delete(delay=4)
+            except Exception:
+                pass
+
+    @discord.ui.button(label="Yes, Delete", style=discord.ButtonStyle.danger, emoji="🗑️")
+    async def confirm_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        for child in self.children:
+            child.disabled = True
+        await interaction.response.edit_message(
+            embed=make_box_embed(title="PURGING...", description=f"Deleting up to **{self.count}** messages...", status="info"),
+            view=self
+        )
+        # Remove the confirmation prompt message itself before purging so count is accurate
+        prompt_id = interaction.message.id if interaction.message else None
+        if prompt_id and not self.is_slash:
+            try:
+                await interaction.message.delete()
+            except Exception:
+                pass
+        try:
+            if self.target_user:
+                deleted = await self.channel.purge(limit=self.count, check=lambda m: m.author.id == self.target_user.id)
+            else:
+                deleted = await self.channel.purge(limit=self.count)
+            msg_fmt = db.custom_responses.get(self.gid, {}).get("purge_success", "Successfully purged {count} messages from this channel.")
+            formatted = msg_fmt.replace("{count}", str(len(deleted)))
+            if self.is_slash:
+                await interaction.edit_original_response(
+                    embed=make_box_embed(title="PURGE EXECUTED", description=formatted, status="info"),
+                    view=None
+                )
+            else:
+                done = await self.channel.send(f"🗑️ Purged **{len(deleted)}** message(s).")
+                await done.delete(delay=3)
+        except discord.Forbidden:
+            err_tpl = db.custom_responses.get(self.gid, {}).get("perm_err_purge", "Friday lacks Manage Messages permission in this channel.")
+            if self.is_slash:
+                await interaction.edit_original_response(embed=make_box_embed(title="PERMISSION FAULT", description=err_tpl, status="danger"), view=None)
+            else:
+                em = await self.channel.send(f"❌ {err_tpl}")
+                await em.delete(delay=5)
+        except discord.HTTPException:
+            if self.is_slash:
+                await interaction.edit_original_response(
+                    embed=make_box_embed(title="PURGE RESTRICTION", description="Discord restricts bots from bulk-deleting messages older than 14 days.", status="warning"),
+                    view=None
+                )
+            else:
+                em = await self.channel.send("⚠️ Discord restricts bots from bulk-deleting messages older than 14 days.")
+                await em.delete(delay=5)
+        self.stop()
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary, emoji="✖️")
+    async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        cancel_embed = make_box_embed(
+            title="PURGE CANCELLED",
+            description="Cancelled by staff. No messages were deleted.",
+            status="info"
+        )
+        await interaction.response.edit_message(embed=cancel_embed, view=None)
+        if not self.is_slash and interaction.message:
+            try:
+                await interaction.message.delete(delay=4)
+            except Exception:
+                pass
+        self.stop()
+
+
 class Moderation(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -443,10 +541,23 @@ class Moderation(commands.Cog):
         if not await self.require_mod_permission(interaction, "manage_messages", "Manage Messages"):
             return
         await interaction.response.defer(ephemeral=True)
-        amount = max(1, min(amount, 100))
+        raw_amount = max(1, min(amount, 1000))
         gid = str(interaction.guild.id)
+
+        if raw_amount > 50:
+            note = f"Are you sure you want to delete **{raw_amount}** messages in {interaction.channel.mention}?"
+            if raw_amount > 100:
+                note += "\n*(Note: Discord bulk-deletes in batches and skips messages older than 14 days.)*"
+            view = PurgeConfirmView(interaction.user.id, interaction.channel, raw_amount, gid=gid, is_slash=True)
+            await interaction.followup.send(
+                embed=make_box_embed(title="CONFIRM PURGE", description=note, status="warning"),
+                view=view,
+                ephemeral=True
+            )
+            return
+
         try:
-            deleted = await interaction.channel.purge(limit=amount)
+            deleted = await interaction.channel.purge(limit=raw_amount)
             msg_fmt = db.custom_responses.get(gid, {}).get("purge_success", "Successfully purged {count} messages from this channel.")
             formatted = msg_fmt.replace("{count}", str(len(deleted)))
             await reply_box(interaction, formatted, title="PURGE EXECUTED", status="info", ephemeral=True)
@@ -2044,11 +2155,24 @@ class Moderation(commands.Cog):
             elif args and args[0].isdigit():
                 count = int(args[0])
 
-            count = max(1, min(count, 100))
+            count = max(1, min(count, 1000))
             try:
                 await message.delete()
             except Exception:
                 pass
+
+            if count > 50:
+                target_note = f" from {target_user.mention}" if target_user else ""
+                desc = f"{message.author.mention}, are you sure you want to delete **{count}** message(s){target_note} in {channel.mention}?"
+                if count > 100:
+                    desc += "\n*(Note: Discord skips messages older than 14 days.)*"
+                view = PurgeConfirmView(message.author.id, channel, count, target_user=target_user, gid=gid, is_slash=False)
+                prompt_msg = await channel.send(
+                    embed=make_box_embed(title="CONFIRM PURGE", description=desc, status="warning"),
+                    view=view
+                )
+                view.message = prompt_msg
+                return
 
             try:
                 if target_user:

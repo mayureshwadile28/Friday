@@ -3087,6 +3087,11 @@ class Economy(commands.Cog):
         flipped = secrets.choice(("heads", "tails"))
         won = (flipped == choice_val)
 
+        # Resolve server's configured coin emoji (supports custom server emojis + animated GIF emojis)
+        from emoji_utils import replace_plain_emojis
+        raw_cur_emoji = str(cfg.get("currency_emoji") or "🪙").strip() or "🪙"
+        cur_emoji = replace_plain_emojis(raw_cur_emoji, self.bot, guild_id=gid) if hasattr(self, "bot") else raw_cur_emoji
+
         if won:
             payout = int(bet * mult)
             profit = payout - bet
@@ -3108,18 +3113,27 @@ class Economy(commands.Cog):
 
         msg = await send_fn(
             f"{user_mention} spent **{bet:,}** {cur_emoji} and chose **{choice_val}**\n"
-            f"The coin spins... 🪙"
+            f"The coin spins. {cur_emoji}"
         )
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(0.7)
         try:
             await edit_fn(
                 msg,
                 f"{user_mention} spent **{bet:,}** {cur_emoji} and chose **{choice_val}**\n"
-                f"The coin spins... 💫"
+                f"The coin spins.. {cur_emoji}"
             )
         except Exception:
             pass
-        await asyncio.sleep(1.2)
+        await asyncio.sleep(0.7)
+        try:
+            await edit_fn(
+                msg,
+                f"{user_mention} spent **{bet:,}** {cur_emoji} and chose **{choice_val}**\n"
+                f"The coin spins... {cur_emoji}"
+            )
+        except Exception:
+            pass
+        await asyncio.sleep(0.8)
         try:
             await edit_fn(msg, final_msg)
         except Exception:
