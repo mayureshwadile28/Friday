@@ -803,6 +803,11 @@ class Applications(commands.Cog):
     # ─────────────────────────────────────────────────────────────────────────
 
     async def process_decision(self, interaction: discord.Interaction, submission_id: str, guild_id: str, action: str, reason: str = ""):
+        # Always pull latest config from disk in case roles were updated after application was submitted
+        try:
+            db.reload()
+        except Exception:
+            pass
         gid_str = str(guild_id)
         gdata = db.applications.get(gid_str, {})
         submissions = gdata.get("submissions", {})
@@ -840,15 +845,27 @@ class Applications(commands.Cog):
             granted_roles: List[discord.Role] = []
             failed_roles: List[str] = []
             if approved_role_ids and guild and applicant:
+                resolved_roles = []
                 for rid_str in approved_role_ids:
                     role_obj = guild.get_role(int(rid_str))
-                    if not role_obj:
-                        continue
+                    if role_obj:
+                        resolved_roles.append(role_obj)
+                    else:
+                        print(f"[Applications] Role ID {rid_str} not found in guild '{guild.name}'")
+                if resolved_roles:
                     try:
-                        await applicant.add_roles(role_obj, reason=f"Staff application approved by {reviewer}")
-                        granted_roles.append(role_obj)
-                    except Exception as e:
-                        failed_roles.append(f"{role_obj.mention} ({e})")
+                        # Fast bulk assignment first
+                        await applicant.add_roles(*resolved_roles, reason=f"Staff application approved by {reviewer}")
+                        granted_roles.extend(resolved_roles)
+                    except Exception:
+                        # Fallback per-role so one higher/restricted role never blocks the others
+                        for role_obj in resolved_roles:
+                            try:
+                                await applicant.add_roles(role_obj, reason=f"Staff application approved by {reviewer}")
+                                granted_roles.append(role_obj)
+                            except Exception as e:
+                                failed_roles.append(f"{role_obj.mention} ({e})")
+                print(f"[Applications] Approved {applicant} ({applicant.id}) -> granted {[r.name for r in granted_roles]} (configured IDs: {approved_role_ids})")
             elif approved_role_ids and guild:
                 for rid_str in approved_role_ids:
                     role_obj = guild.get_role(int(rid_str))

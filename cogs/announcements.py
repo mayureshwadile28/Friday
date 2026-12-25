@@ -28,8 +28,13 @@ DISPATCH_ACTION_REGEX = re.compile(
     re.IGNORECASE
 )
 
+CASUAL_ANNOUNCEMENT_REGEX = re.compile(
+    r'\b(?:what|when|why|how|where|who|which|should|did|does|was|were|is\s+it|can\s+we|kya|kab|kyu|kyun|kaise|kahan|kaisa|kaisi|seen|saw|read|padha|dekha|suna|good|nice|great|cool|funny|old|yesterday|kal)\b',
+    re.IGNORECASE
+)
+
 def is_announcement_dispatch_command(text: str, is_reply: bool = False) -> bool:
-    """Classify whether a user input is an announcement dispatch/publish command versus an LLM drafting prompt."""
+    """Classify whether a user input is an explicit announcement dispatch/publish command versus casual chat or drafting."""
     clean = text.strip()
     clean_no_ch = re.sub(r'<#\d+>', '', clean).strip()
     words = [w.strip('!?,.: ') for w in clean_no_ch.split() if w.strip('!?,.: ')]
@@ -38,20 +43,19 @@ def is_announcement_dispatch_command(text: str, is_reply: bool = False) -> bool:
     if DRAFT_INSTRUCTION_REGEX.search(clean):
         return False
 
+    # 2. Questions or casual commentary mentioning "announcement" are normal chat, NOT dispatch commands
+    if '?' in clean or CASUAL_ANNOUNCEMENT_REGEX.search(clean):
+        return False
+
     has_ann_kw = bool(ANN_KEYWORD_REGEX.search(clean))
     has_dispatch_action = bool(DISPATCH_ACTION_REGEX.search(clean))
 
-    # 2. If announcement keyword is present
-    if has_ann_kw:
-        if has_dispatch_action:
-            return True
-        if len(words) <= 3:
-            return True
-        if is_reply:
-            return True
+    # 3. Require an explicit dispatch verb alongside announcement keyword (avoid hijacking "good announcement" / "announcement")
+    if has_ann_kw and has_dispatch_action and len(words) <= 8:
+        return True
 
-    # 3. If replying to Friday and user issues a dispatch verb (e.g. "@Friday kardo", "@Friday send it")
-    if is_reply and has_dispatch_action and len(words) <= 4:
+    # 4. Short imperative reply directly to Friday (e.g. "@Friday broadcast this", "@Friday post it")
+    if is_reply and has_dispatch_action and len(words) <= 3:
         return True
 
     return False

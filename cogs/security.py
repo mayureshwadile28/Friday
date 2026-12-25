@@ -2062,11 +2062,12 @@ class Security(commands.Cog):
     async def on_webhooks_update(self, channel: discord.abc.GuildChannel):
         guild = channel.guild
         if not guild: return
-        entry = (
-            await self.get_recent_audit_entry(guild, discord.AuditLogAction.webhook_create, target_id=channel.id) or
-            await self.get_recent_audit_entry(guild, discord.AuditLogAction.webhook_update, target_id=channel.id) or
-            await self.get_recent_audit_entry(guild, discord.AuditLogAction.webhook_delete, target_id=channel.id)
+        entries = await asyncio.gather(
+            self.get_recent_audit_entry(guild, discord.AuditLogAction.webhook_create, target_id=channel.id),
+            self.get_recent_audit_entry(guild, discord.AuditLogAction.webhook_update, target_id=channel.id),
+            self.get_recent_audit_entry(guild, discord.AuditLogAction.webhook_delete, target_id=channel.id),
         )
+        entry = entries[0] or entries[1] or entries[2]
         action_name = "Modified"
         if entry:
             if entry.action == discord.AuditLogAction.webhook_create: action_name = "Created"

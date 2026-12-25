@@ -1886,6 +1886,10 @@ class Giveaways(commands.Cog):
         if not guild or not winner_ids:
             return []
 
+        try:
+            db.reload()
+        except Exception:
+            pass
         cfg = get_giveaway_config(guild.id)
         if not cfg.get("claim_enabled", True):
             return []
