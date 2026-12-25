@@ -266,7 +266,8 @@ class BirthdayRegisterView(discord.ui.View):
         await interaction.response.send_modal(BirthdayModal())
 
     @discord.ui.button(
-        label="🗑 Remove Birthday",
+        label="Remove Birthday",
+        emoji="🗑",
         style=discord.ButtonStyle.secondary,
         custom_id="friday_birthday_remove_btn"
     )

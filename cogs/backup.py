@@ -582,7 +582,7 @@ class BackupRestoreConfirmView(discord.ui.View):
         # If unauthorized channels exist, show button to purge them
         if self.audit_data.get("unauthorized_channels_count", 0) > 0:
             purge_btn = discord.ui.Button(
-                label=f"🧹 Restore & Purge {self.audit_data['unauthorized_channels_count']} Spam Channels",
+                label=f"Restore & Purge {self.audit_data['unauthorized_channels_count']} Spam Channels",
                 style=discord.ButtonStyle.primary,
                 emoji="🧹",
                 custom_id="btn_restore_purge"
@@ -606,7 +606,7 @@ class BackupRestoreConfirmView(discord.ui.View):
             return False
         return True
 
-    @discord.ui.button(label="🚨 Confirm Safe Restore", style=discord.ButtonStyle.danger, emoji="⚠️")
+    @discord.ui.button(label="Confirm Safe Restore", style=discord.ButtonStyle.danger, emoji="🚨")
     async def confirm_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self._run_restore(interaction, clean_unauthorized=False)
 

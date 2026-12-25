@@ -859,7 +859,7 @@ class TrialRunner:
                 f"### ⚖️ Judicial Analysis & Opinion\n"
                 f"{analysis}\n\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"### 🔨 Sentence & Remedial Order\n"
+                f"### <:fr_hammer_court:1585991656824373250> Sentence & Remedial Order\n"
                 f"{sentence}\n\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"📊 **Jury Vote Ratio:** 🔴 `{g_pct}% Guilty` vs 🟢 `{i_pct}% Innocent` ({tot} total votes)"
