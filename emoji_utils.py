@@ -215,3 +215,204 @@ def format_embed_description(desc: str, target_width: int = 50) -> str:
     return '\n'.join(formatted)
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Centralized Application Emoji Auto-Replacer (powered by data/app_emojis.json)
+# ─────────────────────────────────────────────────────────────────────────────
+import json
+import os
+
+_APP_EMOJIS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "app_emojis.json")
+_APP_EMOJI_CACHE = {
+    "mtime_ns": -1,
+    "unicode_to_tag": {},
+    "regex": None,
+    "hook_installed": False,
+}
+
+
+def _reload_app_emojis_if_needed():
+    """Loads (or hot-reloads on file change) data/app_emojis.json into a single compiled regex."""
+    try:
+        st = os.stat(_APP_EMOJIS_PATH)
+    except OSError:
+        return
+    if st.st_mtime_ns == _APP_EMOJI_CACHE["mtime_ns"]:
+        return
+    try:
+        with open(_APP_EMOJIS_PATH, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        emojis = raw.get("emojis", {}) or {}
+        unicode_map = raw.get("unicode_map", {}) or {}
+        keep_unicode = {str(x).replace("\ufe0f", "") for x in (raw.get("keep_unicode") or [])}
+
+        resolved = {}
+        for uni, name in unicode_map.items():
+            base = str(uni).replace("\ufe0f", "")
+            if not base or base in keep_unicode:
+                continue
+            tag = emojis.get(name)
+            if tag:
+                resolved[base] = tag
+
+        if resolved:
+            # Sort longest keys first so ZWJ / multi-codepoint emojis match before single-char parts
+            alts = []
+            for k in sorted(resolved.keys(), key=len, reverse=True):
+                alts.append(re.escape(k) + r"\ufe0f?")
+            # Skip already-formatted custom emojis and inline/fenced code blocks
+            pattern_str = r"(<a?:[a-zA-Z0-9_]+:\d+>|```[\s\S]*?```|`[^`\n]*`)|(" + "|".join(alts) + r")"
+            _APP_EMOJI_CACHE["regex"] = re.compile(pattern_str)
+        else:
+            _APP_EMOJI_CACHE["regex"] = None
+
+        _APP_EMOJI_CACHE["unicode_to_tag"] = resolved
+        _APP_EMOJI_CACHE["mtime_ns"] = st.st_mtime_ns
+    except Exception as e:
+        print(f"[AppEmojis] Failed loading {_APP_EMOJIS_PATH}: {e}")
+
+
+def apply_custom_emojis(text: str) -> str:
+    """Replaces mapped Unicode emojis in outgoing Discord text with Friday's Application Emojis."""
+    if not text or not isinstance(text, str):
+        return text
+    _reload_app_emojis_if_needed()
+    rx = _APP_EMOJI_CACHE["regex"]
+    mapping = _APP_EMOJI_CACHE["unicode_to_tag"]
+    if not rx or not mapping:
+        return text
+
+    def _repl(m):
+        if m.group(1) is not None:
+            return m.group(1)
+        key = m.group(2).replace("\ufe0f", "")
+        return mapping.get(key, m.group(0))
+
+    return rx.sub(_repl, text)
+
+
+def _convert_partial_emoji(emoji_obj):
+    """Converts a mapped Unicode emoji on a Button/SelectOption into a discord.PartialEmoji."""
+    if emoji_obj is None:
+        return None
+    _reload_app_emojis_if_needed()
+    mapping = _APP_EMOJI_CACHE["unicode_to_tag"]
+    if not mapping:
+        return emoji_obj
+    if isinstance(emoji_obj, discord.PartialEmoji):
+        if emoji_obj.id is not None:
+            return emoji_obj
+        raw_name = (emoji_obj.name or "").replace("\ufe0f", "")
+        tag = mapping.get(raw_name)
+    elif isinstance(emoji_obj, str):
+        tag = mapping.get(emoji_obj.replace("\ufe0f", ""))
+    else:
+        return emoji_obj
+    if not tag:
+        return emoji_obj
+    try:
+        return discord.PartialEmoji.from_str(tag)
+    except Exception:
+        return emoji_obj
+
+
+def transform_embed_emojis(embed):
+    """Replaces mapped Unicode emojis in renderable embed fields (never footer/author text)."""
+    if not isinstance(embed, discord.Embed):
+        return embed
+    try:
+        if embed.title:
+            embed.title = apply_custom_emojis(embed.title)
+        if embed.description:
+            embed.description = apply_custom_emojis(embed.description)
+        fields = getattr(embed, "_fields", None)
+        if fields:
+            for field in fields:
+                if field.get("name"):
+                    field["name"] = apply_custom_emojis(field["name"])
+                if field.get("value"):
+                    field["value"] = apply_custom_emojis(field["value"])
+    except Exception:
+        pass
+    return embed
+
+
+def transform_view_emojis(view):
+    """Converts mapped Unicode emojis on Button and SelectOption items inside a View."""
+    if not isinstance(view, discord.ui.View):
+        return view
+    try:
+        for item in view.children:
+            if isinstance(item, discord.ui.Button) and item.emoji is not None:
+                new_e = _convert_partial_emoji(item.emoji)
+                if new_e is not item.emoji:
+                    item.emoji = new_e
+            elif isinstance(item, discord.ui.Select) and getattr(item, "options", None):
+                for opt in item.options:
+                    if opt.emoji is not None:
+                        new_e = _convert_partial_emoji(opt.emoji)
+                        if new_e is not opt.emoji:
+                            opt.emoji = new_e
+    except Exception:
+        pass
+    return view
+
+
+def _transform_outgoing_payload(args, kwargs):
+    """Transforms content, embed, embeds, and view inside outgoing Discord send/edit calls."""
+    new_args = list(args)
+    if new_args and isinstance(new_args[0], str):
+        new_args[0] = apply_custom_emojis(new_args[0])
+    if "content" in kwargs and isinstance(kwargs["content"], str):
+        kwargs["content"] = apply_custom_emojis(kwargs["content"])
+    if "embed" in kwargs and kwargs["embed"] is not None:
+        transform_embed_emojis(kwargs["embed"])
+    if "embeds" in kwargs and kwargs["embeds"]:
+        for em in kwargs["embeds"]:
+            transform_embed_emojis(em)
+    if "view" in kwargs and kwargs["view"] is not None:
+        transform_view_emojis(kwargs["view"])
+    return tuple(new_args), kwargs
+
+
+def install_app_emoji_hook():
+    """
+    Installs a lightweight wrapper on Discord's send/edit methods so ALL cogs automatically
+    render Friday's uploaded Application Emojis without editing 28 separate cog files.
+    Skips footers, author names, button labels, code blocks, and console logs safely.
+    """
+    if _APP_EMOJI_CACHE["hook_installed"]:
+        return
+    _reload_app_emojis_if_needed()
+
+    def _wrap_async(cls, method_name: str, has_content_arg: bool = True):
+        orig = getattr(cls, method_name, None)
+        if orig is None or getattr(orig, "_friday_emoji_wrapped", False):
+            return
+
+        async def _wrapped(self, *args, **kwargs):
+            try:
+                if has_content_arg:
+                    args, kwargs = _transform_outgoing_payload(args, kwargs)
+                else:
+                    _, kwargs = _transform_outgoing_payload((), kwargs)
+            except Exception:
+                pass
+            return await orig(self, *args, **kwargs)
+
+        _wrapped._friday_emoji_wrapped = True
+        setattr(cls, method_name, _wrapped)
+
+    _wrap_async(discord.abc.Messageable, "send", has_content_arg=True)
+    _wrap_async(discord.Message, "reply", has_content_arg=True)
+    _wrap_async(discord.Message, "edit", has_content_arg=False)
+    _wrap_async(discord.InteractionResponse, "send_message", has_content_arg=True)
+    _wrap_async(discord.InteractionResponse, "edit_message", has_content_arg=False)
+    _wrap_async(discord.Interaction, "edit_original_response", has_content_arg=False)
+    _wrap_async(discord.Webhook, "send", has_content_arg=True)
+    _wrap_async(discord.Webhook, "edit_message", has_content_arg=False)
+
+    _APP_EMOJI_CACHE["hook_installed"] = True
+    print(f"[AppEmojis] Auto-replacer active with {len(_APP_EMOJI_CACHE['unicode_to_tag'])} mapped emojis.")
+
+
+

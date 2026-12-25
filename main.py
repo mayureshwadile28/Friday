@@ -60,6 +60,11 @@ load_dotenv()
 TOKEN = os.getenv('DISCORD_TOKEN')
 
 from database import db
+from emoji_utils import install_app_emoji_hook
+
+# Automatically swap mapped Unicode emojis in outgoing Discord messages/embeds/buttons
+# for Friday's uploaded Application Emojis (configured in data/app_emojis.json).
+install_app_emoji_hook()
 
 def get_prefix(bot_instance, message: discord.Message):
     """
