@@ -4095,7 +4095,7 @@ class Music(commands.Cog):
 
     @commands.Cog.listener("on_message")
     async def on_music_prefix_message(self, message: discord.Message):
-        """Handle customizable music prefix commands (compulsory `p`, e.g. `.p <song>`)."""
+        """Handle customizable music prefix commands (e.g. `.p <song>`, `.join`, `!join`)."""
         if message.author.bot or not message.guild or not message.content:
             return
 
@@ -4104,12 +4104,18 @@ class Music(commands.Cog):
         if wl.get("commands", {}).get("music", True) is False:
             return
 
-        music_prefix = self.get_music_prefix(message.guild.id)
         raw = message.content.strip()
-        if not raw.startswith(music_prefix):
+        music_prefix = self.get_music_prefix(message.guild.id)
+        main_prefix = getattr(db, "custom_prefixes", {}).get(gid, "!")
+        candidates = []
+        for p in (music_prefix, main_prefix):
+            if isinstance(p, str) and p.strip() and p.strip() not in candidates:
+                candidates.append(p.strip())
+        matched_prefix = next((p for p in sorted(candidates, key=len, reverse=True) if raw.startswith(p)), None)
+        if not matched_prefix:
             return
 
-        rest = raw[len(music_prefix):].lstrip()
+        rest = raw[len(matched_prefix):].lstrip()
         if not rest:
             return
 
@@ -4145,12 +4151,22 @@ class Music(commands.Cog):
             return
 
         if cmd_name == "join":
+            if not getattr(message.author, "voice", None) or not message.author.voice.channel:
+                msg = self.get_resp(message.guild.id, "music_not_in_vc", "You must be connected to a voice channel first.")
+                await _send_prefix(embed=make_box_embed(title="VOICE CHANNEL REQUIRED", description=msg, status="warning"))
+                return
+            channel = message.author.voice.channel
+            cur_vc = message.guild.voice_client
+            already_in_same = bool(cur_vc and cur_vc.is_connected() and cur_vc.channel and cur_vc.channel.id == channel.id)
             vc, warn = await self._ensure_vc_for_member(message.guild, message.author)
             if not vc:
                 is_busy = bool(warn and "already connected" in warn.lower())
-                await _send_prefix(embed=make_box_embed(title="VOICE CHANNEL BUSY" if is_busy else "CONNECTION FAILED", description=warn or "Could not connect.", status="warning" if is_busy else "danger"))
+                await _send_prefix(embed=make_box_embed(title="VOICE CHANNEL BUSY" if is_busy else "CONNECTION FAILED", description=warn or "Could not connect to voice channel.", status="warning" if is_busy else "danger"))
             else:
-                msg = self.get_resp(message.guild.id, "music_connected", "Connected to **{channel}**. Ready to stream high-fidelity audio.", channel=vc.channel.name)
+                if already_in_same:
+                    msg = self.get_resp(message.guild.id, "music_already_connected", "Already connected to **{channel}**.", channel=channel.name)
+                else:
+                    msg = self.get_resp(message.guild.id, "music_connected", "Connected to **{channel}**. Ready to stream high-fidelity audio.", channel=channel.name)
                 if warn:
                     msg = f"{msg}\n\n{warn}"
                 await _send_prefix(embed=make_box_embed(title="VOICE CONNECTED", description=msg, status="success"))
@@ -4218,29 +4234,6 @@ class Music(commands.Cog):
                 await _send_prefix(embed=make_box_embed(title="PLAYBACK RESUMED", description="Music playback resumed.", status="success"))
             else:
                 await _send_prefix(embed=make_box_embed(title="PLAYBACK", description="Music is not currently paused.", status="warning"))
-        elif cmd_name == "join":
-            if not message.author.voice or not message.author.voice.channel:
-                msg = self.get_resp(message.guild.id, "music_not_in_vc", "You must be connected to a voice channel first.")
-                await _send_prefix(embed=make_box_embed(title="VOICE CHANNEL REQUIRED", description=msg, status="warning"))
-                return
-            channel = message.author.voice.channel
-            already_in_same = bool(vc and vc.is_connected() and vc.channel and vc.channel.id == channel.id)
-            vc, warn = await self._ensure_vc_for_member(message.guild, message.author)
-            if not vc:
-                is_busy = bool(warn and "already connected" in warn.lower())
-                await _send_prefix(embed=make_box_embed(
-                    title="VOICE CHANNEL BUSY" if is_busy else "CONNECTION FAILED",
-                    description=warn or "Could not connect to voice channel.",
-                    status="warning" if is_busy else "danger"
-                ))
-                return
-            if already_in_same:
-                msg = self.get_resp(message.guild.id, "music_already_connected", "Already connected to **{channel}**.", channel=channel.name)
-            else:
-                msg = self.get_resp(message.guild.id, "music_connected", "Connected to **{channel}**. Ready to stream high-fidelity audio.", channel=channel.name)
-            if warn:
-                msg = f"{msg}\n\n{warn}"
-            await _send_prefix(embed=make_box_embed(title="VOICE CONNECTED", description=msg, status="success"))
         elif cmd_name in ("leave", "dc"):
             self._next_play_token(state)
             state["_stopping"] = True
