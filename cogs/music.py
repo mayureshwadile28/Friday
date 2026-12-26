@@ -2789,7 +2789,7 @@ class Music(commands.Cog):
         except Exception:
             return []
 
-    async def extract_audio_info(self, query: str, title_hint: Optional[str] = None):
+    async def extract_audio_info(self, query: str, title_hint: Optional[str] = None, required_artist: Optional[str] = None):
         """Extract high-fidelity stream URL prioritizing original studio tracks with fast source routing."""
         cache_key = (query or "").strip().lower()
         now = time.time()
@@ -2880,6 +2880,10 @@ class Music(commands.Cog):
                                 continue
                             matched_words = [w for w in q_words if w in full_text]
                             if not matched_words:
+                                continue
+                            # Reject wrong-singer remakes/covers when query includes extra words (e.g. singer name):
+                            # e.g. "Dil Diyan Gallan Atif Aslam" must not accept B-Praak (only 3/5 words matched).
+                            if len(q_words) >= 4 and (len(matched_words) / len(q_words)) < 0.85:
                                 continue
 
                             score = len(matched_words) * 20
@@ -3199,12 +3203,15 @@ class Music(commands.Cog):
                         continue
                 return None
 
+            eff_required_artist = (required_artist or "").strip() or None
             search_title = query
             is_spotify = is_url and any(s in query.lower() for s in ("spotify.com", "spotify.link", "spoti.fi"))
             if is_spotify:
                 sp_data = resolve_spotify_url(query)
                 if sp_data and sp_data.get("search_query"):
                     search_title = sp_data["search_query"]
+                    if not eff_required_artist and sp_data.get("artist"):
+                        eff_required_artist = sp_data["artist"]
                     print(f"[Music] Spotify resolved metadata: '{search_title}'")
                 else:
                     try:
@@ -3236,7 +3243,7 @@ class Music(commands.Cog):
             saavn_checked = False
             if prelim_is_indian:
                 saavn_checked = True
-                saavn_fast = _extract_saavn(prelim_text)
+                saavn_fast = _extract_saavn(prelim_text, required_artist=eff_required_artist)
                 if saavn_fast:
                     print(f"[Music] Fast-resolved via JioSaavn: {saavn_fast.get('title')}")
                     return saavn_fast
@@ -3889,7 +3896,7 @@ class Music(commands.Cog):
                 # Lazily resolve saved playlist / deferred webpage URLs into live audio stream URLs
                 if not next_song.url or next_song.url == next_song.webpage_url:
                     target_query = next_song.webpage_url or next_song.title
-                    info = await self.extract_audio_info(target_query)
+                    info = await self.extract_audio_info(target_query, required_artist=getattr(next_song, "uploader", None) or None)
                     if info and info.get("url"):
                         next_song.url = info["url"]
                         if info.get("webpage_url"):
