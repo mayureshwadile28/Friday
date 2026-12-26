@@ -37503,6 +37503,14 @@ async function saveLimits() {
 
 
 
+            newline_limit: parseInt(document.getElementById('secSpamNewlineLimit')?.value || 4),
+
+
+
+
+
+
+
             action: document.getElementById('secSpamAction')?.value || 'timeout',
 
 
@@ -38496,6 +38504,15 @@ async function loadAntinukeSettings() {
 
 
             if (spamRate) spamRate.value = spam.rate_limit || 5;
+
+
+
+
+
+
+
+            const spamNewline = document.getElementById('secSpamNewlineLimit');
+            if (spamNewline) spamNewline.value = spam.newline_limit || 4;
 
 
 

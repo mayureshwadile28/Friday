@@ -66,6 +66,7 @@ DEFAULT_SECURITY_CONFIG = {
         "rate_limit": 5,
         "time_window": 4,
         "duplicate_limit": 3,
+        "newline_limit": 4,
         "action": "timeout"
     }
 }
@@ -1574,11 +1575,17 @@ class Security(commands.Cog):
         if is_immune or self.is_whitelisted(guild, author, feature="antispam"):
             return
 
-        # 4. Anti-Mention Limit
+        # 4. Anti-Mention Limit (count BOTH unique mentions AND repeated raw <@id> / <@&id> tags!
+        # Previously, discord.py deduplicated message.mentions so pinging @user 15x counted as 1.)
         mention_rule = cfg.get("limits", {}).get("mention", {})
         if mention_rule.get("enabled", True):
-            total_mentions = len(message.mentions) + len(message.role_mentions)
-            mention_limit = mention_rule.get("limit", 5)
+            raw_content = message.content or ""
+            raw_user_mentions = re.findall(r'<@!?\d+>', raw_content)
+            raw_role_mentions = re.findall(r'<@&\d+>', raw_content)
+            unique_mentions = len(message.mentions) + len(message.role_mentions)
+            raw_mentions = len(raw_user_mentions) + len(raw_role_mentions)
+            total_mentions = max(unique_mentions, raw_mentions)
+            mention_limit = int(mention_rule.get("limit", 5) or 5)
             if total_mentions >= mention_limit:
                 if self.is_whitelisted(guild, author, feature="mention"):
                     return
@@ -1588,10 +1595,10 @@ class Security(commands.Cog):
                     pass
                 punishment = mention_rule.get("punishment", "timeout")
                 tm = mention_rule.get("timeout_mins", 10)
-                await self.execute_punishment(guild, author, punishment, f"Anti-Mention: Exceeded mass mention limit ({total_mentions} mentions).", log_channel="audit-antispam", timeout_mins=tm, feature="mention")
+                await self.execute_punishment(guild, author, punishment, f"Anti-Mention: Exceeded mass mention limit ({total_mentions} mentions in one message).", log_channel="audit-antispam", timeout_mins=tm, feature="mention")
                 return
 
-        # 5. Anti-Spam Rate Flood & Duplicates
+        # 5. Anti-Spam Rate Flood, Duplicate Flood & Anti-Paragraph (Shift+Enter vertical wall)
         antispam = cfg.get("antispam", {})
         if antispam.get("enabled", True):
             now = time.time()
@@ -1599,8 +1606,39 @@ class Security(commands.Cog):
             window = antispam.get("time_window", 4)
             rate_limit = antispam.get("rate_limit", 5)
             dup_limit = antispam.get("duplicate_limit", 3)
+            newline_limit = max(2, int(antispam.get("newline_limit", 4) or 4))
             action = antispam.get("action", "timeout")
             tm = antispam.get("timeout_mins", 2)
+
+            # 5a. Anti-Paragraph / Newline Flood (catches Shift+Enter walls like 4+ short/repeated lines in 1 msg)
+            raw_lines = [ln.strip() for ln in (message.content or "").splitlines() if ln.strip()]
+            if len(raw_lines) >= newline_limit:
+                short_lines = [ln for ln in raw_lines if len(ln.split()) <= 4]
+                line_counts = {}
+                for ln in raw_lines:
+                    low = ln.lower()
+                    line_counts[low] = line_counts.get(low, 0) + 1
+                max_repeat = max(line_counts.values(), default=1)
+                if len(short_lines) >= newline_limit or len(raw_lines) >= (newline_limit * 2) or max_repeat >= 3:
+                    try:
+                        await message.delete()
+                    except Exception:
+                        pass
+                    try:
+                        resp_para = db.custom_responses.get(gid, {}).get("security_spam_warn", "⚠️ {member}, please don't spam vertical lines / paragraphs!")
+                        warn_msg = await message.channel.send(resp_para.replace("{member}", author.mention))
+                        await warn_msg.delete(delay=5)
+                    except Exception:
+                        pass
+                    await self.execute_punishment(
+                        guild,
+                        author,
+                        action,
+                        f"Anti-Spam: Paragraph/newline flood ({len(raw_lines)} lines, {len(short_lines)} short lines, max repeat {max_repeat}x).",
+                        log_channel="audit-antispam",
+                        timeout_mins=tm
+                    )
+                    return
 
             if gid not in self.message_tracker:
                 self.message_tracker[gid] = {}
@@ -1820,8 +1858,13 @@ class Security(commands.Cog):
 
         # Ghost Ping Detection (when Anti-Nuke/Security active)
         if db.antinuke_active.get(gid, True) and cfg.get("detect", {}).get("ghost_ping", {}).get("enabled", True):
-            if (message.mentions or message.role_mentions) and not self.is_whitelisted(guild, message.author):
-                mentions_str = ", ".join([m.mention for m in message.mentions] + [r.mention for r in message.role_mentions])
+            raw_del = message.content or ""
+            raw_has_ping = bool(re.search(r'<@!?&?\d+>', raw_del))
+            if (message.mentions or message.role_mentions or raw_has_ping) and not self.is_whitelisted(guild, message.author):
+                mention_tokens = [m.mention for m in message.mentions] + [r.mention for r in message.role_mentions]
+                if not mention_tokens:
+                    mention_tokens = list(dict.fromkeys(re.findall(r'<@!?&?\d+>', raw_del)))
+                mentions_str = ", ".join(mention_tokens)
                 embed = discord.Embed(
                     title="👻 Ghost Ping Detected",
                     description=f"**Author:** {message.author.mention}\n**Channel:** {message.channel.mention}\n**Pings Mentioned:** {mentions_str}\n**Original Content:** `{message.content[:250]}`",
