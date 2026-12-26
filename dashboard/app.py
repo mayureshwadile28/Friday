@@ -2131,6 +2131,45 @@ def set_announcements_channel(gid):
     db.save_data()
     return jsonify({"success": True, "channel_id": str(channel_id) if channel_id else None})
 
+ANNOUNCEMENT_UPLOADS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "uploads", "announcements")
+ALLOWED_ANNOUNCEMENT_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+MAX_ANNOUNCEMENT_UPLOAD_BYTES = 8 * 1024 * 1024  # 8 MB Discord safe limit
+
+
+@app.route('/api/guild/<gid>/announcements/upload-media', methods=['POST'])
+def upload_announcement_media(gid):
+    try:
+        os.makedirs(ANNOUNCEMENT_UPLOADS_DIR, exist_ok=True)
+        file = flask_request.files.get('file')
+        if not file or not file.filename:
+            return jsonify({"success": False, "error": "No image or GIF file selected."}), 400
+        orig_name = os.path.basename(file.filename)
+        ext = os.path.splitext(orig_name)[1].lower()
+        if ext not in ALLOWED_ANNOUNCEMENT_EXTS:
+            return jsonify({"success": False, "error": "Unsupported file type. Use PNG, JPG, GIF, or WebP."}), 400
+
+        file.stream.seek(0, os.SEEK_END)
+        size = file.stream.tell()
+        file.stream.seek(0)
+        if size <= 0:
+            return jsonify({"success": False, "error": "Uploaded file is empty."}), 400
+        if size > MAX_ANNOUNCEMENT_UPLOAD_BYTES:
+            return jsonify({"success": False, "error": "File is too large (max 8 MB for Discord attachments)."}), 400
+
+        safe_local = f"ann_{gid}_{uuid.uuid4().hex[:10]}{ext}"
+        save_path = os.path.join(ANNOUNCEMENT_UPLOADS_DIR, safe_local)
+        file.save(save_path)
+        return jsonify({
+            "success": True,
+            "url": f"/static/uploads/announcements/{safe_local}",
+            "local_file": safe_local,
+            "filename": orig_name,
+            "size": size,
+        })
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
 @app.route('/api/guild/<gid>/announcements/send', methods=['POST'])
 def broadcast_announcement(gid):
     if not bot_instance:
@@ -2150,9 +2189,16 @@ def broadcast_announcement(gid):
     avatar_mode = str(data.get("avatar_mode") or ("friday" if show_thumbnail else "none")).lower()
     footer_text = data.get("footer", "").strip()
     ann_format = data.get("format", "embed").strip().lower()
+    media_url = str(data.get("media_url") or "").strip()
+    media_local_file = os.path.basename(str(data.get("media_local_file") or "").strip())
+    media_filename = str(data.get("media_filename") or media_local_file or "attachment.png").strip()
+    safe_media_filename = "".join(c for c in os.path.basename(media_filename) if c.isalnum() or c in "._-") or "attachment.png"
 
-    if not content and not title:
-        return jsonify({"success": False, "error": "Announcement content or title is required."})
+    if media_url and not media_url.startswith(("http://", "https://", "/static/uploads/announcements/")):
+        return jsonify({"success": False, "error": "Image/GIF URL must start with http:// or https://."}), 400
+
+    if not content and not title and not media_url and not media_local_file:
+        return jsonify({"success": False, "error": "Announcement content, title, or an image/GIF is required."})
 
     try:
         color_int = int(color_hex.lstrip('#'), 16)
@@ -2211,6 +2257,9 @@ def broadcast_announcement(gid):
             "footer": footer_text,
             "format": ann_format,
             "format_mode": ann_format,
+            "media_url": media_url,
+            "media_local_file": media_local_file,
+            "media_filename": safe_media_filename if (media_local_file or media_url) else "",
             "scheduled_ts": sched_utc.timestamp(),
             "scheduled_iso": sched_utc.isoformat(),
             "created_at": now_utc.isoformat(),
@@ -2247,6 +2296,20 @@ def broadcast_announcement(gid):
         processed_title = replace_plain_emojis(title, bot_instance, guild_id=gid)
         processed_content = replace_plain_emojis(content, bot_instance, guild_id=gid)
 
+        # Resolve optional image/GIF attachment (local uploaded file or external URL)
+        send_file_obj = None
+        embed_image_url = None
+        normal_append_url = None
+        if media_local_file:
+            local_path = os.path.join(ANNOUNCEMENT_UPLOADS_DIR, media_local_file)
+            if not os.path.isfile(local_path):
+                raise Exception("Uploaded image/GIF file was not found on server. Please upload it again.")
+            send_file_obj = discord.File(local_path, filename=safe_media_filename)
+            embed_image_url = f"attachment://{safe_media_filename}"
+        elif media_url.startswith(("http://", "https://")):
+            embed_image_url = media_url
+            normal_append_url = media_url
+
         if ann_format == "normal":
             # Normal clean chat text format (no embed box)
             msg_parts = []
@@ -2256,12 +2319,17 @@ def broadcast_announcement(gid):
                 msg_parts.append(f"# {processed_title}")
             if processed_content:
                 msg_parts.append(processed_content)
+            if normal_append_url:
+                msg_parts.append(normal_append_url)
 
             full_msg = "\n\n".join(msg_parts)
-            msg = await channel.send(
-                content=full_msg,
-                allowed_mentions=discord.AllowedMentions(everyone=True, roles=True, users=True)
-            )
+            send_kwargs = {
+                "content": full_msg if full_msg else None,
+                "allowed_mentions": discord.AllowedMentions(everyone=True, roles=True, users=True),
+            }
+            if send_file_obj is not None:
+                send_kwargs["file"] = send_file_obj
+            msg = await channel.send(**send_kwargs)
             return channel.name, msg.jump_url
         else:
             # Rich Embed Box format
@@ -2284,14 +2352,20 @@ def broadcast_announcement(gid):
             if chosen_avatar_url:
                 embed.set_thumbnail(url=chosen_avatar_url)
 
+            if embed_image_url:
+                embed.set_image(url=embed_image_url)
+
             if footer_text:
                 embed.set_footer(text=footer_text, icon_url=chosen_avatar_url)
 
-            msg = await channel.send(
-                content=mention_str if mention_str else None,
-                embed=embed,
-                allowed_mentions=discord.AllowedMentions(everyone=True, roles=True, users=True)
-            )
+            send_kwargs = {
+                "content": mention_str if mention_str else None,
+                "embed": embed,
+                "allowed_mentions": discord.AllowedMentions(everyone=True, roles=True, users=True),
+            }
+            if send_file_obj is not None:
+                send_kwargs["file"] = send_file_obj
+            msg = await channel.send(**send_kwargs)
             return channel.name, msg.jump_url
 
     try:

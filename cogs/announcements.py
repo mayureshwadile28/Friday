@@ -3,6 +3,7 @@ from discord.ext import commands, tasks
 from discord import app_commands
 import re
 import io
+import os
 import datetime
 import pytz
 import uuid
@@ -757,7 +758,7 @@ class Announcements(commands.Cog):
         formatted_content = format_announcement_broadcast_text(content, guild, self.bot, force_everyone=force_everyone)
         processed_title = replace_plain_emojis(item.get("title", ""), self.bot, guild=guild) if item.get("title") else ""
 
-        # Download attachments if any
+        # Download external scheduled attachments if any
         files = []
         for att in item.get("attachments", []):
             try:
@@ -771,6 +772,24 @@ class Announcements(commands.Cog):
                                 files.append(discord.File(io.BytesIO(data), filename=filename))
             except Exception as e:
                 print(f"[Scheduled Attachment Fetch Error] {e}")
+
+        # Handle dashboard announcement media (uploaded local image/GIF or external URL)
+        media_url = str(item.get("media_url") or "").strip()
+        media_local_file = os.path.basename(str(item.get("media_local_file") or "").strip())
+        media_filename = str(item.get("media_filename") or media_local_file or "attachment.png").strip()
+        safe_media_filename = "".join(c for c in os.path.basename(media_filename) if c.isalnum() or c in "._-") or "attachment.png"
+        embed_image_url = None
+        normal_append_url = None
+
+        if media_local_file:
+            base_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "dashboard", "static", "uploads", "announcements")
+            local_path = os.path.join(base_dir, media_local_file)
+            if os.path.isfile(local_path):
+                files.append(discord.File(local_path, filename=safe_media_filename))
+                embed_image_url = f"attachment://{safe_media_filename}"
+        elif media_url.startswith(("http://", "https://")):
+            embed_image_url = media_url
+            normal_append_url = media_url
 
         format_mode = str(item.get("format_mode") or item.get("format") or "embed").strip().lower()
         author_name = item.get("author_name", "Staff")
@@ -809,6 +828,9 @@ class Announcements(commands.Cog):
             if chosen_avatar_url:
                 embed.set_thumbnail(url=chosen_avatar_url)
 
+            if embed_image_url:
+                embed.set_image(url=embed_image_url)
+
             footer_text = item.get("footer")
             if not footer_text:
                 footer_text = f"Official Server Announcement • Scheduled by {author_name}"
@@ -828,6 +850,8 @@ class Announcements(commands.Cog):
                 msg_parts.append(f"# {processed_title}")
             if formatted_content:
                 msg_parts.append(formatted_content)
+            if normal_append_url:
+                msg_parts.append(normal_append_url)
 
             full_msg = "\n\n".join(msg_parts) if msg_parts else formatted_content
             await channel.send(

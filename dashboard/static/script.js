@@ -8854,6 +8854,78 @@ function setupEventListeners() {
 
     }
 
+    // ── Announcement Image / GIF Attachment (URL or Local File Upload) ──
+    const annMediaUrlInput = document.getElementById('annMediaUrlInput');
+    const annMediaFileInput = document.getElementById('annMediaFileInput');
+    const annMediaUploadBtn = document.getElementById('annMediaUploadBtn');
+    const annMediaClearBtn = document.getElementById('annMediaClearBtn');
+
+    if (annMediaUrlInput) {
+        annMediaUrlInput.addEventListener('input', () => {
+            const val = annMediaUrlInput.value.trim();
+            window.currentAnnMediaUrl = val;
+            window.currentAnnMediaLocalFile = '';
+            window.currentAnnMediaFilename = '';
+            updateAnnMediaUI();
+            updateAnnPreview();
+        });
+    }
+
+    if (annMediaUploadBtn && annMediaFileInput) {
+        annMediaUploadBtn.addEventListener('click', () => annMediaFileInput.click());
+        annMediaFileInput.addEventListener('change', async () => {
+            const file = annMediaFileInput.files && annMediaFileInput.files[0];
+            if (!file) return;
+            if (!currentGuildId) {
+                showToast('⚠️ Select a server first before uploading an image or GIF.');
+                annMediaFileInput.value = '';
+                return;
+            }
+            if (file.size > 8 * 1024 * 1024) {
+                showToast('⚠️ File is too large (max 8 MB for Discord attachments).');
+                annMediaFileInput.value = '';
+                return;
+            }
+            const origText = annMediaUploadBtn.textContent;
+            annMediaUploadBtn.disabled = true;
+            annMediaUploadBtn.textContent = 'Uploading...';
+            try {
+                const fd = new FormData();
+                fd.append('file', file);
+                const resp = await fetch('/api/guild/' + currentGuildId + '/announcements/upload-media', {
+                    method: 'POST',
+                    body: fd
+                });
+                const data = await resp.json();
+                if (data.success) {
+                    window.currentAnnMediaUrl = data.url || '';
+                    window.currentAnnMediaLocalFile = data.local_file || '';
+                    window.currentAnnMediaFilename = data.filename || file.name;
+                    if (annMediaUrlInput) annMediaUrlInput.value = '';
+                    updateAnnMediaUI();
+                    updateAnnPreview();
+                    showToast('✅ Attached ' + window.currentAnnMediaFilename);
+                } else {
+                    showToast('❌ Upload failed: ' + (data.error || 'Unknown error'));
+                }
+            } catch (err) {
+                console.error('Announcement media upload error:', err);
+                showToast('❌ Network error uploading image/GIF.');
+            } finally {
+                annMediaUploadBtn.disabled = false;
+                annMediaUploadBtn.textContent = origText;
+                annMediaFileInput.value = '';
+            }
+        });
+    }
+
+    if (annMediaClearBtn) {
+        annMediaClearBtn.addEventListener('click', () => {
+            clearAnnMedia();
+            updateAnnPreview();
+        });
+    }
+
 
 
 
@@ -28093,6 +28165,42 @@ window.insertAnnVar = function (text) {
 
 
 
+function updateAnnMediaUI() {
+    const statusWrap = document.getElementById('annMediaStatus');
+    const thumbEl = document.getElementById('annMediaThumbPreview');
+    const textEl = document.getElementById('annMediaStatusText');
+    const clearBtn = document.getElementById('annMediaClearBtn');
+    const url = (window.currentAnnMediaUrl || '').trim();
+    const localFile = (window.currentAnnMediaLocalFile || '').trim();
+    const fname = (window.currentAnnMediaFilename || '').trim();
+    const hasValidPreview = url && (url.startsWith('http://') || url.startsWith('https://') || url.startsWith('/static/uploads/announcements/'));
+
+    if (statusWrap && clearBtn) {
+        if (hasValidPreview) {
+            statusWrap.style.display = 'flex';
+            clearBtn.style.display = 'inline-flex';
+            if (thumbEl) thumbEl.src = url;
+            if (textEl) textEl.textContent = localFile ? (`Uploaded file: ${fname || localFile}`) : (`Linked media: ${url}`);
+        } else {
+            statusWrap.style.display = 'none';
+            clearBtn.style.display = 'none';
+            if (thumbEl) thumbEl.src = '';
+            if (textEl) textEl.textContent = '';
+        }
+    }
+}
+
+function clearAnnMedia() {
+    window.currentAnnMediaUrl = '';
+    window.currentAnnMediaLocalFile = '';
+    window.currentAnnMediaFilename = '';
+    const urlIn = document.getElementById('annMediaUrlInput');
+    if (urlIn) urlIn.value = '';
+    const fileIn = document.getElementById('annMediaFileInput');
+    if (fileIn) fileIn.value = '';
+    updateAnnMediaUI();
+}
+
 function updateAnnPreview() {
 
 
@@ -28724,13 +28832,30 @@ function updateAnnPreview() {
                 simFooterIcon.style.display = 'none';
             }
         }
+    }
 
-
-
-
-
-
-
+    // Update Attached Image / GIF Preview for BOTH Normal & Embed modes
+    const mediaPreviewUrl = (window.currentAnnMediaUrl || '').trim();
+    const hasMedia = mediaPreviewUrl && (mediaPreviewUrl.startsWith('http://') || mediaPreviewUrl.startsWith('https://') || mediaPreviewUrl.startsWith('/static/uploads/announcements/'));
+    const simNormalMediaWrap = document.getElementById('annSimNormalMediaWrap');
+    const simNormalMediaImg = document.getElementById('annSimNormalMediaImg');
+    const simEmbedMediaWrap = document.getElementById('annSimEmbedMediaWrap');
+    const simEmbedMediaImg = document.getElementById('annSimEmbedMediaImg');
+    if (simNormalMediaWrap && simNormalMediaImg) {
+        if (hasMedia && currentAnnFormat === 'normal') {
+            simNormalMediaWrap.style.display = 'block';
+            simNormalMediaImg.src = mediaPreviewUrl;
+        } else {
+            simNormalMediaWrap.style.display = 'none';
+        }
+    }
+    if (simEmbedMediaWrap && simEmbedMediaImg) {
+        if (hasMedia && currentAnnFormat !== 'normal') {
+            simEmbedMediaWrap.style.display = 'block';
+            simEmbedMediaImg.src = mediaPreviewUrl;
+        } else {
+            simEmbedMediaWrap.style.display = 'none';
+        }
     }
 
 
@@ -28899,15 +29024,8 @@ async function broadcastAnnouncement() {
 
 
 
-    if (!title && !content) {
-
-
-
-
-
-
-
-        return showToast('⚠️ Enter a title or announcement message body!');
+    if (!title && !content && !(window.currentAnnMediaUrl || window.currentAnnMediaLocalFile)) {
+        return showToast('⚠️ Enter a title, message body, or attach an image/GIF!');
     }
 
     const scheduleToggle = document.getElementById('annScheduleToggle');
@@ -28946,7 +29064,10 @@ async function broadcastAnnouncement() {
             color: currentAnnColor,
             show_thumbnail: currentAnnAvatarMode !== 'none',
             avatar_mode: currentAnnAvatarMode,
-            footer: currentAnnFooterText
+            footer: currentAnnFooterText,
+            media_url: (window.currentAnnMediaUrl || '').trim(),
+            media_local_file: (window.currentAnnMediaLocalFile || '').trim(),
+            media_filename: (window.currentAnnMediaFilename || '').trim()
         };
         if (isScheduled && scheduledTimeVal) {
             payload.scheduled_time = scheduledTimeVal;
@@ -28974,6 +29095,7 @@ async function broadcastAnnouncement() {
                 if (tInput) tInput.value = '';
                 const cInput = document.getElementById('annContentInput');
                 if (cInput) cInput.value = '';
+                clearAnnMedia();
                 if (typeof updateAnnPreview === 'function') {
                     updateAnnPreview();
                 }
