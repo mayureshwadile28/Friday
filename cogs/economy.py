@@ -10,6 +10,7 @@ import json
 import asyncio
 import io
 import math
+import re
 from typing import Optional, Dict, Any, List, Tuple
 from contextlib import contextmanager
 from PIL import Image, ImageDraw, ImageFilter, ImageEnhance, ImageStat
@@ -3087,10 +3088,14 @@ class Economy(commands.Cog):
         flipped = secrets.choice(("heads", "tails"))
         won = (flipped == choice_val)
 
-        # Resolve server's configured coin emoji (supports custom server emojis + animated GIF emojis)
+        # Resolve server's configured coin emoji (supports custom server emojis, animated GIFs & App Emojis).
+        # If stored as plain :name: and unavailable/boost-locked on the server (e.g. :StarDust:), fall back to 🪙
+        # rather than leaking raw :name: text in chat.
         from emoji_utils import replace_plain_emojis
         raw_cur_emoji = str(cfg.get("currency_emoji") or "🪙").strip() or "🪙"
         cur_emoji = replace_plain_emojis(raw_cur_emoji, self.bot, guild_id=gid) if hasattr(self, "bot") else raw_cur_emoji
+        if re.fullmatch(r':[a-zA-Z0-9_]+:', cur_emoji):
+            cur_emoji = "🪙"
 
         if won:
             payout = int(bet * mult)

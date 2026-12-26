@@ -3019,7 +3019,7 @@ class Music(commands.Cog):
                     q_words = re.findall(r'\w+', q_lower)
 
                 scored_yt = []
-                for entry in entries:
+                for rank_idx, entry in enumerate(entries):
                     if not entry or not entry.get('id'):
                         continue
                     raw_t = entry.get('title') or ''
@@ -3035,21 +3035,31 @@ class Music(commands.Cog):
                     channel = (entry.get('channel') or entry.get('uploader') or '').lower()
                     if not self.matches_core_query(t, f"{t} {channel}", q_words):
                         continue
-                    score = sum(25 for w in q_words if w in t)
-                    score += sum(15 for w in q_words if w in channel)
 
-                    # Prioritize highest view_count / trending releases
+                    # Relevance first: exact phrase & title-word coverage + YouTube's native ranking order
+                    clean_q_text = " ".join(q_words)
+                    title_word_hits = sum(1 for w in q_words if w in t)
+                    score = title_word_hits * 30
+                    score += sum(15 for w in q_words if w in channel)
+                    if clean_q_text and clean_q_text in t:
+                        score += 75
+                    if q_words and title_word_hits == len(q_words):
+                        score += 60
+                    # Gentle preference for YouTube's top-ranked hits (#0=+40 .. #7=+5)
+                    score += max(0, 40 - (rank_idx * 5))
+
+                    # Cap popularity bonus as a tie-breaker so viral unrelated songs can't override exact matches
                     views = 0
                     try:
                         views = int(entry.get('view_count') or 0)
                     except Exception:
                         views = 0
                     if views > 0:
-                        score += min(110, int(math.log10(views) * 12))
+                        score += min(24, int(math.log10(views) * 3))
 
-                    for good in ['official', 'vevo', 'topic', 'audio', 'video', 'coke studio', 't-series', 'sony', 'zee', 'yrf', 'tips']:
-                        if good in t or good in channel:
-                            score += 22
+                    # Award official/label bonus ONCE (never stack +22 five times on one wrong track)
+                    if any(good in t or good in channel for good in ('official', 'vevo', 'topic', 'audio', 'video', 'coke studio', 't-series', 'sony', 'zee', 'yrf', 'tips')):
+                        score += 22
                     score += self.score_variant_adjustment(f"{t} {channel}", q_lower)
                     scored_yt.append((score, entry))
 
@@ -3783,12 +3793,23 @@ class Music(commands.Cog):
                     return
 
                 vol = state.get("volume", 1.0)
-                source = self._create_audio_source(guild_id, next_song)
+                f_key = state.get("filter", "studio")
+                # Pre-buffer packet #1 BEFORE vc.play() so AudioPlayer's wall-clock timer doesn't
+                # fall behind during HTTPS connect and burst the first 1-3s at 2x speed!
+                source, prime_err = await self._prime_audio_source(
+                    guild_id, next_song, 0, f_key, vol, next_song.url
+                )
+                if source is None:
+                    raise RuntimeError(prime_err or "Failed to initialize audio stream")
                 state["transformer"] = source
 
                 await self._stop_vc_cleanly(vc, state, invalidate_token=False)
 
                 if state.get("_stopping") or state.get("_play_token") != new_token:
+                    try:
+                        source.cleanup()
+                    except Exception:
+                        pass
                     return
 
                 self.reset_track_timer(state)
@@ -4108,7 +4129,14 @@ class Music(commands.Cog):
 
                 try:
                     vol = state.get("volume", 1.0)
-                    source = self._create_audio_source(guild.id, song)
+                    f_key = state.get("filter", "studio")
+                    # Pre-buffer packet #1 BEFORE vc.play() so AudioPlayer's wall-clock timer doesn't
+                    # fall behind during HTTPS connect and burst the first 1-3s at 2x speed!
+                    source, prime_err = await self._prime_audio_source(
+                        guild.id, song, 0, f_key, vol, song.url
+                    )
+                    if source is None:
+                        raise RuntimeError(prime_err or "Failed to initialize audio stream")
                     state["transformer"] = source
 
                     await self._stop_vc_cleanly(vc, state, invalidate_token=False)
@@ -4116,10 +4144,8 @@ class Music(commands.Cog):
                     self.reset_track_timer(state)
                     state["_playback_started_at"] = time.time()
                     state["last_played"] = song
-                    # Start audio FIRST immediately; send speaking state & render panel in background!
+                    # Start audio FIRST immediately; render panel in background!
                     vc.play(source, after=after_play)
-                    if vc.ws:
-                        asyncio.create_task(vc.ws.speak(discord.SpeakingState.voice))
                     if state.get("autoplay") and not state.get("queue") and not int(getattr(song, "duration", 0) or 0):
                         asyncio.create_task(self.ensure_autoplay_queued(guild.id))
 

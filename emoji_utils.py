@@ -26,10 +26,13 @@ def replace_plain_emojis(text: str, bot=None, guild_id=None, guild=None) -> str:
             if e not in emojis:
                 emojis.append(e)
 
-    if not emojis:
-        return text
-
     emoji_dict = {e.name.lower(): str(e) for e in emojis if getattr(e, 'available', True)}
+    # Also include Friday's uploaded Application Emojis as fallback (from hot-reloaded cache)
+    _reload_app_emojis_if_needed()
+    for _k, _v in (_APP_EMOJI_CACHE.get("app_emojis") or {}).items():
+        emoji_dict.setdefault(_k.lower(), _v)
+    if not emoji_dict:
+        return text
     pattern = re.compile(r'(<a?:[a-zA-Z0-9_]+:\d+>)|:([a-zA-Z0-9_]+):')
 
     def repl(m):
@@ -265,6 +268,7 @@ def _reload_app_emojis_if_needed():
         else:
             _APP_EMOJI_CACHE["regex"] = None
 
+        _APP_EMOJI_CACHE["app_emojis"] = emojis
         _APP_EMOJI_CACHE["unicode_to_tag"] = resolved
         _APP_EMOJI_CACHE["mtime_ns"] = st.st_mtime_ns
     except Exception as e:
