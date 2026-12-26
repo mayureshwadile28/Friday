@@ -560,15 +560,24 @@ def _get_lowprio_js_path(rt_name: str, rt_path: str) -> str:
         import shlex
         import tempfile
         safe_name = re.sub(r"[^a-zA-Z0-9_]", "", rt_name) or "jsrt"
-        wrapper_path = os.path.join(tempfile.gettempdir(), f"friday_lowprio_{safe_name}.sh")
+        wrapper_path = os.path.join(tempfile.gettempdir(), f"friday_lowprio_v2_{safe_name}.sh")
         quoted = shlex.quote(rt_path)
         nl = chr(10)
         script = nl.join([
             "#!/bin/sh",
-            "if command -v ionice >/dev/null 2>&1; then",
-            f'    exec nice -n 19 ionice -c3 {quoted} "$@"',
+            "# Prevent V8 (Deno) from spawning multi-threaded workers that peg both vCPUs on e2-micro",
+            'export DENO_V8_FLAGS="--single-threaded"',
+            'CMD=""',
+            'if command -v taskset >/dev/null 2>&1 && [ "$(nproc 2>/dev/null || echo 1)" -ge 2 ]; then',
+            '    CMD="taskset -c 0"',
             "fi",
-            f'exec nice -n 19 {quoted} "$@"',
+            'if command -v nice >/dev/null 2>&1; then',
+            '    CMD="$CMD nice -n 19"',
+            "fi",
+            'if command -v ionice >/dev/null 2>&1; then',
+            '    CMD="$CMD ionice -c3"',
+            "fi",
+            f'exec $CMD {quoted} "$@"',
             "",
         ])
         with open(wrapper_path, "w", encoding="utf-8", newline=nl) as f:
