@@ -503,9 +503,20 @@ class Tickets(commands.Cog):
             return
         await interaction.response.defer(ephemeral=True)
 
+        gid_str = str(interaction.guild.id)
+        guild_cfg = (db.tickets.get(gid_str, {}) or {}).get("config", {}) or {}
+        thumbnail_mode = str(guild_cfg.get("thumbnail_mode", "bot") or "bot").lower()
         embed_title = replace_plain_emojis(title, self.bot, guild=interaction.guild)
         embed_desc = replace_plain_emojis(description, self.bot, guild=interaction.guild)
         embed = discord.Embed(title=embed_title, description=embed_desc, color=0x2dd4bf)
+        if thumbnail_mode == "bot" and self.bot.user and self.bot.user.display_avatar:
+            embed.set_thumbnail(url=self.bot.user.display_avatar.url)
+        elif thumbnail_mode == "server" and interaction.guild.icon:
+            embed.set_thumbnail(url=interaction.guild.icon.url)
+        embed.set_footer(
+            text="Friday Ticket System • Click a button below to open a ticket",
+            icon_url="https://cdn.discordapp.com/emojis/1585975981657825373.png"
+        )
         
         buttons = [button1]
         if button2: buttons.append(button2)
@@ -535,7 +546,8 @@ class Tickets(commands.Cog):
                 "category_id": category.id,
                 "private": private,
                 "transcription": transcription,
-                "transcript_category_id": transcript_category.id if transcript_category else None
+                "transcript_category_id": transcript_category.id if transcript_category else None,
+                "thumbnail_mode": thumbnail_mode
             }
             db.tickets[gid]["config"] = db.tickets[gid]["panels"][str(msg.id)]
             db.save_data()

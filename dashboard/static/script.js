@@ -7260,6 +7260,17 @@ function setupEventListeners() {
 
     }
 
+    document.querySelectorAll('.ticket-thumb-opt').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const mode = btn.dataset.mode || 'bot';
+            currentTicketThumbnailMode = mode;
+            document.querySelectorAll('.ticket-thumb-opt').forEach(b => b.classList.toggle('active', b === btn));
+            const hidden = document.getElementById('ticketThumbnailMode');
+            if (hidden) hidden.value = mode;
+            updateTicketPreview();
+        });
+    });
+
 
 
 
@@ -29011,6 +29022,7 @@ async function broadcastAnnouncement() {
 
 
 let currentTicketColor = '#2dd4bf';
+let currentTicketThumbnailMode = 'bot';
 
 
 
@@ -30267,69 +30279,16 @@ function updateTicketPreview() {
 
 
     // Thumbnail
-
-
-
-
-
-
-
     if (simThumb && simThumbImg) {
-
-
-
-
-
-
-
-        if (currentBotAvatar) {
-
-
-
-
-
-
-
+        if (currentTicketThumbnailMode === 'bot' && currentBotAvatar) {
             simThumb.style.display = 'block';
-
-
-
-
-
-
-
             simThumbImg.src = currentBotAvatar;
-
-
-
-
-
-
-
+        } else if (currentTicketThumbnailMode === 'server' && typeof currentGuildIcon !== 'undefined' && currentGuildIcon) {
+            simThumb.style.display = 'block';
+            simThumbImg.src = currentGuildIcon;
         } else {
-
-
-
-
-
-
-
             simThumb.style.display = 'none';
-
-
-
-
-
-
-
         }
-
-
-
-
-
-
-
     }
 
 
@@ -31227,6 +31186,14 @@ async function loadTicketsSettings() {
                 });
             }
 
+            // Restore Embed Thumbnail Mode ('bot' | 'server' | 'none')
+            currentTicketThumbnailMode = ['bot', 'server', 'none'].includes(p.thumbnail_mode) ? p.thumbnail_mode : 'bot';
+            document.querySelectorAll('.ticket-thumb-opt').forEach(b => {
+                b.classList.toggle('active', b.dataset.mode === currentTicketThumbnailMode);
+            });
+            const thumbHidden = document.getElementById('ticketThumbnailMode');
+            if (thumbHidden) thumbHidden.value = currentTicketThumbnailMode;
+
             // Restore Member DM & Modal settings
             const dmNotifyToggle = document.getElementById('ticketDmNotifyToggle');
             if (dmNotifyToggle && p.dm_on_close !== undefined) {
@@ -31607,6 +31574,7 @@ channel_id,
 
 
             color: currentTicketColor,
+            thumbnail_mode: currentTicketThumbnailMode,
             dm_on_close,
             dm_require_modal,
             dm_title,
@@ -32147,6 +32115,7 @@ channel_id,
 
 
             color: currentTicketColor,
+            thumbnail_mode: currentTicketThumbnailMode,
             dm_on_close,
             dm_require_modal,
             dm_title,

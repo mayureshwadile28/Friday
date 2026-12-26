@@ -2389,6 +2389,7 @@ def save_ticket_config(gid):
         "private": data.get("private", True),
         "transcription": data.get("transcription", True),
         "color": data.get("color", "#2dd4bf"),
+        "thumbnail_mode": data.get("thumbnail_mode", "bot"),
         "dm_on_close": data.get("dm_on_close", True),
         "dm_require_modal": data.get("dm_require_modal", True),
         "dm_title": data.get("dm_title", "🎫 Ticket Closed • {ticket}"),
@@ -2447,7 +2448,18 @@ def create_ticket_panel(gid):
         from cogs.tickets import TicketPanelView
         p_title = replace_plain_emojis(title, bot_instance, guild_id=gid)
         p_desc = replace_plain_emojis(desc, bot_instance, guild_id=gid)
+        thumbnail_mode = str(data.get("thumbnail_mode", "bot") or "bot").lower()
+        if thumbnail_mode not in ("bot", "server", "none"):
+            thumbnail_mode = "bot"
         embed = discord.Embed(title=p_title, description=p_desc, color=embed_color)
+        if thumbnail_mode == "bot" and bot_instance.user and bot_instance.user.display_avatar:
+            embed.set_thumbnail(url=bot_instance.user.display_avatar.url)
+        elif thumbnail_mode == "server" and guild.icon:
+            embed.set_thumbnail(url=guild.icon.url)
+        embed.set_footer(
+            text="Friday Ticket System • Click a button below to open a ticket",
+            icon_url="https://cdn.discordapp.com/emojis/1585975981657825373.png"
+        )
         view = discord.ui.View(timeout=None)
         for b in buttons:
             if b.strip():
@@ -2473,6 +2485,7 @@ def create_ticket_panel(gid):
             "transcript_channel_id": int(transcript_channel_id) if transcript_channel_id else None,
             "transcript_category_id": int(transcript_category_id) if transcript_category_id else None,
             "color": embed_color,
+            "thumbnail_mode": thumbnail_mode,
             "dm_on_close": data.get("dm_on_close", True),
             "dm_require_modal": data.get("dm_require_modal", True),
             "dm_title": data.get("dm_title", "🎫 Ticket Closed • {ticket}"),

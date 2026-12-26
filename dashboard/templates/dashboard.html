@@ -5343,6 +5343,22 @@ Click an inquiry button below to open a confidential support ticket with our tea
 
 </div>
 
+<div style="margin-top: 14px; padding: 14px; background: rgba(255, 255, 255, 0.02); border: 1px solid rgba(255, 255, 255, 0.07); border-radius: 8px;">
+<label style="font-size: 12px; font-weight: 700; color: #ffffff; text-transform: uppercase; margin-bottom: 8px; display: block;">Embed Thumbnail Icon</label>
+<div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px;">
+<button class="btn btn-secondary ticket-thumb-opt" data-mode="none" id="ticketThumbOpt_none" style="padding: 7px 10px; font-size: 12px; display: flex; align-items: center; justify-content: center; gap: 6px;" type="button">
+<img alt="" class="discord-custom-emoji" src="https://cdn.discordapp.com/emojis/1585976120891932693.png" style="width: 15px; height: 15px;"/> No Avatar
+</button>
+<button class="btn btn-secondary ticket-thumb-opt active" data-mode="bot" id="ticketThumbOpt_bot" style="padding: 7px 10px; font-size: 12px; display: flex; align-items: center; justify-content: center; gap: 6px;" type="button">
+<img alt="" class="discord-custom-emoji" src="https://cdn.discordapp.com/emojis/1585975987219341414.gif" style="width: 15px; height: 15px;"/> Friday's Avatar
+</button>
+<button class="btn btn-secondary ticket-thumb-opt" data-mode="server" id="ticketThumbOpt_server" style="padding: 7px 10px; font-size: 12px; display: flex; align-items: center; justify-content: center; gap: 6px;" type="button">
+<img alt="" class="discord-custom-emoji" src="https://cdn.discordapp.com/emojis/1585975981657825373.png" style="width: 15px; height: 15px;"/> Server Avatar
+</button>
+</div>
+<input id="ticketThumbnailMode" type="hidden" value="bot"/>
+</div>
+
 </div>
 
 <!-- Card 3: Interactive Action Buttons -->
@@ -5814,7 +5830,7 @@ Click an inquiry button below to open a confidential support ticket with our tea
 
 <div id="ticketSimFooter" style="display: flex; align-items: center; gap: 6px; margin-top: 12px; font-size: 11px; color: #949ba4;">
 
-<span style="font-size: 13px;">🛡️</span>
+<img alt="" src="https://cdn.discordapp.com/emojis/1585975981657825373.png" style="width: 14px; height: 14px; border-radius: 3px; object-fit: contain; flex-shrink: 0;"/>
 
 <span>Friday Ticket System • Click a button below to open a ticket</span>
 

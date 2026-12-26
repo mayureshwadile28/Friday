@@ -7750,16 +7750,19 @@ select option:checked {
 
 
 
-.rr-thumb-opt {
+.rr-thumb-opt,
+.ticket-thumb-opt {
     transition: all 0.2s ease;
     cursor: pointer;
 }
 
-.rr-thumb-opt:hover {
+.rr-thumb-opt:hover,
+.ticket-thumb-opt:hover {
     border-color: var(--primary) !important;
 }
 
-.rr-thumb-opt.active {
+.rr-thumb-opt.active,
+.ticket-thumb-opt.active {
     background: var(--primary) !important;
     color: #ffffff !important;
     border-color: var(--primary) !important;
