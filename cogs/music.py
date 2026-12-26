@@ -560,13 +560,14 @@ def _get_lowprio_js_path(rt_name: str, rt_path: str) -> str:
         import shlex
         import tempfile
         safe_name = re.sub(r"[^a-zA-Z0-9_]", "", rt_name) or "jsrt"
-        wrapper_path = os.path.join(tempfile.gettempdir(), f"friday_lowprio_v2_{safe_name}.sh")
+        wrapper_path = os.path.join(tempfile.gettempdir(), f"friday_lowprio_v3_{safe_name}.sh")
         quoted = shlex.quote(rt_path)
         nl = chr(10)
-        script = nl.join([
-            "#!/bin/sh",
-            "# Prevent V8 (Deno) from spawning multi-threaded workers that peg both vCPUs on e2-micro",
-            'export DENO_V8_FLAGS="--single-threaded"',
+        lines = ["#!/bin/sh"]
+        if rt_name == "deno":
+            # Keep V8 heap tight on 1 GB VMs (avoid --single-threaded which doubled RSS to 310 MB!)
+            lines.append('export DENO_V8_FLAGS="--max-old-space-size=96"')
+        lines.extend([
             'CMD=""',
             'if command -v taskset >/dev/null 2>&1 && [ "$(nproc 2>/dev/null || echo 1)" -ge 2 ]; then',
             '    CMD="taskset -c 0"',
@@ -580,6 +581,7 @@ def _get_lowprio_js_path(rt_name: str, rt_path: str) -> str:
             f'exec $CMD {quoted} "$@"',
             "",
         ])
+        script = nl.join(lines)
         with open(wrapper_path, "w", encoding="utf-8", newline=nl) as f:
             f.write(script)
         os.chmod(wrapper_path, 0o755)
@@ -3047,13 +3049,19 @@ class Music(commands.Cog):
                 if player_clients:
                     base_opts['extractor_args'] = {'youtube': {'player_client': player_clients}}
 
-                # Always wrap installed JS runtimes (especially Deno) in `nice -n 19` so
-                # yt-dlp's JS challenge never starves active music playback mid-song.
+                # Prefer tiny QuickJS-ng (`qjs`, ~5 MB RAM) over heavy Deno V8 (~180-310 MB RAM)
+                # so 1 GB free-tier VMs never swap-thrash mid-song. Wrap in low-priority + CPU 0.
                 js_rts = {}
-                for rt in ('deno', 'node', 'bun', 'quickjs'):
-                    rt_path = shutil.which(rt)
+                for rt, bins in (
+                    ('quickjs', ('qjs', 'quickjs')),
+                    ('deno', ('deno',)),
+                    ('node', ('node',)),
+                    ('bun', ('bun',)),
+                ):
+                    rt_path = next((shutil.which(b) for b in bins if shutil.which(b)), None)
                     if rt_path:
                         js_rts[rt] = {'path': _get_lowprio_js_path(rt, rt_path)}
+                        break
                 if js_rts:
                     base_opts['js_runtimes'] = js_rts
 
