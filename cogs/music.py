@@ -537,6 +537,82 @@ AUDIO_FILTERS = {
 }
 EQ_CYCLE = ["studio", "bassboost", "vocal", "nightcore", "lofi", "treble", "8d", "flat"]
 
+_LOWPRIO_RUNTIME_CACHE: Dict[str, str] = {}
+_YT_STREAM_CACHE: Dict[str, Tuple[float, dict]] = {}
+_YT_STREAM_CACHE_TTL = 1200.0  # 20 min (YouTube CDN URLs typically live ~6h)
+_YT_STREAM_CACHE_MAX = 200
+
+
+def _get_lowprio_js_path(rt_name: str, rt_path: str) -> str:
+    """
+    On Linux VMs (e.g. single-core GCP e2-micro), yt-dlp's Deno JS solver spikes CPU to ~100%
+    for several seconds. Wrapping it in `nice -n 19` (+ idle ionice) guarantees the kernel
+    always preempts Deno immediately so active ffmpeg/AudioPlayer 20ms frames never stutter!
+    """
+    if os.name != "posix" or not rt_path:
+        return rt_path
+    cached = _LOWPRIO_RUNTIME_CACHE.get(rt_path)
+    if cached and os.path.exists(cached):
+        return cached
+    if not shutil.which("nice"):
+        return rt_path
+    try:
+        import tempfile
+        safe_name = re.sub(r"[^a-zA-Z0-9_]", "", rt_name) or "jsrt"
+        wrapper_path = os.path.join(tempfile.gettempdir(), f"friday_lowprio_{safe_name}.sh")
+        quoted = rt_path.replace("'", "'"'"'")
+        script = (
+            "#!/bin/sh
+"
+            "if command -v ionice >/dev/null 2>&1; then
+"
+            f"    exec nice -n 19 ionice -c3 '{quoted}' "$@"
+"
+            "fi
+"
+            f"exec nice -n 19 '{quoted}' "$@"
+"
+        )
+        with open(wrapper_path, "w", encoding="utf-8", newline="
+") as f:
+            f.write(script)
+        os.chmod(wrapper_path, 0o755)
+        _LOWPRIO_RUNTIME_CACHE[rt_path] = wrapper_path
+        return wrapper_path
+    except Exception:
+        return rt_path
+
+
+def _extract_yt_vid_id(url_or_id: str) -> Optional[str]:
+    if not url_or_id:
+        return None
+    m = re.search(r'(?:v=|youtu\.be/|shorts/|embed/)([A-Za-z0-9_-]{11})', url_or_id)
+    return m.group(1) if m else None
+
+
+def _get_cached_yt_stream(key: str) -> Optional[dict]:
+    if not key:
+        return None
+    entry = _YT_STREAM_CACHE.get(key)
+    if not entry:
+        return None
+    ts, data = entry
+    if time.time() - ts > _YT_STREAM_CACHE_TTL:
+        _YT_STREAM_CACHE.pop(key, None)
+        return None
+    return dict(data)
+
+
+def _set_cached_yt_stream(key: str, data: dict):
+    if not key or not data or not data.get("url"):
+        return
+    if len(_YT_STREAM_CACHE) >= _YT_STREAM_CACHE_MAX:
+        # Evict oldest entry
+        oldest_k = min(_YT_STREAM_CACHE.items(), key=lambda kv: kv[1][0])[0]
+        _YT_STREAM_CACHE.pop(oldest_k, None)
+    _YT_STREAM_CACHE[key] = (time.time(), dict(data))
+
+
 def _is_direct_opus_url(stream_url: str) -> bool:
     """True when URL is a direct Opus stream safe for zero-decode FFmpegOpusAudio(codec='copy')."""
     if not stream_url:
@@ -2964,24 +3040,33 @@ class Music(commands.Cog):
                     base_opts['source_address'] = '0.0.0.0'
                 if player_clients:
                     base_opts['extractor_args'] = {'youtube': {'player_client': player_clients}}
+
+                # Always wrap installed JS runtimes (especially Deno) in `nice -n 19` so
+                # yt-dlp's JS challenge never starves active music playback mid-song.
+                js_rts = {}
+                for rt in ('deno', 'node', 'bun', 'quickjs'):
+                    rt_path = shutil.which(rt)
+                    if rt_path:
+                        js_rts[rt] = {'path': _get_lowprio_js_path(rt, rt_path)}
+                if js_rts:
+                    base_opts['js_runtimes'] = js_rts
+
                 if use_cookies and active_cookie_path:
                     base_opts['cookiefile'] = active_cookie_path
-                    js_rts = {}
-                    for rt in ('deno', 'node', 'bun', 'quickjs'):
-                        rt_path = shutil.which(rt)
-                        if rt_path:
-                            js_rts[rt] = {'path': rt_path}
                     if js_rts:
-                        base_opts['js_runtimes'] = js_rts
                         base_opts['remote_components'] = ['ejs:github']
 
                 if not is_search:
+                    vid_id = _extract_yt_vid_id(target)
+                    cached_stream = _get_cached_yt_stream(vid_id) if vid_id else None
+                    if cached_stream:
+                        return cached_stream
                     with yt_dlp.YoutubeDL(base_opts) as ydl:
                         info = ydl.extract_info(target, download=False)
                         entries = info.get('entries', []) if info and 'entries' in info else ([info] if info else [])
                         if entries and entries[0] and entries[0].get('url'):
                             e = entries[0]
-                            return {
+                            out = {
                                 'title': e.get('title', 'Unknown Track'),
                                 'url': e.get('url'),
                                 'webpage_url': e.get('webpage_url', target),
@@ -2992,6 +3077,9 @@ class Music(commands.Cog):
                                 'channel': e.get('channel', ''),
                                 'categories': e.get('categories', []),
                             }
+                            if vid_id:
+                                _set_cached_yt_stream(vid_id, out)
+                            return out
                     return None
 
                 clean_query = target.replace('ytsearch1:', '').replace('ytsearch5:', '').strip()
@@ -3066,11 +3154,14 @@ class Music(commands.Cog):
                 scored_yt.sort(key=lambda x: x[0], reverse=True)
                 for _, best_entry in scored_yt[:2]:
                     best_id = best_entry.get('id')
+                    cached_best = _get_cached_yt_stream(best_id) if best_id else None
+                    if cached_best:
+                        return cached_best
                     try:
                         with yt_dlp.YoutubeDL(base_opts) as ydl_stream:
                             info = ydl_stream.extract_info(f"https://www.youtube.com/watch?v={best_id}", download=False)
                         if info and info.get('url') and not ((info.get('age_limit') or 0) > 0):
-                            return {
+                            out = {
                                 'title': info.get('title', best_entry.get('title', 'Unknown Track')),
                                 'url': info.get('url'),
                                 'webpage_url': info.get('webpage_url', f"https://www.youtube.com/watch?v={best_id}"),
@@ -3081,6 +3172,9 @@ class Music(commands.Cog):
                                 'channel': info.get('channel', ''),
                                 'categories': info.get('categories', []),
                             }
+                            if best_id:
+                                _set_cached_yt_stream(best_id, out)
+                            return out
                     except Exception as yt_item_err:
                         err_low = str(yt_item_err).lower()
                         if any(k in err_low for k in ('not a bot', 'requested format is not available', 'only images are available', 'needs to be reloaded', 'no player url available')):
