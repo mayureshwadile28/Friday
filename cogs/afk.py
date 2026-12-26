@@ -73,6 +73,8 @@ class AFKCog(commands.Cog, name="AFK"):
             status="info",
             footer="Friday 🌸"
         )
+        # Use dedicated fr_afk icon only for the "set AFK" confirmation embed
+        embed.title = "<:fr_afk:1586274031487819806>  SEE YOU SOON"
         if member.display_avatar:
             embed.set_thumbnail(url=member.display_avatar.url)
 
