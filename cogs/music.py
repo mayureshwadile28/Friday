@@ -537,6 +537,22 @@ AUDIO_FILTERS = {
 }
 EQ_CYCLE = ["studio", "bassboost", "vocal", "nightcore", "lofi", "treble", "8d", "flat"]
 
+def _is_direct_opus_url(stream_url: str) -> bool:
+    """True when URL is a direct Opus stream safe for zero-decode FFmpegOpusAudio(codec='copy')."""
+    if not stream_url:
+        return False
+    u_low = stream_url.lower()
+    if ".m3u8" in u_low or "manifest.googlevideo.com" in u_low or "/hls" in u_low:
+        return False
+    # YouTube WebM/Opus audio-only itags (249=50k, 250=70k, 251=160k)
+    if re.search(r'[?&]itag=(?:249|250|251)(?:&|$)', u_low):
+        return True
+    path_only = u_low.split("?", 1)[0]
+    if path_only.endswith((".opus", ".ogg", ".oga")):
+        return True
+    return False
+
+
 def get_ffmpeg_options(filter_key="studio", seek_seconds=0, stream_url: str = "", extra_gain: float = 1.0):
     """Builds fast-start, zero-crackle 48kHz FFmpeg options without async=1 2x speed-bursts."""
     before_parts = []
@@ -600,18 +616,19 @@ class _FastPCMVolumeTransformer(discord.PCMVolumeTransformer):
 
 
 class _PrimedAudioSource(discord.AudioSource):
-    """Wraps a PCMVolumeTransformer with a pre-verified first 20ms frame so swaps never go silent."""
-    def __init__(self, inner: discord.PCMVolumeTransformer, first_chunk: bytes):
+    """Wraps a PCM or Opus AudioSource with a pre-verified first packet so swaps never go silent."""
+    def __init__(self, inner: discord.AudioSource, first_chunk: bytes):
         self._inner = inner
         self._first_chunk: Optional[bytes] = first_chunk
 
     @property
     def volume(self) -> float:
-        return self._inner.volume
+        return getattr(self._inner, "volume", 1.0)
 
     @volume.setter
     def volume(self, value: float) -> None:
-        self._inner.volume = value
+        if not self._inner.is_opus() and hasattr(self._inner, "volume"):
+            self._inner.volume = value
 
     def is_opus(self) -> bool:
         return self._inner.is_opus()
@@ -1715,7 +1732,8 @@ class Music(commands.Cog):
         filter_key: Optional[str] = None,
         volume: Optional[float] = None,
         stream_url: Optional[str] = None,
-    ) -> discord.PCMVolumeTransformer:
+        force_pcm: bool = False,
+    ) -> discord.AudioSource:
         target_url = stream_url or song.url
         ok, reason = is_safe_public_url(target_url)
         if not ok:
@@ -1723,6 +1741,31 @@ class Music(commands.Cog):
         state = self.get_state(guild_id)
         f_key = filter_key if filter_key is not None else state.get("filter", "studio")
         user_vol = max(0.01, min(2.0, float((volume if volume is not None else state.get("volume", 1.0)) or 1.0)))
+
+        # Zero-decode / zero-reencode Opus stream copy for default studio/flat at 100% volume!
+        # Drops CPU on small free-tier VMs (e.g. GCP e2-micro) from ~90% down to single digits.
+        if (
+            not force_pcm
+            and f_key in ("studio", "flat")
+            and abs(user_vol - 1.0) < 0.005
+            and _is_direct_opus_url(target_url)
+        ):
+            before_parts = []
+            if seek_seconds > 0:
+                before_parts.append(f"-ss {int(seek_seconds)} -probesize 131072 -analyzeduration 500000")
+            else:
+                before_parts.append("-probesize 32768 -analyzeduration 0")
+            before_parts.append("-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -nostdin")
+            try:
+                return discord.FFmpegOpusAudio(
+                    target_url,
+                    codec="copy",
+                    before_options=" ".join(before_parts),
+                    options="-vn -sn -dn -threads 1",
+                )
+            except Exception as opus_err:
+                print(f"[Music] Opus copy fallback to PCM: {opus_err}")
+
         # Keep Python PCMVolumeTransformer <= 1.0 to avoid int16 hard-clipping crackle;
         # apply any boost >100% inside FFmpeg's 32-bit float domain before alimiter (level=disabled).
         extra_gain = user_vol if user_vol > 1.0 else 1.0
@@ -1741,42 +1784,55 @@ class Music(commands.Cog):
         stream_url: str,
         timeout: float = 8.0,
     ) -> tuple[Optional[_PrimedAudioSource], str]:
-        """Start FFmpeg and confirm the first 20ms PCM frame arrives before tearing down active audio."""
-        src = None
-        try:
-            src = self._create_audio_source(
-                guild_id,
-                song,
-                seek_seconds=seek_seconds,
-                filter_key=filter_key,
-                volume=volume,
-                stream_url=stream_url,
-            )
-            first_chunk = await asyncio.wait_for(asyncio.to_thread(src.read), timeout=timeout)
-            if first_chunk:
-                return _PrimedAudioSource(src, first_chunk), ""
-            raw = getattr(src, "original", None)
-            err = getattr(raw, "_current_error", None)
-            err_msg = str(err) if err else "Empty PCM output from FFmpeg"
+        """Start FFmpeg and confirm the first audio packet arrives before tearing down active audio."""
+        for force_pcm in (False, True):
+            src = None
             try:
-                src.cleanup()
-            except Exception:
-                pass
-            return None, err_msg
-        except asyncio.TimeoutError:
-            if src is not None:
+                src = self._create_audio_source(
+                    guild_id,
+                    song,
+                    seek_seconds=seek_seconds,
+                    filter_key=filter_key,
+                    volume=volume,
+                    stream_url=stream_url,
+                    force_pcm=force_pcm,
+                )
+                was_opus = src.is_opus()
+                first_chunk = await asyncio.wait_for(asyncio.to_thread(src.read), timeout=timeout)
+                if first_chunk:
+                    return _PrimedAudioSource(src, first_chunk), ""
+                raw = getattr(src, "original", None)
+                err = getattr(raw, "_current_error", None)
+                err_msg = str(err) if err else "Empty audio output from FFmpeg"
                 try:
                     src.cleanup()
                 except Exception:
                     pass
-            return None, f"FFmpeg timed out after {timeout:.1f}s"
-        except Exception as e:
-            if src is not None:
-                try:
-                    src.cleanup()
-                except Exception:
-                    pass
-            return None, str(e)
+                # Only retry with PCM if the first attempt used Opus copy
+                if was_opus and not force_pcm:
+                    continue
+                return None, err_msg
+            except asyncio.TimeoutError:
+                if src is not None:
+                    was_opus = src.is_opus()
+                    try:
+                        src.cleanup()
+                    except Exception:
+                        pass
+                    if was_opus and not force_pcm:
+                        continue
+                return None, f"FFmpeg timed out after {timeout:.1f}s"
+            except Exception as e:
+                was_opus = src.is_opus() if src is not None else False
+                if src is not None:
+                    try:
+                        src.cleanup()
+                    except Exception:
+                        pass
+                if was_opus and not force_pcm:
+                    continue
+                return None, str(e)
+        return None, "Failed to initialize audio source"
 
     async def _restart_current_stream(
         self,
@@ -1905,14 +1961,16 @@ class Music(commands.Cog):
         vc = guild.voice_client if guild else None
         current = state.get("current")
 
-        if vc and (vc.is_playing() or vc.is_paused()) and current and abs(new_extra - prev_extra) >= 0.01:
+        tr = state.get("transformer")
+        switching_from_opus = bool(tr is not None and tr.is_opus() and abs(new_vol - 1.0) >= 0.005)
+        if vc and (vc.is_playing() or vc.is_paused()) and current and (switching_from_opus or abs(new_extra - prev_extra) >= 0.01):
             await self._restart_current_stream(guild_id, new_volume=new_vol, message=message, view=view)
             return
 
         state["volume"] = new_vol
         state["_ffmpeg_extra_gain"] = new_extra
-        if state.get("transformer"):
-            state["transformer"].volume = min(1.0, new_vol)
+        if tr and not tr.is_opus():
+            tr.volume = min(1.0, new_vol)
 
         asyncio.create_task(self.refresh_now_playing_card(guild_id, message=message, view=view))
 
