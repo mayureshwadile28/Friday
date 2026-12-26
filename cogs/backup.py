@@ -225,6 +225,57 @@ def audit_server_status(guild: discord.Guild, backup_data: dict) -> dict:
         "total_snapshot_channels": len(backup_data.get("channels", []))
     }
 
+def capture_or_update_auto_backup(guild: discord.Guild, creator_name: str = "Friday Auto-Scheduler (24h Routine)") -> dict:
+    """
+    Maintain ONE dedicated auto-backup slot per server (`auto-{guild_id}`) and overwrite it in-place
+    every 24 hours instead of creating endless duplicate snapshots that push out manual backups!
+    """
+    gid_str = str(guild.id)
+    auto_id = f"auto-{gid_str}"
+    now = datetime.datetime.now()
+    serialized = serialize_guild_data(guild)
+
+    if not hasattr(db, "server_backups") or not isinstance(db.server_backups, dict):
+        db.server_backups = {}
+    if gid_str not in db.server_backups or not isinstance(db.server_backups[gid_str], list):
+        db.server_backups[gid_str] = []
+
+    backups = db.server_backups[gid_str]
+    existing = next((b for b in backups if b.get("id") == auto_id or b.get("is_auto") is True), None)
+
+    if existing is not None:
+        existing["id"] = auto_id
+        existing["is_auto"] = True
+        existing["name"] = "Auto-Backup (Latest 24h Snapshot)"
+        existing.update(serialized)
+        existing["updated_at"] = now.isoformat()
+        existing["updated_at_formatted"] = now.strftime("%Y-%m-%d %H:%M:%S UTC")
+        existing["updated_by"] = creator_name
+        existing["guild_name"] = guild.name
+        # Keep the single auto-backup cleanly at the top of the list
+        backups.remove(existing)
+        backups.insert(0, existing)
+        snapshot = existing
+    else:
+        snapshot = {
+            "id": auto_id,
+            "is_auto": True,
+            "name": "Auto-Backup (Latest 24h Snapshot)",
+            "created_at": now.isoformat(),
+            "created_at_formatted": now.strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "updated_at": now.isoformat(),
+            "updated_at_formatted": now.strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "created_by": creator_name,
+            "guild_id": gid_str,
+            "guild_name": guild.name,
+            **serialized
+        }
+        backups.insert(0, snapshot)
+
+    db.save_data()
+    return snapshot
+
+
 def capture_server_backup(guild: discord.Guild, name: str = None, creator_name: str = "System") -> dict:
     """Capture full snapshot of guild roles, categories, channels, and permissions."""
     now = datetime.datetime.now()
@@ -705,9 +756,8 @@ class Backup(commands.Cog, name="Backup"):
                     db.save_data()
 
                     creator = "Friday Auto-Scheduler (24h Routine)"
-                    snapshot_name = f"Auto-Backup {datetime.datetime.now().strftime('%b %d, %Y %I:%M %p')}"
-                    capture_server_backup(guild, name=snapshot_name, creator_name=creator)
-                    print(f"💾 [Auto-Backup] Captured automatic snapshot for '{guild.name}' ({guild.id})")
+                    capture_or_update_auto_backup(guild, creator_name=creator)
+                    print(f"💾 [Auto-Backup] Overwrote automatic snapshot for '{guild.name}' ({guild.id})")
             except Exception as e:
                 print(f"⚠️ [Auto-Backup] Error running backup for {guild.id}: {e}")
 

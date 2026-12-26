@@ -87,8 +87,11 @@ class Security(commands.Cog):
         self._punishing_inflight = set()    # (gid, culprit_id, feature_or_action)
         self._punished_recently = {}        # (gid, culprit_id) -> last_punish_ts
         self._nuke_created_channels = {}    # (gid, culprit_id) -> set of channel_ids created by nuker
+        self._nuke_created_roles = {}       # (gid, culprit_id) -> set of role_ids created by nuker
         self._cleanup_tasks = {}            # (gid, culprit_id) -> asyncio.Task
+        self._role_cleanup_tasks = {}       # (gid, culprit_id) -> asyncio.Task
         self._perm_alerted = {}             # gid -> last_perm_alert_ts
+        self._webhook_alerted = {}          # (gid, culprit_id) -> last_ts
         self.invite_regex = re.compile(r"(?:https?://)?(?:www\.)?(?:discord\.(?:gg|io|me|li)|discord(?:app)?\.com/invite|dsc\.gg)/[a-zA-Z0-9\-_]+", re.IGNORECASE)
         self.link_regex = re.compile(r"(?:https?://|www\.)[^\s]+", re.IGNORECASE)
 
@@ -880,6 +883,185 @@ class Security(commands.Cog):
 
         self._cleanup_tasks[key] = asyncio.create_task(_cleanup())
 
+    def _schedule_spam_role_cleanup(self, guild: discord.Guild, culprit_id: int):
+        """After banning a role-spam nuker, delete all spam roles they created cleanly."""
+        gid = str(guild.id)
+        cid = str(culprit_id)
+        key = (gid, cid)
+        existing = self._role_cleanup_tasks.get(key)
+        if existing and not existing.done():
+            return
+
+        async def _cleanup():
+            await asyncio.sleep(1.5)
+            role_ids = list(self._nuke_created_roles.pop(key, set()))
+            if not role_ids:
+                return
+            deleted = 0
+            for r_id in role_ids:
+                r = guild.get_role(int(r_id))
+                if not r or r.is_default() or r.managed:
+                    continue
+                if guild.me and r >= guild.me.top_role:
+                    continue
+                try:
+                    await r.delete(reason="Anti-Nuke Auto-Cleanup: Spam role created by banned nuker.")
+                    deleted += 1
+                    await asyncio.sleep(0.25)
+                except discord.NotFound:
+                    continue
+                except discord.HTTPException as http_err:
+                    if getattr(http_err, "status", None) == 429:
+                        await asyncio.sleep(1.5)
+                except Exception:
+                    continue
+            if deleted > 0:
+                await self.log_security_event(guild, "audit-antinuke", discord.Embed(
+                    title="🧹 Anti-Nuke Role Cleanup Complete",
+                    description=f"Removed **{deleted}** spam role(s) created by <@{culprit_id}> (`{culprit_id}`).",
+                    color=discord.Color.green(),
+                    timestamp=discord.utils.utcnow()
+                ))
+
+        self._role_cleanup_tasks[key] = asyncio.create_task(_cleanup())
+
+    async def _restore_deleted_channel(self, guild: discord.Guild, channel, culprit):
+        """Immediately recreate a channel or category deleted by a non-whitelisted nuker with full settings & overwrites."""
+        try:
+            gid = str(guild.id)
+            overwrites = getattr(channel, "overwrites", {}) or {}
+            clean_overwrites = {}
+            for target, ow in overwrites.items():
+                if isinstance(target, discord.Role):
+                    role_obj = guild.get_role(target.id) or (guild.default_role if target.is_default() else None)
+                    if role_obj:
+                        clean_overwrites[role_obj] = ow
+                elif isinstance(target, (discord.Member, discord.User)):
+                    mem_obj = guild.get_member(target.id)
+                    if mem_obj:
+                        clean_overwrites[mem_obj] = ow
+
+            category = getattr(channel, "category", None)
+            if category and not guild.get_channel(category.id):
+                category = discord.utils.get(guild.categories, name=category.name)
+
+            new_ch = None
+            reason = f"Anti-Nuke Auto-Restore: Deleted by {culprit} ({culprit.id})"
+            if isinstance(channel, discord.CategoryChannel):
+                new_ch = await guild.create_category(
+                    name=channel.name,
+                    overwrites=clean_overwrites,
+                    position=getattr(channel, "position", None),
+                    reason=reason
+                )
+            elif isinstance(channel, discord.TextChannel):
+                new_ch = await guild.create_text_channel(
+                    name=channel.name,
+                    category=category,
+                    overwrites=clean_overwrites,
+                    topic=getattr(channel, "topic", None),
+                    slowmode_delay=getattr(channel, "slowmode_delay", 0) or 0,
+                    nsfw=bool(getattr(channel, "nsfw", False)),
+                    position=getattr(channel, "position", None),
+                    reason=reason
+                )
+            elif isinstance(channel, discord.VoiceChannel):
+                max_br = getattr(guild, "bitrate_limit", 96000) or 96000
+                br = min(getattr(channel, "bitrate", 64000) or 64000, int(max_br))
+                new_ch = await guild.create_voice_channel(
+                    name=channel.name,
+                    category=category,
+                    overwrites=clean_overwrites,
+                    bitrate=br,
+                    user_limit=getattr(channel, "user_limit", 0) or 0,
+                    position=getattr(channel, "position", None),
+                    reason=reason
+                )
+            elif isinstance(channel, discord.StageChannel):
+                new_ch = await guild.create_stage_channel(
+                    name=channel.name,
+                    category=category,
+                    overwrites=clean_overwrites,
+                    topic=getattr(channel, "topic", None),
+                    position=getattr(channel, "position", None),
+                    reason=reason
+                )
+
+            if new_ch:
+                # If a Friday audit log channel was deleted, re-link it immediately!
+                logs = db.server_logs.get(gid, {}) or {}
+                for log_name, log_cid in list(logs.items()):
+                    if str(log_cid) == str(channel.id):
+                        logs[log_name] = new_ch.id
+                        db.save_data()
+                        break
+                await self.log_security_event(guild, "audit-antinuke", discord.Embed(
+                    title="♻️ Anti-Nuke Auto-Restore: Channel Restored",
+                    description=f"Recreated {new_ch.mention} (`{new_ch.name}`) with original settings & permissions after unauthorized deletion by {culprit.mention}.",
+                    color=discord.Color.green(),
+                    timestamp=discord.utils.utcnow()
+                ))
+            return new_ch
+        except Exception as e:
+            print(f"⚠️ [Anti-Nuke Restore Error] Channel '{getattr(channel, 'name', '?')}': {e}")
+            return None
+
+    async def _restore_deleted_role(self, guild: discord.Guild, role: discord.Role, culprit):
+        """Immediately recreate a role deleted by a non-whitelisted nuker with full settings & permissions."""
+        try:
+            if role.is_default() or role.managed:
+                return None
+            new_role = await guild.create_role(
+                name=role.name,
+                permissions=role.permissions,
+                colour=role.color,
+                hoist=bool(role.hoist),
+                mentionable=bool(role.mentionable),
+                reason=f"Anti-Nuke Auto-Restore: Role deleted by {culprit} ({culprit.id})"
+            )
+            await self.log_security_event(guild, "audit-antinuke", discord.Embed(
+                title="♻️ Anti-Nuke Auto-Restore: Role Restored",
+                description=f"Recreated {new_role.mention} (`@{new_role.name}`) with original color & permissions after unauthorized deletion by {culprit.mention}.",
+                color=discord.Color.green(),
+                timestamp=discord.utils.utcnow()
+            ))
+            return new_role
+        except Exception as e:
+            print(f"⚠️ [Anti-Nuke Restore Error] Role '{getattr(role, 'name', '?')}': {e}")
+            return None
+
+    async def _handle_rogue_webhook(self, guild: discord.Guild, culprit, target_id=None):
+        """Delete rogue webhook(s) created by a non-whitelisted actor to block @everyone webhook nuke raids."""
+        gid = str(guild.id)
+        if self.is_whitelisted(guild, culprit, feature="webhook_create"):
+            return
+        # Punish creator FIRST!
+        await self.execute_punishment(
+            guild, culprit, "ban",
+            "Anti-Nuke: Unauthorized webhook creation (possible webhook @everyone raid).",
+            log_channel="audit-antinuke", feature="webhook_create"
+        )
+        # Delete the rogue webhook(s)
+        try:
+            webhooks = await guild.webhooks()
+            deleted = 0
+            for wh in webhooks:
+                if (target_id is not None and str(wh.id) == str(target_id)) or (getattr(wh, "user", None) and wh.user.id == culprit.id):
+                    try:
+                        await wh.delete(reason="Anti-Nuke: Unauthorized rogue webhook removed.")
+                        deleted += 1
+                    except Exception:
+                        pass
+            if deleted > 0:
+                await self.log_security_event(guild, "audit-antinuke", discord.Embed(
+                    title="🧹 Rogue Webhook(s) Removed",
+                    description=f"Deleted **{deleted}** unauthorized webhook(s) created by {culprit.mention}.",
+                    color=discord.Color.green(),
+                    timestamp=discord.utils.utcnow()
+                ))
+        except Exception as e:
+            print(f"⚠️ [Anti-Nuke Webhook Cleanup] {e}")
+
     async def _alert_missing_audit_perm(self, guild: discord.Guild):
         gid = str(guild.id)
         now_m = time.monotonic()
@@ -941,6 +1123,43 @@ class Security(commands.Cog):
             return
 
         # Instant zero-delay nuke mitigation directly from the Gateway event!
+        # 1. Instant-punishment vectors (member_prune, webhook_create, bot_add)
+        if action == discord.AuditLogAction.member_prune:
+            if not self.is_whitelisted(guild, culprit, feature="prune"):
+                cfg = self.get_security_config(gid)
+                rule = cfg.get("instant", {}).get("prune", {})
+                if rule.get("enabled", True):
+                    await self.execute_punishment(
+                        guild, culprit, rule.get("punishment", "ban"),
+                        "Instant Punishment: Unauthorized member prune detected (real-time gateway guard).",
+                        log_channel="audit-antinuke", timeout_mins=rule.get("timeout_mins", 10), feature="prune"
+                    )
+            return
+
+        if action == discord.AuditLogAction.webhook_create:
+            await self._handle_rogue_webhook(guild, culprit, target_id=target_id)
+            return
+
+        if action == discord.AuditLogAction.bot_add:
+            if not self.is_whitelisted(guild, culprit, feature="bot_add"):
+                cfg = self.get_security_config(gid)
+                rule = cfg.get("instant", {}).get("bot_add", {})
+                if rule.get("enabled", True):
+                    if target_id is not None:
+                        bot_mem = guild.get_member(int(target_id))
+                        if bot_mem and bot_mem.bot:
+                            try:
+                                await bot_mem.kick(reason="Anti-Bot: Unauthorized bot addition.")
+                            except Exception:
+                                pass
+                    await self.execute_punishment(
+                        guild, culprit, rule.get("punishment", "kick"),
+                        f"Anti-Bot: Added unauthorized bot (`{target_id}`) without whitelist.",
+                        log_channel="audit-antinuke", timeout_mins=rule.get("timeout_mins", 10), feature="bot_add"
+                    )
+            return
+
+        # 2. Rate-limited vectors (channels, roles, bans, kicks)
         action_map = {
             discord.AuditLogAction.channel_create: "channel_create",
             discord.AuditLogAction.channel_delete: "channel_delete",
@@ -955,9 +1174,11 @@ class Security(commands.Cog):
         if self.is_whitelisted(guild, culprit, feature=feat):
             return
 
-        # Track spam channels created by this actor for auto-cleanup after banning
+        # Track spam channels/roles created by this actor for auto-cleanup after banning
         if feat == "channel_create" and target_id is not None:
             self._nuke_created_channels.setdefault((gid, str(culprit.id)), set()).add(int(target_id))
+        elif feat == "role_create" and target_id is not None:
+            self._nuke_created_roles.setdefault((gid, str(culprit.id)), set()).add(int(target_id))
 
         if self.record_action_and_check(guild.id, culprit.id, feat):
             cfg = self.get_security_config(gid)
@@ -978,6 +1199,8 @@ class Security(commands.Cog):
             )
             if punished and feat == "channel_create":
                 self._schedule_spam_channel_cleanup(guild, culprit.id)
+            elif punished and feat == "role_create":
+                self._schedule_spam_role_cleanup(guild, culprit.id)
 
     async def get_recent_audit_entry(
         self,
@@ -1080,12 +1303,17 @@ class Security(commands.Cog):
         entry = await self.get_recent_audit_entry(guild, discord.AuditLogAction.channel_delete, target_id=channel.id, fallback_any_fresh=is_burst)
         culprit = entry.user if entry else None
 
-        # Ban / mitigate FIRST before spending REST quota on logs!
+        # Ban / mitigate FIRST + auto-restore deleted channel/category with full settings & overwrites!
         if db.antinuke_active.get(gid, True) and culprit and not self.is_whitelisted(guild, culprit, feature="channel_delete"):
-            if self.record_action_and_check(guild.id, culprit.id, 'channel_delete'):
+            triggered = self.record_action_and_check(guild.id, culprit.id, 'channel_delete')
+            if triggered:
                 cfg = self.get_security_config(gid)
                 rule = cfg.get("limits", {}).get("channel_delete", {})
                 await self.execute_punishment(guild, culprit, rule.get("punishment", "ban"), "Anti-Nuke: Triggered channel deletion limit.", log_channel="audit-antinuke", timeout_mins=rule.get("timeout_mins", 10), feature="channel_delete")
+            # Auto-recreate channel/category if nuker hit limit OR was already punished in this nuke burst
+            was_punished = (time.monotonic() - self._punished_recently.get((gid, str(culprit.id)), 0.0)) < 20.0
+            if triggered or was_punished:
+                asyncio.create_task(self._restore_deleted_channel(guild, channel, culprit))
 
         # Suppress noisy individual embeds during a burst so REST quota stays free for stopping the nuker
         if is_burst:
@@ -1177,6 +1405,10 @@ class Security(commands.Cog):
                 cfg = self.get_security_config(gid)
                 rule = cfg.get("instant", {}).get("channel_rename", {})
                 if rule.get("enabled", False):
+                    try:
+                        await after.edit(name=before.name, reason="Anti-Nuke: Reverting unauthorized channel rename.")
+                    except Exception:
+                        pass
                     tm = rule.get("timeout_mins", 10)
                     await self.execute_punishment(guild, culprit, rule.get("punishment", "kick"), "Instant Punishment: Channel rename violation.", log_channel="audit-antinuke", timeout_mins=tm, feature="channel_rename")
 
@@ -1300,13 +1532,16 @@ class Security(commands.Cog):
         if self.is_whitelisted(guild, culprit, feature="role_delete"):
             return
 
-        should_punish = self.record_action_and_check(guild.id, culprit.id, 'role_delete')
-        if should_punish:
+        triggered = self.record_action_and_check(guild.id, culprit.id, 'role_delete')
+        if triggered:
             cfg = self.get_security_config(gid)
             rule = cfg.get("limits", {}).get("role_delete", {})
             punishment = rule.get("punishment", "ban")
             tm = rule.get("timeout_mins", 10)
             await self.execute_punishment(guild, culprit, punishment, "Anti-Nuke: Triggered role deletion limit.", log_channel="audit-antinuke", timeout_mins=tm, feature="role_delete")
+        was_punished = (time.monotonic() - self._punished_recently.get((gid, str(culprit.id)), 0.0)) < 20.0
+        if triggered or was_punished:
+            asyncio.create_task(self._restore_deleted_role(guild, role, culprit))
 
     @commands.Cog.listener()
     async def on_guild_role_create(self, role):
@@ -1346,13 +1581,16 @@ class Security(commands.Cog):
         if self.is_whitelisted(guild, culprit, feature="role_create"):
             return
 
+        self._nuke_created_roles.setdefault((gid, str(culprit.id)), set()).add(int(role.id))
         should_punish = self.record_action_and_check(guild.id, culprit.id, 'role_create')
         if should_punish:
             cfg = self.get_security_config(gid)
             rule = cfg.get("limits", {}).get("role_create", {})
             punishment = rule.get("punishment", "ban")
             tm = rule.get("timeout_mins", 10)
-            await self.execute_punishment(guild, culprit, punishment, "Anti-Nuke: Triggered role creation limit.", log_channel="audit-antinuke", timeout_mins=tm, feature="role_create")
+            punished = await self.execute_punishment(guild, culprit, punishment, "Anti-Nuke: Triggered role creation limit.", log_channel="audit-antinuke", timeout_mins=tm, feature="role_create")
+            if punished:
+                self._schedule_spam_role_cleanup(guild, culprit.id)
 
     @commands.Cog.listener()
     async def on_guild_role_update(self, before, after):
@@ -1360,9 +1598,19 @@ class Security(commands.Cog):
         gid = str(guild.id)
         antinuke_on = db.antinuke_active.get(gid, True)
         
-        # 1. Anti-Nuke: Check dangerous permissions added
-        had_dangerous = before.permissions.administrator or before.permissions.manage_guild or before.permissions.ban_members or before.permissions.manage_roles
-        has_dangerous = after.permissions.administrator or after.permissions.manage_guild or after.permissions.ban_members or after.permissions.manage_roles
+        # 1. Anti-Nuke: Check dangerous permissions added (including manage_channels, manage_webhooks, kick_members!)
+        had_dangerous = (
+            before.permissions.administrator or before.permissions.manage_guild or
+            before.permissions.ban_members or before.permissions.kick_members or
+            before.permissions.manage_roles or before.permissions.manage_channels or
+            before.permissions.manage_webhooks
+        )
+        has_dangerous = (
+            after.permissions.administrator or after.permissions.manage_guild or
+            after.permissions.ban_members or after.permissions.kick_members or
+            after.permissions.manage_roles or after.permissions.manage_channels or
+            after.permissions.manage_webhooks
+        )
         
         if not had_dangerous and has_dangerous:
             entry = await self.get_recent_audit_entry(guild, discord.AuditLogAction.role_update, target_id=after.id)
@@ -1437,6 +1685,16 @@ class Security(commands.Cog):
                 timestamp=discord.utils.utcnow()
             )
             await self.log_security_event(guild, "audit-roles", embed)
+            if before.name != after.name and antinuke_on and culprit and not self.is_whitelisted(guild, culprit, feature="role_rename"):
+                cfg = self.get_security_config(gid)
+                rule = cfg.get("instant", {}).get("role_rename", {})
+                if rule.get("enabled", False):
+                    try:
+                        await after.edit(name=before.name, reason="Anti-Nuke: Reverting unauthorized role rename.")
+                    except Exception:
+                        pass
+                    tm = rule.get("timeout_mins", 10)
+                    await self.execute_punishment(guild, culprit, rule.get("punishment", "kick"), "Instant Punishment: Role rename violation.", log_channel="audit-antinuke", timeout_mins=tm, feature="role_rename")
 
     @commands.Cog.listener()
     async def on_member_update(self, before, after):
@@ -1455,11 +1713,13 @@ class Security(commands.Cog):
             # Check if dangerous roles were added to the member
             dangerous_added = [
                 r for r in added_roles if (
-                    r.permissions.administrator or 
-                    r.permissions.manage_guild or 
-                    r.permissions.manage_roles or 
-                    r.permissions.ban_members or 
-                    r.permissions.manage_channels
+                    r.permissions.administrator or
+                    r.permissions.manage_guild or
+                    r.permissions.manage_roles or
+                    r.permissions.ban_members or
+                    r.permissions.kick_members or
+                    r.permissions.manage_channels or
+                    r.permissions.manage_webhooks
                 )
             ]
 
@@ -2223,8 +2483,29 @@ class Security(commands.Cog):
             if antinuke_on and culprit and not self.is_whitelisted(after, culprit, feature="server_rename"):
                 rule = cfg.get("instant", {}).get("server_rename", {})
                 if rule.get("enabled", True):
+                    try:
+                        await after.edit(name=before.name, reason="Anti-Nuke: Reverting unauthorized server rename.")
+                    except Exception:
+                        pass
                     tm = rule.get("timeout_mins", 10)
                     await self.execute_punishment(after, culprit, rule.get("punishment", "kick"), "Instant Punishment: Server rename violation.", timeout_mins=tm, feature="server_rename")
+
+        # Vanity URL Change (Anti-Vanity Theft!)
+        old_vanity = getattr(before, "vanity_url_code", None)
+        new_vanity = getattr(after, "vanity_url_code", None)
+        if old_vanity != new_vanity:
+            embed = discord.Embed(
+                title="🚨 Vanity URL Modified",
+                description=f"**Old Vanity:** `{old_vanity or 'None'}`\n**New Vanity:** `{new_vanity or 'None'}`\n**Modified By:** {mod_str}",
+                color=discord.Color.red(),
+                timestamp=discord.utils.utcnow()
+            )
+            await self.log_security_event(after, "audit-antinuke", embed)
+            if antinuke_on and culprit and not self.is_whitelisted(after, culprit, feature="vanity_change"):
+                rule = cfg.get("instant", {}).get("vanity_change", {})
+                if rule.get("enabled", False):
+                    tm = rule.get("timeout_mins", 10)
+                    await self.execute_punishment(after, culprit, rule.get("punishment", "ban"), "Instant Punishment: Unauthorized vanity URL modification.", timeout_mins=tm, feature="vanity_change")
 
         # Server Icon Change
         if before.icon != after.icon:
