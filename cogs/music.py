@@ -557,24 +557,21 @@ def _get_lowprio_js_path(rt_name: str, rt_path: str) -> str:
     if not shutil.which("nice"):
         return rt_path
     try:
+        import shlex
         import tempfile
         safe_name = re.sub(r"[^a-zA-Z0-9_]", "", rt_name) or "jsrt"
         wrapper_path = os.path.join(tempfile.gettempdir(), f"friday_lowprio_{safe_name}.sh")
-        quoted = rt_path.replace("'", "'"'"'")
-        script = (
-            "#!/bin/sh
-"
-            "if command -v ionice >/dev/null 2>&1; then
-"
-            f"    exec nice -n 19 ionice -c3 '{quoted}' "$@"
-"
-            "fi
-"
-            f"exec nice -n 19 '{quoted}' "$@"
-"
-        )
-        with open(wrapper_path, "w", encoding="utf-8", newline="
-") as f:
+        quoted = shlex.quote(rt_path)
+        nl = chr(10)
+        script = nl.join([
+            "#!/bin/sh",
+            "if command -v ionice >/dev/null 2>&1; then",
+            f'    exec nice -n 19 ionice -c3 {quoted} "$@"',
+            "fi",
+            f'exec nice -n 19 {quoted} "$@"',
+            "",
+        ])
+        with open(wrapper_path, "w", encoding="utf-8", newline=nl) as f:
             f.write(script)
         os.chmod(wrapper_path, 0o755)
         _LOWPRIO_RUNTIME_CACHE[rt_path] = wrapper_path
