@@ -77,6 +77,18 @@ class Security(commands.Cog):
         self.action_tracker = {}
         self.recent_joins = {}      # guild_id -> list of join timestamps
         self.message_tracker = {}   # guild_id -> user_id -> list of (timestamp, content)
+        # Pro real-time Anti-Nuke state (Wick/Security-style zero-delay architecture)
+        self._audit_locks = {}              # (gid, action) -> asyncio.Lock (coalesces REST calls during bursts)
+        self._audit_cache = {}              # (gid, action) -> (monotonic_ts, [entries])
+        self._gateway_audit_by_target = {}  # (gid, action, target_id) -> (monotonic_ts, entry)
+        self._gateway_audit_recent = {}     # (gid, action) -> deque/list of (monotonic_ts, entry)
+        self._burst_tracker = {}            # (gid, action_key) -> list of monotonic timestamps
+        self._burst_alerted = {}            # (gid, action_key) -> last_alert_ts
+        self._punishing_inflight = set()    # (gid, culprit_id, feature_or_action)
+        self._punished_recently = {}        # (gid, culprit_id) -> last_punish_ts
+        self._nuke_created_channels = {}    # (gid, culprit_id) -> set of channel_ids created by nuker
+        self._cleanup_tasks = {}            # (gid, culprit_id) -> asyncio.Task
+        self._perm_alerted = {}             # gid -> last_perm_alert_ts
         self.invite_regex = re.compile(r"(?:https?://)?(?:www\.)?(?:discord\.(?:gg|io|me|li)|discord(?:app)?\.com/invite|dsc\.gg)/[a-zA-Z0-9\-_]+", re.IGNORECASE)
         self.link_regex = re.compile(r"(?:https?://|www\.)[^\s]+", re.IGNORECASE)
 
@@ -378,21 +390,31 @@ class Security(commands.Cog):
                     print(f"⚠️ [Security Log Error] Failed sending to {channel_name} ({chan_id_int}) in {guild.name}: {e}")
 
     async def execute_punishment(self, guild: discord.Guild, culprit: discord.Member, punishment_type: str, reason: str, log_channel="audit-antinuke", timeout_mins=None, feature: str = None):
-        if self.is_whitelisted(guild, culprit, feature=feature):
+        if not culprit or self.is_whitelisted(guild, culprit, feature=feature):
             return False
-            
+
+        gid = str(guild.id)
+        cid = str(culprit.id)
+        now_m = time.monotonic()
+
+        # Deduplicate concurrent/repeat bans against the same nuker during a millisecond flood
+        # so Friday never wastes its 50 req/s REST budget banning the same bot 100 times!
+        is_severe = punishment_type in ("ban", "kick", "strip_roles")
+        recent_ts = self._punished_recently.get((gid, cid), 0.0)
+        if is_severe and (now_m - recent_ts) < 15.0:
+            return False
+        inflight_key = (gid, cid)
+        if is_severe:
+            if inflight_key in self._punishing_inflight:
+                return False
+            self._punishing_inflight.add(inflight_key)
+
         success = False
         action_name = punishment_type.upper()
-        gid = str(guild.id)
-        
-        # Resolve culprit to Member if passed as discord.User
+
+        # Resolve culprit to Member if passed as discord.User (ban works with Object/User directly too!)
         if not isinstance(culprit, discord.Member):
             mem = guild.get_member(culprit.id)
-            if not mem:
-                try:
-                    mem = await guild.fetch_member(culprit.id)
-                except Exception:
-                    mem = None
             if mem:
                 culprit = mem
 
@@ -406,14 +428,14 @@ class Security(commands.Cog):
         error_detail = None
         try:
             if punishment_type == "ban":
-                await guild.ban(culprit, reason=reason)
+                await guild.ban(culprit, reason=reason, delete_message_seconds=0)
                 success = True
             elif punishment_type == "kick":
                 if isinstance(culprit, discord.Member):
                     await guild.kick(culprit, reason=reason)
                     success = True
                 else:
-                    await guild.ban(culprit, reason=f"{reason} (Kicked via ban as user was not in cache)")
+                    await guild.ban(culprit, reason=f"{reason} (Kicked via ban as user was not in cache)", delete_message_seconds=0)
                     await guild.unban(culprit, reason="Unbanning after simulated kick")
                     success = True
             elif punishment_type == "strip_roles":
@@ -444,7 +466,7 @@ class Security(commands.Cog):
                 if isinstance(culprit, discord.Member):
                     await guild.kick(culprit, reason=reason)
                 else:
-                    await guild.ban(culprit, reason=reason)
+                    await guild.ban(culprit, reason=reason, delete_message_seconds=0)
                 success = True
         except discord.Forbidden:
             is_member = isinstance(culprit, discord.Member)
@@ -453,8 +475,8 @@ class Security(commands.Cog):
                 # Emergency mitigation: attempt to strip any subordinate dangerous roles below Friday
                 try:
                     subordinate_dangerous_roles = [
-                        r for r in culprit.roles 
-                        if (r.permissions.administrator or r.permissions.manage_guild or r.permissions.ban_members or r.permissions.manage_roles or r.permissions.manage_channels) 
+                        r for r in culprit.roles
+                        if (r.permissions.administrator or r.permissions.manage_guild or r.permissions.ban_members or r.permissions.manage_roles or r.permissions.manage_channels)
                         and r < guild.me.top_role
                     ]
                     if subordinate_dangerous_roles:
@@ -478,6 +500,11 @@ class Security(commands.Cog):
                 except discord.Forbidden:
                     pass
             success = False
+        finally:
+            if is_severe:
+                self._punishing_inflight.discard(inflight_key)
+                if success:
+                    self._punished_recently[(gid, cid)] = time.monotonic()
 
         status_text = '✅ Executed' if success else (f'❌ Blocked ({error_detail})' if error_detail else '❌ Action Blocked')
         embed = discord.Embed(
@@ -783,30 +810,262 @@ class Security(commands.Cog):
             )
             await interaction.response.send_message(embed=resp_embed, ephemeral=True)
 
-    async def get_recent_audit_entry(self, guild: discord.Guild, action: discord.AuditLogAction, target_id=None, max_age_seconds: int = 25, wait_delay: float = 1.0):
+    def _record_guild_burst(self, guild_id, action_key: str, window: float = 4.0) -> int:
+        """Track raw gateway event density in RAM so bursts suppress noisy logs and save REST quota."""
+        gid = str(guild_id)
+        key = (gid, action_key)
+        now_m = time.monotonic()
+        bucket = self._burst_tracker.get(key)
+        if bucket is None:
+            bucket = []
+            self._burst_tracker[key] = bucket
+        bucket.append(now_m)
+        cutoff = now_m - window
+        if len(bucket) > 300:
+            bucket[:] = [t for t in bucket if t >= cutoff]
+        else:
+            while bucket and bucket[0] < cutoff:
+                bucket.pop(0)
+        return len(bucket)
+
+    def _schedule_spam_channel_cleanup(self, guild: discord.Guild, culprit_id: int):
+        """After banning a channel-spam nuker, delete all spam channels they created cleanly."""
+        gid = str(guild.id)
+        cid = str(culprit_id)
+        key = (gid, cid)
+        existing = self._cleanup_tasks.get(key)
+        if existing and not existing.done():
+            return
+
+        async def _cleanup():
+            # Wait briefly so trailing in-flight channel creates from the banned bot land in our set
+            await asyncio.sleep(1.5)
+            protected = set()
+            for v in (db.server_logs.get(gid, {}) or {}).values():
+                if v:
+                    protected.add(str(v))
+            for active_cid in (db.tickets.get(gid, {}) or {}).get("active_tickets", {}).keys():
+                protected.add(str(active_cid))
+
+            chan_ids = list(self._nuke_created_channels.pop(key, set()))
+            if not chan_ids:
+                return
+            deleted = 0
+            for ch_id in chan_ids:
+                if str(ch_id) in protected:
+                    continue
+                ch = guild.get_channel(int(ch_id))
+                if not ch:
+                    continue
+                try:
+                    await ch.delete(reason="Anti-Nuke Auto-Cleanup: Spam channel created by banned nuker.")
+                    deleted += 1
+                    await asyncio.sleep(0.25)
+                except discord.NotFound:
+                    continue
+                except discord.HTTPException as http_err:
+                    if getattr(http_err, "status", None) == 429:
+                        await asyncio.sleep(1.5)
+                except Exception:
+                    continue
+
+            if deleted > 0:
+                embed = discord.Embed(
+                    title="🧹 Anti-Nuke Auto-Cleanup Complete",
+                    description=f"Removed **{deleted}** spam channel(s) created by <@{culprit_id}> (`{culprit_id}`).",
+                    color=discord.Color.green(),
+                    timestamp=discord.utils.utcnow()
+                )
+                await self.log_security_event(guild, "audit-antinuke", embed)
+
+        self._cleanup_tasks[key] = asyncio.create_task(_cleanup())
+
+    async def _alert_missing_audit_perm(self, guild: discord.Guild):
+        gid = str(guild.id)
+        now_m = time.monotonic()
+        if now_m - self._perm_alerted.get(gid, 0.0) < 300.0:
+            return
+        self._perm_alerted[gid] = now_m
+        msg = (
+            f"🚨 **Anti-Nuke Blind in `{guild.name}`!**\n"
+            f"Friday received **403 Forbidden** when reading **Audit Logs**.\n"
+            f"Please grant Friday **View Audit Log** (or **Administrator**) and place her role at the **top** of Server Settings → Roles."
+        )
+        print(f"⚠️ [Anti-Nuke] Missing View Audit Log permission in '{guild.name}' ({gid})")
+        try:
+            await self.log_security_event(guild, "audit-antinuke", discord.Embed(
+                title="🚨 Missing Audit Log Permission",
+                description=msg,
+                color=discord.Color.dark_red(),
+                timestamp=discord.utils.utcnow()
+            ))
+        except Exception:
+            pass
+        if guild.owner:
+            try:
+                await guild.owner.send(msg)
+            except Exception:
+                pass
+
+    @commands.Cog.listener()
+    async def on_audit_log_entry_create(self, entry: discord.AuditLogEntry):
         """
-        Safely retrieve the relevant audit log entry matching target_id within max_age_seconds.
-        Applies a slight propagation delay (wait_delay) to avoid reading stale logs before Discord's API updates.
+        Real-time WebSocket Gateway Audit Log listener (0ms latency, 0 REST calls, 0 429 risk!).
+        This is how professional Anti-Nuke bots (Wick / Security) catch millisecond nukes on action #1.
         """
+        guild = getattr(entry, "guild", None)
+        culprit = getattr(entry, "user", None)
+        if not guild or not culprit:
+            return
+        gid = str(guild.id)
+        action = entry.action
+        target_id = getattr(entry.target, "id", None)
+        now_m = time.monotonic()
+
+        # Populate instant RAM cache for all event listeners (eliminates 100x REST storms!)
+        if target_id is not None:
+            self._gateway_audit_by_target[(gid, action, str(target_id))] = (now_m, entry)
+            if len(self._gateway_audit_by_target) > 2000:
+                cutoff = now_m - 30.0
+                self._gateway_audit_by_target = {k: v for k, v in self._gateway_audit_by_target.items() if v[0] >= cutoff}
+
+        recent_list = self._gateway_audit_recent.setdefault((gid, action), [])
+        recent_list.append((now_m, entry))
+        if len(recent_list) > 50:
+            recent_list[:] = recent_list[-40:]
+
+        # Skip self/owner immediately
+        if not db.antinuke_active.get(gid, True):
+            return
+        if culprit.id == self.bot.user.id or culprit.id == guild.owner_id:
+            return
+
+        # Instant zero-delay nuke mitigation directly from the Gateway event!
+        action_map = {
+            discord.AuditLogAction.channel_create: "channel_create",
+            discord.AuditLogAction.channel_delete: "channel_delete",
+            discord.AuditLogAction.role_create: "role_create",
+            discord.AuditLogAction.role_delete: "role_delete",
+            discord.AuditLogAction.ban: "ban",
+            discord.AuditLogAction.kick: "kick",
+        }
+        feat = action_map.get(action)
+        if not feat:
+            return
+        if self.is_whitelisted(guild, culprit, feature=feat):
+            return
+
+        # Track spam channels created by this actor for auto-cleanup after banning
+        if feat == "channel_create" and target_id is not None:
+            self._nuke_created_channels.setdefault((gid, str(culprit.id)), set()).add(int(target_id))
+
+        if self.record_action_and_check(guild.id, culprit.id, feat):
+            cfg = self.get_security_config(gid)
+            rule = cfg.get("limits", {}).get(feat, {})
+            punishment = rule.get("punishment", "ban")
+            tm = rule.get("timeout_mins", 10)
+            reason_map = {
+                "channel_create": "Anti-Nuke: Triggered channel creation limit (real-time gateway guard).",
+                "channel_delete": "Anti-Nuke: Triggered channel deletion limit (real-time gateway guard).",
+                "role_create": "Anti-Nuke: Triggered role creation limit (real-time gateway guard).",
+                "role_delete": "Anti-Nuke: Triggered role deletion limit (real-time gateway guard).",
+                "ban": "Anti-Nuke: Triggered mass-ban limit (real-time gateway guard).",
+                "kick": "Anti-Nuke: Triggered mass-kick limit (real-time gateway guard).",
+            }
+            punished = await self.execute_punishment(
+                guild, culprit, punishment, reason_map[feat],
+                log_channel="audit-antinuke", timeout_mins=tm, feature=feat
+            )
+            if punished and feat == "channel_create":
+                self._schedule_spam_channel_cleanup(guild, culprit.id)
+
+    async def get_recent_audit_entry(
+        self,
+        guild: discord.Guild,
+        action: discord.AuditLogAction,
+        target_id=None,
+        max_age_seconds: int = 25,
+        wait_delay: float = 0.0,
+        fallback_any_fresh: bool = False,
+    ):
+        """
+        Zero-delay, Gateway-cache-first, lock-coalesced Audit Log resolver.
+        1. Checks real-time WebSocket cache (on_audit_log_entry_create) in <0.01ms with 0 REST calls.
+        2. Uses a per-(guild, action) asyncio.Lock + 0.7s snapshot cache (limit=25) so 200 simultaneous
+           events only trigger ~1-2 REST calls instead of blinding Friday with 429 Too Many Requests!
+        3. Explicitly reports 403 Forbidden / HTTP errors instead of swallowing them silently.
+        """
+        gid = str(guild.id)
+        now_m = time.monotonic()
+
+        # 1. Instant Gateway cache lookup (0ms, 0 API calls!)
+        if target_id is not None:
+            cached_t = self._gateway_audit_by_target.get((gid, action, str(target_id)))
+            if cached_t and (now_m - cached_t[0]) <= max_age_seconds:
+                return cached_t[1]
+
         if wait_delay > 0:
             await asyncio.sleep(wait_delay)
-        
-        try:
-            async for entry in guild.audit_logs(action=action, limit=6):
-                # Ensure the entry is fresh and not an old historical action
-                age = (discord.utils.utcnow() - entry.created_at).total_seconds()
+            now_m = time.monotonic()
+            if target_id is not None:
+                cached_t = self._gateway_audit_by_target.get((gid, action, str(target_id)))
+                if cached_t and (now_m - cached_t[0]) <= max_age_seconds:
+                    return cached_t[1]
+
+        if fallback_any_fresh:
+            rec_list = self._gateway_audit_recent.get((gid, action), [])
+            for ts, entry in reversed(rec_list):
+                if (now_m - ts) <= min(max_age_seconds, 15):
+                    return entry
+
+        # 2. Coalesced REST snapshot fetch (prevents 100x concurrent audit_logs 429 storms!)
+        lock_key = (gid, action)
+        lock = self._audit_locks.get(lock_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._audit_locks[lock_key] = lock
+
+        async with lock:
+            now_m = time.monotonic()
+            # Re-check Gateway cache after acquiring lock
+            if target_id is not None:
+                cached_t = self._gateway_audit_by_target.get((gid, action, str(target_id)))
+                if cached_t and (now_m - cached_t[0]) <= max_age_seconds:
+                    return cached_t[1]
+
+            entries = None
+            snap = self._audit_cache.get(lock_key)
+            if snap and (now_m - snap[0]) <= 0.7:
+                entries = snap[1]
+            else:
+                try:
+                    entries = [e async for e in guild.audit_logs(action=action, limit=25)]
+                    self._audit_cache[lock_key] = (time.monotonic(), entries)
+                except discord.Forbidden:
+                    await self._alert_missing_audit_perm(guild)
+                    return None
+                except discord.HTTPException as http_err:
+                    print(f"⚠️ [Anti-Nuke Audit Error] {guild.name} ({action}): HTTP {getattr(http_err, 'status', '?')} {http_err}")
+                    return None
+                except Exception as e:
+                    print(f"⚠️ [Anti-Nuke Audit Error] {guild.name} ({action}): {e}")
+                    return None
+
+            now_utc = discord.utils.utcnow()
+            first_fresh = None
+            for entry in entries:
+                age = (now_utc - entry.created_at).total_seconds()
                 if age > max_age_seconds:
                     continue
-                
-                # Match target ID if specified
+                if first_fresh is None:
+                    first_fresh = entry
                 if target_id is not None:
                     entry_target_id = getattr(entry.target, 'id', None)
                     if str(entry_target_id) != str(target_id):
                         continue
-                
                 return entry
-        except Exception:
-            pass
+            if fallback_any_fresh and first_fresh is not None:
+                return first_fresh
         return None
 
     # ───────────────────── Security Event Listeners ─────────────────────
@@ -815,12 +1074,33 @@ class Security(commands.Cog):
     async def on_guild_channel_delete(self, channel):
         guild = channel.guild
         gid = str(guild.id)
+        burst_count = self._record_guild_burst(gid, "channel_delete", window=4.0)
+        is_burst = burst_count >= 3
 
-        entry = await self.get_recent_audit_entry(guild, discord.AuditLogAction.channel_delete, target_id=channel.id)
+        entry = await self.get_recent_audit_entry(guild, discord.AuditLogAction.channel_delete, target_id=channel.id, fallback_any_fresh=is_burst)
         culprit = entry.user if entry else None
-        mod_str = self.format_actor(entry)
 
-        # Always log channel deletion to audit-channels (even if whitelisted or Anti-Nuke disabled)
+        # Ban / mitigate FIRST before spending REST quota on logs!
+        if db.antinuke_active.get(gid, True) and culprit and not self.is_whitelisted(guild, culprit, feature="channel_delete"):
+            if self.record_action_and_check(guild.id, culprit.id, 'channel_delete'):
+                cfg = self.get_security_config(gid)
+                rule = cfg.get("limits", {}).get("channel_delete", {})
+                await self.execute_punishment(guild, culprit, rule.get("punishment", "ban"), "Anti-Nuke: Triggered channel deletion limit.", log_channel="audit-antinuke", timeout_mins=rule.get("timeout_mins", 10), feature="channel_delete")
+
+        # Suppress noisy individual embeds during a burst so REST quota stays free for stopping the nuker
+        if is_burst:
+            now_m = time.monotonic()
+            if now_m - self._burst_alerted.get((gid, "channel_delete"), 0.0) > 10.0:
+                self._burst_alerted[(gid, "channel_delete")] = now_m
+                await self.log_security_event(guild, "audit-antinuke", discord.Embed(
+                    title="🚨 Channel Delete Burst Detected",
+                    description=f"**{burst_count}** channels deleted within 4s. Per-channel logs throttled to preserve anti-nuke speed.\n**Suspect:** {culprit.mention if culprit else 'Resolving...'}",
+                    color=discord.Color.red(),
+                    timestamp=discord.utils.utcnow()
+                ))
+            return
+
+        mod_str = self.format_actor(entry)
         embed = discord.Embed(
             title="📁 Channel Deleted",
             description=f"**Channel:** `#{channel.name}` (`{channel.id}`)\n**Deleted By:** {mod_str}",
@@ -829,29 +1109,43 @@ class Security(commands.Cog):
         )
         await self.log_security_event(guild, "audit-channels", embed)
 
-        if not db.antinuke_active.get(gid, True) or not culprit:
-            return
-        if self.is_whitelisted(guild, culprit, feature="channel_delete"):
-            return
-
-        should_punish = self.record_action_and_check(guild.id, culprit.id, 'channel_delete')
-        if should_punish:
-            cfg = self.get_security_config(gid)
-            rule = cfg.get("limits", {}).get("channel_delete", {})
-            punishment = rule.get("punishment", "ban")
-            tm = rule.get("timeout_mins", 10)
-            await self.execute_punishment(guild, culprit, punishment, "Anti-Nuke: Triggered channel deletion limit.", log_channel="audit-antinuke", timeout_mins=tm, feature="channel_delete")
-
     @commands.Cog.listener()
     async def on_guild_channel_create(self, channel):
         guild = channel.guild
         gid = str(guild.id)
+        burst_count = self._record_guild_burst(gid, "channel_create", window=4.0)
+        is_burst = burst_count >= 3
 
-        entry = await self.get_recent_audit_entry(guild, discord.AuditLogAction.channel_create, target_id=channel.id)
+        entry = await self.get_recent_audit_entry(guild, discord.AuditLogAction.channel_create, target_id=channel.id, fallback_any_fresh=is_burst)
+        if not entry and is_burst:
+            # One quick retry if audit log lags a fraction of a second behind the very first burst events
+            entry = await self.get_recent_audit_entry(guild, discord.AuditLogAction.channel_create, target_id=channel.id, wait_delay=0.25, fallback_any_fresh=True)
         culprit = entry.user if entry else None
-        mod_str = self.format_actor(entry)
 
-        # Always log channel creation to audit-channels
+        # Track + Ban / mitigate FIRST before spending REST quota on logs!
+        if db.antinuke_active.get(gid, True) and culprit and not self.is_whitelisted(guild, culprit, feature="channel_create"):
+            self._nuke_created_channels.setdefault((gid, str(culprit.id)), set()).add(int(channel.id))
+            if self.record_action_and_check(guild.id, culprit.id, 'channel_create'):
+                cfg = self.get_security_config(gid)
+                rule = cfg.get("limits", {}).get("channel_create", {})
+                punished = await self.execute_punishment(guild, culprit, rule.get("punishment", "ban"), "Anti-Nuke: Triggered channel creation limit.", log_channel="audit-antinuke", timeout_mins=rule.get("timeout_mins", 10), feature="channel_create")
+                if punished:
+                    self._schedule_spam_channel_cleanup(guild, culprit.id)
+
+        # Suppress noisy individual embeds during a burst so REST quota stays free for banning & cleanup!
+        if is_burst:
+            now_m = time.monotonic()
+            if now_m - self._burst_alerted.get((gid, "channel_create"), 0.0) > 10.0:
+                self._burst_alerted[(gid, "channel_create")] = now_m
+                await self.log_security_event(guild, "audit-antinuke", discord.Embed(
+                    title="🚨 Channel Creation Nuke Burst Detected",
+                    description=f"**{burst_count}** channels created within 4s. Per-channel logs suppressed to maximize ban & cleanup speed.\n**Suspect:** {culprit.mention if culprit else 'Resolving...'}",
+                    color=discord.Color.red(),
+                    timestamp=discord.utils.utcnow()
+                ))
+            return
+
+        mod_str = self.format_actor(entry)
         embed = discord.Embed(
             title="📁 Channel Created",
             description=f"**Channel:** {channel.mention} (`{channel.id}`)\n**Created By:** {mod_str}",
@@ -859,19 +1153,6 @@ class Security(commands.Cog):
             timestamp=discord.utils.utcnow()
         )
         await self.log_security_event(guild, "audit-channels", embed)
-
-        if not db.antinuke_active.get(gid, True) or not culprit:
-            return
-        if self.is_whitelisted(guild, culprit, feature="channel_create"):
-            return
-
-        should_punish = self.record_action_and_check(guild.id, culprit.id, 'channel_create')
-        if should_punish:
-            cfg = self.get_security_config(gid)
-            rule = cfg.get("limits", {}).get("channel_create", {})
-            punishment = rule.get("punishment", "ban")
-            tm = rule.get("timeout_mins", 10)
-            await self.execute_punishment(guild, culprit, punishment, "Anti-Nuke: Triggered channel creation limit.", log_channel="audit-antinuke", timeout_mins=tm, feature="channel_create")
 
     @commands.Cog.listener()
     async def on_guild_channel_update(self, before, after):
