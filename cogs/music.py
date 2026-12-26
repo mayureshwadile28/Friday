@@ -560,7 +560,7 @@ def _get_lowprio_js_path(rt_name: str, rt_path: str) -> str:
         import shlex
         import tempfile
         safe_name = re.sub(r"[^a-zA-Z0-9_]", "", rt_name) or "jsrt"
-        wrapper_path = os.path.join(tempfile.gettempdir(), f"friday_lowprio_v3_{safe_name}.sh")
+        wrapper_path = os.path.join(tempfile.gettempdir(), f"friday_lowprio_v4_{safe_name}.sh")
         quoted = shlex.quote(rt_path)
         nl = chr(10)
         lines = ["#!/bin/sh"]
@@ -569,8 +569,11 @@ def _get_lowprio_js_path(rt_name: str, rt_path: str) -> str:
             lines.append('export DENO_V8_FLAGS="--max-old-space-size=96"')
         lines.extend([
             'CMD=""',
+            'if command -v timeout >/dev/null 2>&1; then',
+            '    CMD="timeout -k 3 25"',
+            "fi",
             'if command -v taskset >/dev/null 2>&1 && [ "$(nproc 2>/dev/null || echo 1)" -ge 2 ]; then',
-            '    CMD="taskset -c 0"',
+            '    CMD="$CMD taskset -c 0"',
             "fi",
             'if command -v nice >/dev/null 2>&1; then',
             '    CMD="$CMD nice -n 19"',
@@ -3889,6 +3892,10 @@ class Music(commands.Cog):
                     info = await self.extract_audio_info(target_query)
                     if info and info.get("url"):
                         next_song.url = info["url"]
+                        if info.get("webpage_url"):
+                            next_song.webpage_url = info["webpage_url"]
+                        if info.get("title"):
+                            next_song.title = info["title"]
                         if not next_song.thumbnail:
                             next_song.thumbnail = info.get("thumbnail")
                         if not next_song.duration:
@@ -4482,31 +4489,31 @@ class Music(commands.Cog):
             await _send_prefix(embed=make_box_embed(title="VOLUME ADJUSTED", description=f"Master volume set to **{pct}%**.", status="info"))
 
     async def _enqueue_spotify_batch(self, guild_id: int, tracks: list, requester: discord.Member):
+        """Lazily enqueue Spotify playlist tracks in <10ms with ZERO eager yt-dlp/deno calls.
+
+        Previously, resolving all 50 tracks upfront spawned stacked deno subprocesses on timeouts
+        until the Linux OOM killer killed friday.service! Each track now resolves only when it plays.
+        """
         state = self.get_state(guild_id)
+        added = 0
         for t in tracks[:50]:
-            guild = self.bot.get_guild(guild_id)
-            vc = guild.voice_client if guild else None
-            if state.get("_stopping") or not vc or not vc.is_connected() or len(state.get("queue", [])) >= MAX_QUEUE_SIZE:
+            if state.get("_stopping") or len(state.get("queue", [])) >= MAX_QUEUE_SIZE:
                 break
-            try:
-                info = await self.extract_audio_info(t["search_query"])
-                if info:
-                    song = Song(
-                        title=info['title'],
-                        url=info['url'],
-                        webpage_url=info['webpage_url'],
-                        duration=info['duration'],
-                        requester=requester,
-                        thumbnail=info.get('thumbnail'),
-                        uploader=info.get('uploader', '')
-                    )
-                    self.enqueue_user_song(state, song)
-                    print(f"[Music] Enqueued Spotify batch track: '{song.title}' (queue: {len(state['queue'])})")
-            except ValueError:
-                break
-            except Exception as e:
-                print(f"[Music] Spotify batch track error for '{t.get('title')}': {e}")
-            await asyncio.sleep(0.5)
+            q = (t.get("search_query") or t.get("title") or "").strip()
+            if not q:
+                continue
+            song = Song(
+                title=str(t.get("title") or q),
+                url="",
+                webpage_url=q,
+                duration=0,
+                requester=requester,
+                thumbnail=None,
+                uploader=str(t.get("artist") or ""),
+            )
+            self.enqueue_user_song(state, song)
+            added += 1
+        print(f"[Music] Lazily queued {added} Spotify batch track(s) (queue: {len(state.get('queue', []))}) — zero OOM load!")
 
     @play.autocomplete('music')
     async def play_autocomplete(self, interaction: discord.Interaction, current: str):
