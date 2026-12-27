@@ -81,7 +81,8 @@ class VoiceLimitModal(discord.ui.Modal, title="Set User Limit"):
             await interaction.response.send_message(f"❌ Failed to update limit: {e}", ephemeral=True)
 
 class KickMemberSelect(discord.ui.Select):
-    def __init__(self, channel: discord.VoiceChannel, owner_id: int):
+    def __init__(self, cog_ref, channel: discord.VoiceChannel, owner_id: int):
+        self.cog_ref = cog_ref
         self.channel = channel
         self.owner_id = owner_id
         options = []
@@ -118,6 +119,12 @@ class KickMemberSelect(discord.ui.Select):
             return
         try:
             await member.move_to(None, reason=f"Disconnected by room owner ({interaction.user.name})")
+            # Revoke any per-member hidden/locked chat overwrite so kicked user cannot read VC chat
+            if channel_data.get("hidden") or channel_data.get("locked"):
+                try:
+                    await self.channel.set_permissions(member, overwrite=None, reason="Revoked access after kick from temp VC")
+                except Exception:
+                    pass
             await interaction.response.send_message(f"👞 Disconnected **{member.display_name}** from your room.", ephemeral=True)
         except discord.Forbidden:
             await interaction.response.send_message("❌ Friday lacks `Move Members` permission to disconnect them.", ephemeral=True)
@@ -125,9 +132,9 @@ class KickMemberSelect(discord.ui.Select):
             await interaction.response.send_message(f"❌ Error disconnecting member: {e}", ephemeral=True)
 
 class VoiceKickSelectView(discord.ui.View):
-    def __init__(self, channel: discord.VoiceChannel, owner_id: int):
+    def __init__(self, cog_ref, channel: discord.VoiceChannel, owner_id: int):
         super().__init__(timeout=60)
-        self.add_item(KickMemberSelect(channel, owner_id))
+        self.add_item(KickMemberSelect(cog_ref, channel, owner_id))
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item) -> None:
         print(f"[VoiceKickSelectView Error] {error}")
@@ -139,12 +146,84 @@ class VoiceKickSelectView(discord.ui.View):
         except Exception:
             pass
 
+class PermitMemberSelect(discord.ui.UserSelect):
+    def __init__(self, cog_ref, channel: discord.VoiceChannel, owner_id: int):
+        self.cog_ref = cog_ref
+        self.channel = channel
+        self.owner_id = owner_id
+        super().__init__(placeholder="Select member(s) to allow in this room & chat...", min_values=1, max_values=10)
+
+    async def callback(self, interaction: discord.Interaction):
+        channel_data = self.cog_ref.active_channels.get(str(self.channel.id), {})
+        owner_id = channel_data.get("owner_id", self.owner_id)
+        if interaction.user.id != owner_id:
+            await interaction.response.send_message("🔒 Access Denied: Only the room owner can add members.", ephemeral=True)
+            return
+
+        added = []
+        failed = []
+        for user in self.values:
+            try:
+                await self.channel.set_permissions(
+                    user,
+                    view_channel=True,
+                    connect=True,
+                    speak=True,
+                    stream=True,
+                    send_messages=True,
+                    read_message_history=True,
+                    reason=f"Added to temp VC by room owner ({interaction.user.name})"
+                )
+                added.append(user.mention)
+            except Exception:
+                failed.append(getattr(user, "display_name", str(user.id)))
+
+        parts = []
+        if added:
+            parts.append(f"✅ Granted **voice + chat** access to: {', '.join(added)}")
+        if failed:
+            parts.append(f"⚠️ Failed for: {', '.join(failed)}")
+        await interaction.response.send_message("\n".join(parts) or "No changes made.", ephemeral=True)
+
+class VoicePermitSelectView(discord.ui.View):
+    def __init__(self, cog_ref, channel: discord.VoiceChannel, owner_id: int):
+        super().__init__(timeout=60)
+        self.add_item(PermitMemberSelect(cog_ref, channel, owner_id))
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item) -> None:
+        print(f"[VoicePermitSelectView Error] {error}")
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.send_message("⚠️ An error occurred granting room access.", ephemeral=True)
+            else:
+                await interaction.followup.send("⚠️ An error occurred granting room access.", ephemeral=True)
+        except Exception:
+            pass
+
 class VoiceControlView(discord.ui.View):
-    def __init__(self, cog_ref, channel_id: int, owner_id: int):
+    def __init__(self, cog_ref, channel_id: int = None, owner_id: int = None, locked: bool = False, hidden: bool = False):
         super().__init__(timeout=None)
         self.cog_ref = cog_ref
         self.channel_id = channel_id
         self.owner_id = owner_id
+        # Apply per-channel visual state on newly sent/edited panels (never mutates the global persistent view)
+        for item in self.children:
+            if isinstance(item, discord.ui.Button):
+                if item.custom_id == "vc_btn_lock":
+                    item.label = "Unlock" if locked else "Lock"
+                    item.style = discord.ButtonStyle.danger if locked else discord.ButtonStyle.secondary
+                    item.emoji = "🔓" if locked else "🔒"
+                elif item.custom_id == "vc_btn_hide":
+                    item.label = "Unhide" if hidden else "Hide"
+                    item.style = discord.ButtonStyle.primary if hidden else discord.ButtonStyle.secondary
+                    item.emoji = "👁️"
+
+    def _resolve_room(self, interaction: discord.Interaction):
+        cid = self.channel_id or interaction.channel_id
+        channel = interaction.guild.get_channel(cid) if interaction.guild and cid else None
+        data = self.cog_ref.active_channels.get(str(cid), {}) if cid else {}
+        owner_id = data.get("owner_id", self.owner_id)
+        return cid, channel, data, owner_id
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item) -> None:
         print(f"[VoiceControlView Error on {item}] {error}")
@@ -157,47 +236,53 @@ class VoiceControlView(discord.ui.View):
             pass
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        channel_data = self.cog_ref.active_channels.get(str(self.channel_id))
-        current_owner_id = channel_data.get("owner_id") if channel_data else self.owner_id
-        
+        cid, channel, channel_data, current_owner_id = self._resolve_room(interaction)
+        if not channel:
+            await interaction.response.send_message("❌ This voice room no longer exists.", ephemeral=True)
+            return False
+
         # If user is clicking Claim button, allow check inside callback (only if owner left)
         custom_id = interaction.data.get("custom_id", "")
         if custom_id == "vc_btn_claim":
             return True
 
-        if interaction.user.id == current_owner_id:
+        if current_owner_id and interaction.user.id == current_owner_id:
             return True
 
+        owner_label = f"<@{current_owner_id}>" if current_owner_id else "the room owner"
         await interaction.response.send_message(
-            f"🔒 **Access Denied:** Only the voice room owner (<@{current_owner_id}>) who created this room can edit these settings.",
+            f"🔒 **Access Denied:** Only the voice room owner ({owner_label}) who created this room can edit these settings.",
             ephemeral=True
         )
         return False
 
     @discord.ui.button(label="Lock", style=discord.ButtonStyle.secondary, emoji="🔒", custom_id="vc_btn_lock")
     async def lock_toggle(self, interaction: discord.Interaction, button: discord.ui.Button):
-        channel = interaction.guild.get_channel(self.channel_id)
+        cid, channel, channel_data, owner_id = self._resolve_room(interaction)
         if not channel:
             await interaction.response.send_message("❌ Channel no longer exists.", ephemeral=True)
             return
 
-        channel_data = self.cog_ref.active_channels.get(str(self.channel_id), {})
         is_locked = channel_data.get("locked", False)
         new_locked = not is_locked
         channel_data["locked"] = new_locked
+        self.cog_ref.active_channels[str(cid)] = channel_data
+        db.temp_voice_active = self.cog_ref.active_channels
+        db.save_data()
 
         try:
-            # Overwrite connect permission for @everyone
             await channel.set_permissions(interaction.guild.default_role, connect=not new_locked)
-            # Ensure owner always has connect permission
-            await channel.set_permissions(interaction.user, connect=True)
-
-            button.label = "Unlock" if new_locked else "Lock"
-            button.style = discord.ButtonStyle.danger if new_locked else discord.ButtonStyle.secondary
-            button.emoji = "🔓" if new_locked else "🔒"
-
+            await channel.set_permissions(
+                interaction.user,
+                view_channel=True, connect=True, speak=True, stream=True,
+                send_messages=True, read_message_history=True
+            )
+            fresh_view = VoiceControlView(
+                self.cog_ref, channel_id=channel.id, owner_id=owner_id,
+                locked=new_locked, hidden=channel_data.get("hidden", False)
+            )
             status_msg = "🔒 Room is now **Locked**! Others cannot join without permission." if new_locked else "🔓 Room is now **Unlocked**! Anyone can join."
-            await interaction.response.edit_message(view=self)
+            await interaction.response.edit_message(view=fresh_view)
             await self.cog_ref.update_panel_embed(channel)
             await self.cog_ref.sync_channel_vc_roles(channel)
             await interaction.followup.send(status_msg, ephemeral=True)
@@ -208,26 +293,43 @@ class VoiceControlView(discord.ui.View):
 
     @discord.ui.button(label="Hide", style=discord.ButtonStyle.secondary, emoji="👁️", custom_id="vc_btn_hide")
     async def hide_toggle(self, interaction: discord.Interaction, button: discord.ui.Button):
-        channel = interaction.guild.get_channel(self.channel_id)
+        cid, channel, channel_data, owner_id = self._resolve_room(interaction)
         if not channel:
             await interaction.response.send_message("❌ Channel no longer exists.", ephemeral=True)
             return
 
-        channel_data = self.cog_ref.active_channels.get(str(self.channel_id), {})
         is_hidden = channel_data.get("hidden", False)
         new_hidden = not is_hidden
         channel_data["hidden"] = new_hidden
+        self.cog_ref.active_channels[str(cid)] = channel_data
+        db.temp_voice_active = self.cog_ref.active_channels
+        db.save_data()
 
         try:
             await channel.set_permissions(interaction.guild.default_role, view_channel=not new_hidden)
-            await channel.set_permissions(interaction.user, view_channel=True)
-
-            button.label = "Unhide" if new_hidden else "Hide"
-            button.style = discord.ButtonStyle.primary if new_hidden else discord.ButtonStyle.secondary
-            button.emoji = "👁️"
-
+            await channel.set_permissions(
+                interaction.user,
+                view_channel=True, connect=True, speak=True, stream=True,
+                send_messages=True, read_message_history=True
+            )
+            # Keep chat visible for anyone currently inside the hidden VC!
+            if new_hidden:
+                for m in get_human_members(channel):
+                    if m.id != interaction.user.id:
+                        try:
+                            await channel.set_permissions(
+                                m,
+                                view_channel=True, connect=True, speak=True, stream=True,
+                                send_messages=True, read_message_history=True
+                            )
+                        except Exception:
+                            pass
+            fresh_view = VoiceControlView(
+                self.cog_ref, channel_id=channel.id, owner_id=owner_id,
+                locked=channel_data.get("locked", False), hidden=new_hidden
+            )
             status_msg = "👁️ Room is now **Hidden** from the channel list!" if new_hidden else "👁️ Room is now **Visible** to everyone!"
-            await interaction.response.edit_message(view=self)
+            await interaction.response.edit_message(view=fresh_view)
             await self.cog_ref.update_panel_embed(channel)
             await self.cog_ref.sync_channel_vc_roles(channel)
             await interaction.followup.send(status_msg, ephemeral=True)
@@ -238,7 +340,7 @@ class VoiceControlView(discord.ui.View):
 
     @discord.ui.button(label="User Limit", style=discord.ButtonStyle.secondary, emoji="👥", custom_id="vc_btn_limit")
     async def set_limit(self, interaction: discord.Interaction, button: discord.ui.Button):
-        channel = interaction.guild.get_channel(self.channel_id)
+        _, channel, _, _ = self._resolve_room(interaction)
         if not channel:
             await interaction.response.send_message("❌ Channel no longer exists.", ephemeral=True)
             return
@@ -246,26 +348,33 @@ class VoiceControlView(discord.ui.View):
 
     @discord.ui.button(label="Rename", style=discord.ButtonStyle.secondary, emoji="✏️", custom_id="vc_btn_rename")
     async def rename_room(self, interaction: discord.Interaction, button: discord.ui.Button):
-        channel = interaction.guild.get_channel(self.channel_id)
+        _, channel, _, _ = self._resolve_room(interaction)
         if not channel:
             await interaction.response.send_message("❌ Channel no longer exists.", ephemeral=True)
             return
         await interaction.response.send_modal(VoiceRenameModal(channel, self.cog_ref))
 
-    @discord.ui.button(label="Kick Member", style=discord.ButtonStyle.secondary, emoji="🚫", custom_id="vc_btn_kick")
-    async def kick_member(self, interaction: discord.Interaction, button: discord.ui.Button):
-        channel = interaction.guild.get_channel(self.channel_id)
+    @discord.ui.button(label="Add Member", style=discord.ButtonStyle.primary, emoji="➕", custom_id="vc_btn_permit")
+    async def permit_member(self, interaction: discord.Interaction, button: discord.ui.Button):
+        _, channel, _, owner_id = self._resolve_room(interaction)
         if not channel:
             await interaction.response.send_message("❌ Channel no longer exists.", ephemeral=True)
             return
-        channel_data = self.cog_ref.active_channels.get(str(self.channel_id), {})
-        owner_id = channel_data.get("owner_id", self.owner_id)
-        view = VoiceKickSelectView(channel, owner_id)
+        view = VoicePermitSelectView(self.cog_ref, channel, owner_id)
+        await interaction.response.send_message("Select member(s) to grant **voice + chat** access to this room:", view=view, ephemeral=True)
+
+    @discord.ui.button(label="Kick Member", style=discord.ButtonStyle.secondary, emoji="🚫", custom_id="vc_btn_kick")
+    async def kick_member(self, interaction: discord.Interaction, button: discord.ui.Button):
+        _, channel, _, owner_id = self._resolve_room(interaction)
+        if not channel:
+            await interaction.response.send_message("❌ Channel no longer exists.", ephemeral=True)
+            return
+        view = VoiceKickSelectView(self.cog_ref, channel, owner_id)
         await interaction.response.send_message("Select a member from the dropdown below to disconnect them:", view=view, ephemeral=True)
 
     @discord.ui.button(label="Claim Room", style=discord.ButtonStyle.success, emoji="👑", custom_id="vc_btn_claim")
     async def claim_room(self, interaction: discord.Interaction, button: discord.ui.Button):
-        channel = interaction.guild.get_channel(self.channel_id)
+        cid, channel, channel_data, current_owner_id = self._resolve_room(interaction)
         if not channel:
             await interaction.response.send_message("❌ Channel no longer exists.", ephemeral=True)
             return
@@ -275,8 +384,6 @@ class VoiceControlView(discord.ui.View):
             await interaction.response.send_message("❌ You must be inside this voice room to claim it.", ephemeral=True)
             return
 
-        channel_data = self.cog_ref.active_channels.get(str(self.channel_id), {})
-        current_owner_id = channel_data.get("owner_id")
         current_owner = channel.guild.get_member(current_owner_id) if current_owner_id else None
 
         # If current owner is still inside the VC
@@ -289,13 +396,17 @@ class VoiceControlView(discord.ui.View):
 
         # Transfer ownership
         channel_data["owner_id"] = interaction.user.id
-        self.owner_id = interaction.user.id
+        self.cog_ref.active_channels[str(cid)] = channel_data
         db.temp_voice_active = self.cog_ref.active_channels
         db.save_data()
 
-        # Grant full room manage permissions to new owner
+        # Grant full room & chat manage permissions to new owner
         try:
-            await channel.set_permissions(interaction.user, connect=True, speak=True, stream=True, view_channel=True)
+            await channel.set_permissions(
+                interaction.user,
+                connect=True, speak=True, stream=True, view_channel=True,
+                send_messages=True, read_message_history=True
+            )
         except Exception:
             pass
 
@@ -339,6 +450,8 @@ class TempVoice(commands.Cog):
         self._creation_locks = set()
 
     async def cog_load(self):
+        # Register persistent view once so ALL temp VC buttons stay alive across restarts until VC deletion!
+        self.bot.add_view(VoiceControlView(self))
         asyncio.create_task(self.sync_all_guilds_on_ready())
 
     async def sync_all_guilds_on_ready(self):
@@ -534,7 +647,7 @@ class TempVoice(commands.Cog):
             embed.add_field(name="👥 User Limit", value=limit_str, inline=True)
             embed.add_field(
                 name="🛠️ Quick Actions",
-                value="• **Lock/Unlock**: Prevent strangers from joining\n• **Hide/Unhide**: Toggle visibility on server list\n• **User Limit**: Set max occupants\n• **Rename**: Change room name\n• **Kick**: Disconnect unwanted members\n• **Claim**: Take ownership if owner leaves",
+                value="• **Lock/Unlock**: Prevent strangers from joining\n• **Hide/Unhide**: Toggle visibility on server list\n• **Add Member**: Grant voice + chat access to someone\n• **User Limit**: Set max occupants\n• **Rename**: Change room name\n• **Kick**: Disconnect & revoke access\n• **Claim**: Take ownership if owner leaves",
                 inline=False
             )
             embed.set_footer(text="Friday Voice Hub • Channel auto-deletes when empty")
@@ -559,6 +672,25 @@ class TempVoice(commands.Cog):
         # Bots do not trigger Join-to-Create room spawning or receive the public VC role
         if member.bot:
             return
+
+        # Auto-grant VC text-chat visibility & send permissions if a member joins a hidden/locked temp VC
+        # (e.g., dragged in by room owner or added with Connect-only permission)
+        if after.channel and (not before.channel or before.channel.id != after.channel.id):
+            vc_data = self.active_channels.get(str(after.channel.id))
+            if vc_data and (vc_data.get("hidden") or vc_data.get("locked")):
+                try:
+                    await after.channel.set_permissions(
+                        member,
+                        view_channel=True,
+                        connect=True,
+                        speak=True,
+                        stream=True,
+                        send_messages=True,
+                        read_message_history=True,
+                        reason="Auto-grant chat & voice access inside hidden/locked temp VC"
+                    )
+                except Exception:
+                    pass
 
         # Sync Public VC ("In VC") role for ANY public voice channel (normal or Join-to-Create)
         # Private / hidden / locked VCs are strictly ignored.
@@ -607,6 +739,8 @@ class TempVoice(commands.Cog):
                         speak=True,
                         stream=True,
                         view_channel=True,
+                        send_messages=True,
+                        read_message_history=True,
                         move_members=True,
                         mute_members=True
                     ),
@@ -665,7 +799,7 @@ class TempVoice(commands.Cog):
                 embed.add_field(name="👥 User Limit", value="Unlimited" if user_limit == 0 else f"{user_limit} users", inline=True)
                 embed.add_field(
                     name="🛠️ Quick Actions",
-                    value="• **Lock/Unlock**: Prevent strangers from joining\n• **Hide/Unhide**: Toggle visibility on server list\n• **User Limit**: Set max occupants\n• **Rename**: Change room name\n• **Kick**: Disconnect unwanted members\n• **Claim**: Take ownership if owner leaves",
+                    value="• **Lock/Unlock**: Prevent strangers from joining\n• **Hide/Unhide**: Toggle visibility on server list\n• **Add Member**: Grant voice + chat access to someone\n• **User Limit**: Set max occupants\n• **Rename**: Change room name\n• **Kick**: Disconnect & revoke access\n• **Claim**: Take ownership if owner leaves",
                     inline=False
                 )
                 embed.set_footer(text="Friday Voice Hub • Channel auto-deletes when empty")
@@ -826,8 +960,14 @@ class TempVoice(commands.Cog):
             return
 
         data["locked"] = True
+        db.temp_voice_active = self.active_channels
+        db.save_data()
         await vc.set_permissions(interaction.guild.default_role, connect=False)
-        await vc.set_permissions(interaction.user, connect=True)
+        await vc.set_permissions(
+            interaction.user,
+            view_channel=True, connect=True, speak=True, stream=True,
+            send_messages=True, read_message_history=True
+        )
         await self.update_panel_embed(vc)
         await self.sync_channel_vc_roles(vc)
         await interaction.response.send_message("🔒 Your room is now **Locked**! Others cannot join.", ephemeral=True)
@@ -848,6 +988,8 @@ class TempVoice(commands.Cog):
             return
 
         data["locked"] = False
+        db.temp_voice_active = self.active_channels
+        db.save_data()
         await vc.set_permissions(interaction.guild.default_role, connect=True)
         await self.update_panel_embed(vc)
         await self.sync_channel_vc_roles(vc)
@@ -869,8 +1011,24 @@ class TempVoice(commands.Cog):
             return
 
         data["hidden"] = True
+        db.temp_voice_active = self.active_channels
+        db.save_data()
         await vc.set_permissions(interaction.guild.default_role, view_channel=False)
-        await vc.set_permissions(interaction.user, view_channel=True)
+        await vc.set_permissions(
+            interaction.user,
+            view_channel=True, connect=True, speak=True, stream=True,
+            send_messages=True, read_message_history=True
+        )
+        for m in get_human_members(vc):
+            if m.id != interaction.user.id:
+                try:
+                    await vc.set_permissions(
+                        m,
+                        view_channel=True, connect=True, speak=True, stream=True,
+                        send_messages=True, read_message_history=True
+                    )
+                except Exception:
+                    pass
         await self.update_panel_embed(vc)
         await self.sync_channel_vc_roles(vc)
         await interaction.response.send_message("👁️ Your room is now **Hidden** from the channel list!", ephemeral=True)
@@ -891,6 +1049,8 @@ class TempVoice(commands.Cog):
             return
 
         data["hidden"] = False
+        db.temp_voice_active = self.active_channels
+        db.save_data()
         await vc.set_permissions(interaction.guild.default_role, view_channel=True)
         await self.update_panel_embed(vc)
         await self.sync_channel_vc_roles(vc)
@@ -989,7 +1149,13 @@ class TempVoice(commands.Cog):
             return
 
         data["owner_id"] = interaction.user.id
-        await vc.set_permissions(interaction.user, connect=True, speak=True, stream=True, view_channel=True)
+        db.temp_voice_active = self.active_channels
+        db.save_data()
+        await vc.set_permissions(
+            interaction.user,
+            connect=True, speak=True, stream=True, view_channel=True,
+            send_messages=True, read_message_history=True
+        )
         await self.update_panel_embed(vc)
         await interaction.response.send_message(f"👑 You have successfully claimed ownership of **{vc.name}**!")
 
