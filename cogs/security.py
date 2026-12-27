@@ -6,6 +6,7 @@ import time
 import datetime
 import re
 import copy
+import difflib
 from database import db
 import live_monitor
 
@@ -64,13 +65,83 @@ DEFAULT_SECURITY_CONFIG = {
     },
     "antispam": {
         "enabled": True,
-        "rate_limit": 5,
-        "time_window": 4,
+        "rate_limit": 4,
+        "time_window": 2,
         "duplicate_limit": 3,
         "newline_limit": 4,
         "action": "timeout"
     }
 }
+
+class AntiPurgeDecisionView(discord.ui.View):
+    """Owner decision buttons when a verified bot or non-whitelisted member purges >= 100 messages."""
+    def __init__(self, cog, guild_id: int, culprit_id: int, culprit_name: str, count: int):
+        super().__init__(timeout=86400)
+        self.cog = cog
+        self.guild_id = int(guild_id)
+        self.culprit_id = int(culprit_id)
+        self.culprit_name = culprit_name
+        self.count = count
+        self.decided = False
+
+    def _is_owner(self, interaction: discord.Interaction, guild: discord.Guild) -> bool:
+        if guild and interaction.user.id == guild.owner_id:
+            return True
+        if getattr(self.cog.bot, "owner_id", None) and interaction.user.id == self.cog.bot.owner_id:
+            return True
+        return False
+
+    def _disable_all(self):
+        for item in self.children:
+            item.disabled = True
+
+    @discord.ui.button(label="Ban / Take Action", style=discord.ButtonStyle.danger, emoji="🔨")
+    async def ban_actor(self, interaction: discord.Interaction, button: discord.ui.Button):
+        guild = self.cog.bot.get_guild(self.guild_id)
+        if not guild or not self._is_owner(interaction, guild):
+            await interaction.response.send_message("⛔ Only the Server Owner can decide this.", ephemeral=True)
+            return
+        if self.decided:
+            await interaction.response.send_message("Already handled.", ephemeral=True)
+            return
+        self.decided = True
+        self._disable_all()
+        target = guild.get_member(self.culprit_id) or discord.Object(id=self.culprit_id)
+        ok = await self.cog.execute_punishment(
+            guild, target, "ban",
+            f"Owner approved Anti-Purge ban ({self.count} messages purged).",
+            log_channel="audit-antinuke", feature="message_bulk_delete"
+        )
+        status = f"🔨 **Banned** `{self.culprit_name}` (`{self.culprit_id}`)." if ok else f"⚠️ Failed to ban `{self.culprit_name}` (check role hierarchy)."
+        await interaction.response.edit_message(content=status, view=self)
+
+    @discord.ui.button(label="Ignore Once", style=discord.ButtonStyle.secondary, emoji="✅")
+    async def ignore_once(self, interaction: discord.Interaction, button: discord.ui.Button):
+        guild = self.cog.bot.get_guild(self.guild_id)
+        if not guild or not self._is_owner(interaction, guild):
+            await interaction.response.send_message("⛔ Only the Server Owner can decide this.", ephemeral=True)
+            return
+        self.decided = True
+        self._disable_all()
+        await interaction.response.edit_message(content=f"✅ Ignored this purge by `{self.culprit_name}` (will still notify next time).", view=self)
+
+    @discord.ui.button(label="Allow Future Purges", style=discord.ButtonStyle.success, emoji="🛡️")
+    async def whitelist_future(self, interaction: discord.Interaction, button: discord.ui.Button):
+        guild = self.cog.bot.get_guild(self.guild_id)
+        if not guild or not self._is_owner(interaction, guild):
+            await interaction.response.send_message("⛔ Only the Server Owner can decide this.", ephemeral=True)
+            return
+        self.decided = True
+        self._disable_all()
+        gid_s = str(self.guild_id)
+        if not hasattr(db, "feature_whitelists") or not isinstance(db.feature_whitelists, dict):
+            db.feature_whitelists = {}
+        fw = db.feature_whitelists.setdefault(gid_s, {})
+        lst = fw.setdefault("message_bulk_delete", [])
+        if self.culprit_id not in lst and str(self.culprit_id) not in [str(x) for x in lst]:
+            lst.append(self.culprit_id)
+            db.save_data()
+        await interaction.response.edit_message(content=f"🛡️ Whitelisted `{self.culprit_name}` (`{self.culprit_id}`) for future bulk purges.", view=self)
 
 class Security(commands.Cog):
     def __init__(self, bot):
@@ -105,6 +176,9 @@ class Security(commands.Cog):
         self._perm_alerted = {}             # gid -> last_perm_alert_ts
         self._webhook_alerted = {}          # (gid, culprit_id) -> last_ts
         self._webhook_spam_inflight = set() # (gid, webhook_id) -> active cleanup
+        self._last_mention_msg = {}         # (gid, uid) -> (frozenset(mention_ids), norm_text, ts)
+        self._purge_counts = {}             # (gid, uid) -> list of (ts, count)
+        self._purge_alerted = {}            # (gid, uid) -> last_alert_ts
         self._last_punish_prune = 0.0
         self.invite_regex = re.compile(r"(?:https?://)?(?:www\.)?(?:discord\.(?:gg|io|me|li)|discord(?:app)?\.com/invite|dsc\.gg)/[a-zA-Z0-9\-_]+", re.IGNORECASE)
         self.link_regex = re.compile(r"(?:https?://|www\.)[^\s]+", re.IGNORECASE)
@@ -1469,6 +1543,82 @@ class Security(commands.Cog):
             await self._handle_rogue_webhook(guild, culprit, target_id=target_id)
             return
 
+        if action == discord.AuditLogAction.message_bulk_delete:
+            if not self.is_whitelisted(guild, culprit, feature="message_bulk_delete"):
+                extra = getattr(entry, "extra", None)
+                deleted_cnt = 0
+                try:
+                    deleted_cnt = int(getattr(extra, "count", 0) or 0)
+                except Exception:
+                    deleted_cnt = 0
+                if deleted_cnt <= 0:
+                    deleted_cnt = 1
+                is_bot = bool(getattr(culprit, "bot", False))
+                pub_flags = getattr(culprit, "public_flags", None)
+                is_verified = bool(getattr(pub_flags, "verified_bot", False))
+
+                # Unverified bot bulk-deleting -> instant BAN!
+                if is_bot and not is_verified:
+                    await self.execute_punishment(
+                        guild, culprit, "ban",
+                        f"Anti-Purge: Unverified bot bulk-deleted {deleted_cnt} message(s).",
+                        log_channel="audit-antinuke", feature="message_bulk_delete"
+                    )
+                    return
+
+                # Verified bot or non-whitelisted member: track rolling 60s purge total; alert owner at >= 100!
+                p_key = (gid, str(culprit.id))
+                bucket = self._purge_counts.setdefault(p_key, [])
+                bucket.append((now_m, deleted_cnt))
+                bucket[:] = [(ts, c) for ts, c in bucket if (now_m - ts) <= 60.0]
+                total_60s = sum(c for _, c in bucket)
+                if total_60s >= 100 and (now_m - self._purge_alerted.get(p_key, 0.0)) >= 30.0:
+                    self._purge_alerted[p_key] = now_m
+                    label = "Verified Bot" if is_verified else "Member"
+                    embed = discord.Embed(
+                        title="⚠️ Anti-Purge Alert — Owner Decision Required",
+                        description=(
+                            f"**Server:** {guild.name}\n"
+                            f"**Actor ({label}):** {culprit.mention} (`{culprit.name}` • `{culprit.id}`)\n"
+                            f"**Messages Purged (60s):** `{total_60s}`\n\n"
+                            "Choose whether to **ban**, **ignore once**, or **whitelist future purges**."
+                        ),
+                        color=discord.Color.orange(),
+                        timestamp=discord.utils.utcnow()
+                    )
+                    view = AntiPurgeDecisionView(self, guild.id, culprit.id, getattr(culprit, "name", str(culprit.id)), total_60s)
+                    sent_dm = False
+                    if guild.owner:
+                        try:
+                            await guild.owner.send(embed=embed, view=view)
+                            sent_dm = True
+                        except Exception:
+                            sent_dm = False
+                    if not sent_dm:
+                        sent_in_log = False
+                        log_cid = db.server_logs.get(gid, {}).get("audit-antinuke")
+                        if log_cid:
+                            lch = guild.get_channel(int(log_cid))
+                            if lch:
+                                try:
+                                    await lch.send(content=guild.owner.mention if guild.owner else None, embed=embed, view=view)
+                                    sent_in_log = True
+                                except Exception:
+                                    pass
+                        if not sent_in_log:
+                            await self.log_security_event(guild, "audit-antinuke", embed)
+                    try:
+                        live_monitor.record_security(guild.id)
+                        live_monitor.log_event(
+                            guild.id, "antinuke",
+                            f"Anti-Purge alert: {getattr(culprit, 'name', culprit.id)} purged {total_60s} msgs",
+                            f"Type: {label} · Waiting owner decision",
+                            level="warn", actor=str(culprit.id)
+                        )
+                    except Exception:
+                        pass
+            return
+
         if action == discord.AuditLogAction.bot_add:
             if not self.is_whitelisted(guild, culprit, feature="bot_add"):
                 cfg = self.get_security_config(gid)
@@ -2428,8 +2578,8 @@ class Security(commands.Cog):
             if not antispam.get("enabled", True):
                 return
             now = time.time()
-            window = float(antispam.get("time_window", 4) or 4)
-            rate_limit = max(2, int(antispam.get("rate_limit", 5) or 5))
+            window = float(antispam.get("time_window", 2) or 2)
+            rate_limit = max(2, int(antispam.get("rate_limit", 4) or 4))
             dup_limit = max(2, int(antispam.get("duplicate_limit", 3) or 3))
             wh_key = f"wh:{webhook_id}"
             bucket = self.message_tracker.setdefault(gid, {}).setdefault(wh_key, [])
@@ -2463,8 +2613,8 @@ class Security(commands.Cog):
                 return
             now = time.time()
             uid = str(author.id)
-            window = float(antispam.get("time_window", 4) or 4)
-            rate_limit = max(6, int(antispam.get("rate_limit", 5) or 5) + 2)
+            window = float(antispam.get("time_window", 2) or 2)
+            rate_limit = max(6, int(antispam.get("rate_limit", 4) or 4) + 2)
             dup_limit = max(4, int(antispam.get("duplicate_limit", 3) or 3) + 1)
             newline_limit = max(2, int(antispam.get("newline_limit", 4) or 4))
 
@@ -2682,7 +2832,21 @@ class Security(commands.Cog):
             raw_mentions = len(raw_user_mentions) + len(raw_role_mentions)
             total_mentions = max(unique_mentions, raw_mentions)
             mention_limit = int(mention_rule.get("limit", 5) or 5)
-            if total_mentions >= mention_limit:
+            # Smart repeated-mention check: if next message within 8s pings the SAME user(s)/role(s)
+            # with matching or very similar text, catch it even if spaced slower than the 2s window!
+            repeated_mention_hit = False
+            if raw_user_mentions or raw_role_mentions:
+                m_targets = frozenset(raw_user_mentions + raw_role_mentions)
+                norm_txt = re.sub(r'\s+', ' ', raw_content.strip().lower())
+                mk = (gid, str(author.id))
+                now_m = time.monotonic()
+                prev = self._last_mention_msg.get(mk)
+                if prev and (now_m - prev[2]) <= 8.0 and (m_targets & prev[0]):
+                    sim = difflib.SequenceMatcher(None, norm_txt, prev[1]).ratio()
+                    if norm_txt == prev[1] or sim >= 0.75:
+                        repeated_mention_hit = True
+                self._last_mention_msg[mk] = (m_targets, norm_txt, now_m)
+            if total_mentions >= mention_limit or repeated_mention_hit:
                 if self.is_whitelisted(guild, author, feature="mention"):
                     return
                 try:
@@ -2691,7 +2855,12 @@ class Security(commands.Cog):
                     pass
                 punishment = mention_rule.get("punishment", "timeout")
                 tm = mention_rule.get("timeout_mins", 10)
-                await self.execute_punishment(guild, author, punishment, f"Anti-Mention: Exceeded mass mention limit ({total_mentions} mentions in one message).", log_channel="audit-antispam", timeout_mins=tm, feature="mention")
+                m_reason = (
+                    "Anti-Mention: Repeated matching mention message within 8s."
+                    if (repeated_mention_hit and total_mentions < mention_limit)
+                    else f"Anti-Mention: Exceeded mass mention limit ({total_mentions} mentions in one message)."
+                )
+                await self.execute_punishment(guild, author, punishment, m_reason, log_channel="audit-antispam", timeout_mins=tm, feature="mention")
                 return
 
         # 5. Anti-Spam Rate Flood, Duplicate Flood & Anti-Paragraph (Shift+Enter vertical wall)
@@ -2699,8 +2868,8 @@ class Security(commands.Cog):
         if antispam.get("enabled", True):
             now = time.time()
             uid = str(author.id)
-            window = antispam.get("time_window", 4)
-            rate_limit = antispam.get("rate_limit", 5)
+            window = antispam.get("time_window", 2)
+            rate_limit = antispam.get("rate_limit", 4)
             dup_limit = antispam.get("duplicate_limit", 3)
             newline_limit = max(2, int(antispam.get("newline_limit", 4) or 4))
             action = antispam.get("action", "timeout")

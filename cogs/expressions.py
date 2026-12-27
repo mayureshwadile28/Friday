@@ -138,6 +138,149 @@ def optimize_emoji_bytes(img_bytes: bytes, is_animated: bool = False, max_bytes:
         return img_bytes
 
 
+def optimize_sticker_bytes(img_bytes: bytes, max_bytes: int = 512 * 1024) -> bytes:
+    """Convert/resize PNG/GIF/WebP bytes into a Discord-valid 320x320 PNG sticker (<= 512 KB)."""
+    try:
+        with Image.open(io.BytesIO(img_bytes)) as im:
+            im = im.convert("RGBA")
+            im.thumbnail((320, 320), Image.Resampling.LANCZOS)
+            canvas = Image.new("RGBA", (320, 320), (0, 0, 0, 0))
+            offset = ((320 - im.width) // 2, (320 - im.height) // 2)
+            canvas.paste(im, offset, im)
+            buf = io.BytesIO()
+            canvas.save(buf, format="PNG", optimize=True)
+            data = buf.getvalue()
+            if len(data) <= max_bytes:
+                return data
+            # Quantize slightly if still over 512 KB
+            buf = io.BytesIO()
+            canvas.convert("P", palette=Image.Palette.ADAPTIVE, colors=128).save(buf, format="PNG", optimize=True)
+            return buf.getvalue()
+    except Exception:
+        return img_bytes
+
+def get_guild_expression_limits(guild: discord.Guild) -> dict:
+    """Return exact Discord slot limits & remaining free slots by server Boost Tier."""
+    tier = int(getattr(guild, "premium_tier", 0) or 0)
+    emoji_cap = {0: 50, 1: 100, 2: 150, 3: 250}.get(tier, 50)
+    sticker_cap = {0: 5, 1: 15, 2: 30, 3: 60}.get(tier, 5)
+    emojis = list(getattr(guild, "emojis", []) or [])
+    static_used = sum(1 for e in emojis if not getattr(e, "animated", False))
+    anim_used = sum(1 for e in emojis if getattr(e, "animated", False))
+    stickers_used = len(getattr(guild, "stickers", []) or [])
+    return {
+        "tier": tier,
+        "static_used": static_used, "static_cap": emoji_cap, "static_free": max(0, emoji_cap - static_used),
+        "anim_used": anim_used, "anim_cap": emoji_cap, "anim_free": max(0, emoji_cap - anim_used),
+        "sticker_used": stickers_used, "sticker_cap": sticker_cap, "sticker_free": max(0, sticker_cap - stickers_used),
+    }
+
+class StealPreviewView(discord.ui.View):
+    """Interactive preview allowing Admin/Owner to steal a single emoji or sticker as Emoji or Sticker."""
+    def __init__(self, cog, author_id: int, guild: discord.Guild, item: dict, kind: str, limits: dict):
+        super().__init__(timeout=60)
+        self.cog = cog
+        self.author_id = author_id
+        self.guild = guild
+        self.item = item          # {"name", "url", "animated", "is_lottie"}
+        self.kind = kind          # "emoji" or "sticker"
+        self.limits = limits
+        self.done = False
+
+        can_emoji = (limits["anim_free"] > 0 if item.get("animated") else limits["static_free"] > 0) and not item.get("is_lottie")
+        can_sticker = (limits["sticker_free"] > 0) and not item.get("is_lottie")
+
+        for child in self.children:
+            if isinstance(child, discord.ui.Button):
+                if child.custom_id == "steal_as_emoji":
+                    child.disabled = not can_emoji
+                elif child.custom_id == "steal_as_sticker":
+                    child.disabled = not can_sticker
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("Only the admin/owner who ran this command can use these buttons.", ephemeral=True)
+            return False
+        return True
+
+    def _disable_all(self):
+        for c in self.children:
+            c.disabled = True
+
+    async def _fetch_bytes(self):
+        timeout = aiohttp.ClientTimeout(total=12)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(self.item["url"]) as resp:
+                if resp.status != 200:
+                    raise RuntimeError(f"CDN returned HTTP {resp.status}")
+                return await resp.read()
+
+    @discord.ui.button(label="Add as Emoji", style=discord.ButtonStyle.primary, custom_id="steal_as_emoji")
+    async def add_as_emoji(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self.done:
+            return
+        self.done = True
+        self._disable_all()
+        await interaction.response.defer()
+        try:
+            raw = await self._fetch_bytes()
+            is_anim = bool(self.item.get("animated", False))
+            img_bytes = optimize_emoji_bytes(raw, is_animated=is_anim)
+            name = sanitize_emoji_name(self.item["name"], str(self.item.get("id", "0000")))
+            new_e = await self.guild.create_custom_emoji(
+                name=name, image=img_bytes,
+                reason=f"Stolen via .steal by {interaction.user}"
+            )
+            self.cog.emoji_rate_tracker.setdefault(self.guild.id, []).append(time.time())
+            fmt = f"<{'a' if is_anim else ''}:{new_e.name}:{new_e.id}>"
+            await interaction.edit_original_response(
+                embed=make_box_embed(title="EMOJI ADDED", description=f"✅ Added {fmt} as **`:{new_e.name}:`**!", status="success"),
+                view=self
+            )
+        except Exception as e:
+            await interaction.edit_original_response(
+                embed=make_box_embed(title="STEAL FAILED", description=f"❌ Could not add emoji: `{e}`", status="error"),
+                view=self
+            )
+
+    @discord.ui.button(label="Add as Sticker", style=discord.ButtonStyle.success, custom_id="steal_as_sticker")
+    async def add_as_sticker(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self.done:
+            return
+        self.done = True
+        self._disable_all()
+        await interaction.response.defer()
+        try:
+            raw = await self._fetch_bytes()
+            png_bytes = optimize_sticker_bytes(raw)
+            name = sanitize_emoji_name(self.item["name"], str(self.item.get("id", "0000"))).replace("_", " ")[:30]
+            if len(name) < 2:
+                name = "Sticker"
+            s_file = discord.File(io.BytesIO(png_bytes), filename="sticker.png")
+            new_s = await self.guild.create_sticker(
+                name=name,
+                description=f"Added via Friday by {interaction.user.name}"[:100],
+                emoji="✨",
+                file=s_file,
+                reason=f"Stolen via .steal by {interaction.user}"
+            )
+            await interaction.edit_original_response(
+                embed=make_box_embed(title="STICKER ADDED", description=f"✅ Added sticker **{new_s.name}** (`{new_s.id}`)!", status="success"),
+                view=self
+            )
+        except Exception as e:
+            await interaction.edit_original_response(
+                embed=make_box_embed(title="STEAL FAILED", description=f"❌ Could not add sticker: `{e}`", status="error"),
+                view=self
+            )
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary, custom_id="steal_cancel")
+    async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.done = True
+        self._disable_all()
+        await interaction.response.edit_message(content="❌ Cancelled.", embed=None, view=self)
+
+
 class Expressions(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -348,6 +491,179 @@ class Expressions(commands.Cog):
                 await interaction.followup.send(embed=error_embed, ephemeral=True)
             except Exception:
                 pass
+
+    @commands.command(name="steal")
+    async def smart_steal(self, ctx: commands.Context, *, args: Optional[str] = None):
+        """Admin & Owner only: reply to emoji(s) or sticker (or pass emoji/URL) to steal with preview & slot checks."""
+        if not ctx.guild:
+            return
+        is_owner = (ctx.author.id == ctx.guild.owner_id)
+        is_bot_owner = False
+        try:
+            is_bot_owner = await self.bot.is_owner(ctx.author)
+        except Exception:
+            pass
+        is_admin = bool(getattr(ctx.author.guild_permissions, "administrator", False))
+        if not (is_owner or is_bot_owner or is_admin):
+            await ctx.send("⛔ Only **Administrators** and the **Server Owner** can use this command.")
+            return
+        if not self._check_bot_permissions(ctx.guild):
+            await ctx.send("❌ Friday lacks the **Manage Expressions** permission in this server.")
+            return
+
+        ref_msg = None
+        if ctx.message.reference and ctx.message.reference.message_id:
+            ref_msg = ctx.message.reference.resolved
+            if not isinstance(ref_msg, discord.Message):
+                try:
+                    ref_msg = await ctx.channel.fetch_message(ctx.message.reference.message_id)
+                except Exception:
+                    ref_msg = None
+
+        limits = get_guild_expression_limits(ctx.guild)
+        slots_line = (
+            f"Static Emojis: **{limits['static_used']}/{limits['static_cap']}** ({limits['static_free']} free) • "
+            f"Animated: **{limits['anim_used']}/{limits['anim_cap']}** ({limits['anim_free']} free) • "
+            f"Stickers: **{limits['sticker_used']}/{limits['sticker_cap']}** ({limits['sticker_free']} free)"
+        )
+
+        # 1. Check sticker in replied message first
+        stickers = list(getattr(ref_msg, "stickers", []) or []) if ref_msg else []
+        raw_source = (args or "").strip()
+        if not raw_source and ref_msg:
+            raw_source = (ref_msg.content or "").strip()
+        emojis = extract_emojis_from_string(raw_source)
+
+        # Detect if the replied message contains ONLY emojis (no other text)
+        leftover_text = re.sub(r'<a?:[a-zA-Z0-9_]+:[0-9]+>', '', raw_source)
+        leftover_text = re.sub(r'https?://(?:cdn|media)\.discordapp\.(?:com|net)/emojis/\S+', '', leftover_text).strip()
+        is_pure_emoji_bulk = bool(ref_msg and not args and len(emojis) >= 2 and not stickers and not leftover_text)
+
+        # Bulk emoji-only reply -> steal immediately in bulk up to available slots!
+        if is_pure_emoji_bulk:
+            gid = ctx.guild.id
+            now = time.time()
+            recent = [t for t in self.emoji_rate_tracker.get(gid, []) if now - t < 3600]
+            self.emoji_rate_tracker[gid] = recent
+            rem_quota = max(0, 50 - len(recent))
+            if rem_quota <= 0:
+                await ctx.send("⚠️ Discord hourly emoji creation limit reached (`50/50`). Please wait before stealing more.")
+                return
+
+            static_free = limits["static_free"]
+            anim_free = limits["anim_free"]
+            added = []
+            skipped_full = 0
+            failed = 0
+            timeout = aiohttp.ClientTimeout(total=12)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                for item in emojis[:rem_quota]:
+                    is_anim = item["animated"]
+                    if (is_anim and anim_free <= 0) or (not is_anim and static_free <= 0):
+                        skipped_full += 1
+                        continue
+                    try:
+                        async with session.get(item["url"]) as resp:
+                            if resp.status == 200:
+                                raw = await resp.read()
+                                opt = optimize_emoji_bytes(raw, is_animated=is_anim)
+                                new_e = await ctx.guild.create_custom_emoji(
+                                    name=item["name"], image=opt,
+                                    reason=f"Bulk stolen via .steal by {ctx.author}"
+                                )
+                                added.append(f"<{'a' if is_anim else ''}:{new_e.name}:{new_e.id}>")
+                                self.emoji_rate_tracker[gid].append(time.time())
+                                if is_anim:
+                                    anim_free -= 1
+                                else:
+                                    static_free -= 1
+                            else:
+                                failed += 1
+                    except Exception:
+                        failed += 1
+
+            desc = f"✔ Stole **{len(added)}** emoji{'s' if len(added) != 1 else ''}: {' '.join(added) if added else 'None'}"
+            if skipped_full:
+                desc += f"\n⚠️ Skipped **{skipped_full}** (server emoji slots full)."
+            if failed:
+                desc += f"\n✖ Failed **{failed}** (invalid image or rate limit)."
+            desc += f"\n\n{slots_line}"
+            await ctx.send(embed=make_box_embed(title="BULK EMOJI STEAL", description=desc, status="success" if added else "warning"))
+            return
+
+        # 2. Sticker preview mode
+        if stickers:
+            stk = stickers[0]
+            fmt_type = getattr(stk, "format", None)
+            is_lottie = (fmt_type == discord.StickerFormatType.lottie)
+            item = {
+                "name": stk.name,
+                "id": stk.id,
+                "url": stk.url,
+                "animated": (fmt_type in (discord.StickerFormatType.apng, discord.StickerFormatType.gif)),
+                "is_lottie": is_lottie,
+            }
+            emb = discord.Embed(
+                title="✨ Steal Sticker Preview",
+                description=(
+                    f"**Name:** `{stk.name}`\n"
+                    f"**Format:** `{str(fmt_type).split('.')[-1].upper()}`\n"
+                    + ("⚠️ *Discord Lottie/JSON vector stickers cannot be converted to PNG emojis/stickers.*\n" if is_lottie else "Choose how to add this sticker below:\n")
+                    + f"\n{slots_line}"
+                ),
+                color=0x5865F2
+            )
+            if not is_lottie:
+                emb.set_thumbnail(url=stk.url)
+            view = StealPreviewView(self, ctx.author.id, ctx.guild, item, kind="sticker", limits=limits)
+            await ctx.send(embed=emb, view=view)
+            return
+
+        # 3. Single emoji (or mixed text+emoji) preview mode
+        if emojis:
+            item = dict(emojis[0])
+            item["is_lottie"] = False
+            kind_lbl = "Animated GIF" if item["animated"] else "Static PNG"
+            emb = discord.Embed(
+                title="✨ Steal Emoji Preview",
+                description=(
+                    f"**Name:** `:{item['name']}:`\n"
+                    f"**Type:** `{kind_lbl}`\n"
+                    f"Choose whether to add this as an **Emoji** or a **Sticker**:\n\n"
+                    f"{slots_line}"
+                ),
+                color=0x5865F2
+            )
+            emb.set_thumbnail(url=item["url"])
+            view = StealPreviewView(self, ctx.author.id, ctx.guild, item, kind="emoji", limits=limits)
+            await ctx.send(embed=emb, view=view)
+            return
+
+        # 4. Fallback: image attachment on command or replied message
+        atts = list(getattr(ctx.message, "attachments", []) or []) or (list(getattr(ref_msg, "attachments", []) or []) if ref_msg else [])
+        img_att = next((a for a in atts if (a.content_type or "").startswith("image/")), None)
+        if img_att:
+            is_anim = "gif" in (img_att.content_type or "").lower() or img_att.filename.lower().endswith(".gif")
+            base_name = os.path.splitext(img_att.filename)[0]
+            item = {"name": sanitize_emoji_name(base_name, str(img_att.id)), "id": img_att.id, "url": img_att.url, "animated": is_anim, "is_lottie": False}
+            emb = discord.Embed(
+                title="✨ Steal Attachment Preview",
+                description=f"**Name:** `{item['name']}`\nChoose how to add this image:\n\n{slots_line}",
+                color=0x5865F2
+            )
+            emb.set_thumbnail(url=item["url"])
+            view = StealPreviewView(self, ctx.author.id, ctx.guild, item, kind="emoji", limits=limits)
+            await ctx.send(embed=emb, view=view)
+            return
+
+        p = ctx.prefix or "!"
+        await ctx.send(
+            embed=make_box_embed(
+                title="STEAL USAGE",
+                description=f"Reply to a message with custom emoji(s) or a sticker and run **`{p}steal`** — or use **`{p}steal <:emoji:id>`**.\n\n{slots_line}",
+                status="info"
+            )
+        )
 
     @commands.command(name="emojisteal", aliases=["stealemoji", "stealemojis", "steal_emoji"])
     @commands.has_permissions(manage_expressions=True)

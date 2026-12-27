@@ -3465,14 +3465,14 @@ class Economy(commands.Cog):
         else:
             await ctx.send("❌ Failed to spawn coin drop. Ensure economy is enabled and Friday has permission to send embeds here.")
 
-    @commands.command(name="rob", aliases=["steal"])
+    @commands.command(name="rob")
     async def prefix_rob(self, ctx: commands.Context, *, target_or_emoji: Optional[str] = None):
-        """Stage a wallet heist against another player: .rob @user (or .steal <:emoji:> to steal emoji)"""
+        """Stage a wallet heist against another player: .rob @user"""
         if not ctx.guild or not self.check_prefix_channel(ctx):
             return
         p = ctx.prefix or "!"
         if not target_or_emoji:
-            return await ctx.send(f"🥷 **Usage:** `{p}rob @user` (or `{p}emojisteal <:emoji:>` to steal emojis)")
+            return await ctx.send(f"🥷 **Usage:** `{p}rob @user`")
 
         # If user passed custom emojis or Discord CDN links to .steal, gracefully delegate to Expressions cog
         if re.search(r'<a?:\w+:\d+>', target_or_emoji) or "cdn.discordapp.com/emojis/" in target_or_emoji:

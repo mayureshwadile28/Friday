@@ -1,5 +1,6 @@
 import discord
 import re
+import difflib
 import aiohttp
 import time
 from discord.ext import commands
@@ -541,7 +542,18 @@ class Moderation(commands.Cog):
         if not await self.require_mod_permission(interaction, "manage_messages", "Manage Messages"):
             return
         await interaction.response.defer(ephemeral=True)
-        raw_amount = max(1, min(amount, 1000))
+        is_admin_or_owner = (interaction.user.id == interaction.guild.owner_id or interaction.user.guild_permissions.administrator)
+        max_purge = 1000 if is_admin_or_owner else 100
+        if not is_admin_or_owner and amount > 100:
+            await reply_box(
+                interaction,
+                "Non-administrator staff with **Manage Messages** can purge up to **100** messages at a time.",
+                title="PURGE LIMIT",
+                status="warning",
+                ephemeral=True
+            )
+            return
+        raw_amount = max(1, min(amount, max_purge))
         gid = str(interaction.guild.id)
 
         if raw_amount > 50:
@@ -2088,7 +2100,7 @@ class Moderation(commands.Cog):
                 return
 
         # C. Strict set of essential staff prefix commands
-        allowed_prefix_cmds = {"purge", "lock", "unlock", "ban", "tm", "untm", "untimeout"}
+        allowed_prefix_cmds = {"purge", "lock", "unlock", "ban", "tm", "untm", "untimeout", "role"}
         if cmd_name not in allowed_prefix_cmds:
             return
 
@@ -2126,11 +2138,13 @@ class Moderation(commands.Cog):
             has_native_perm = bool(perms and perms.ban_members)
         elif cmd_name in ("tm", "untm", "untimeout"):
             has_native_perm = bool(perms and perms.moderate_members)
+        elif cmd_name == "role":
+            has_native_perm = bool(perms and perms.manage_roles)
 
         if not (is_owner or is_bot_owner or is_admin or is_user_whitelisted or has_role or has_native_perm):
             return
 
-        cmd_toggles = wl.get("commands", {"purge": True, "lock": True, "unlock": True, "ban": True, "tm": True, "untm": True, "untimeout": True})
+        cmd_toggles = wl.get("commands", {"purge": True, "lock": True, "unlock": True, "ban": True, "tm": True, "untm": True, "untimeout": True, "role": True})
         toggle_key = "tm" if cmd_name in ("untm", "untimeout") and cmd_name not in cmd_toggles else cmd_name
         if not cmd_toggles.get(toggle_key, True):
             return
@@ -2155,7 +2169,12 @@ class Moderation(commands.Cog):
             elif args and args[0].isdigit():
                 count = int(args[0])
 
-            count = max(1, min(count, 1000))
+            max_purge = 1000 if (is_owner or is_bot_owner or is_admin) else 100
+            if not (is_owner or is_bot_owner or is_admin) and count > 100:
+                lim_msg = await channel.send("⚠️ Non-admin staff with **Manage Messages** can purge up to **100** messages at a time.")
+                await lim_msg.delete(delay=5)
+                return
+            count = max(1, min(count, max_purge))
             try:
                 await message.delete()
             except Exception:
@@ -2473,6 +2492,175 @@ class Moderation(commands.Cog):
                 await channel.send("❌ Failed to untimeout: Friday lacks Moderate Members permission.")
             except Exception as e:
                 await channel.send(f"❌ Error lifting timeout: {e}")
+
+        # ── 7. ROLE: !role @user <role name | role id | partial> (zero accidental role pings!) ──
+        elif cmd_name == "role":
+            target_member = None
+            rem_args = list(args)
+            if message.mentions:
+                target_member = message.mentions[0]
+                mention_tokens = {f"<@{target_member.id}>", f"<@!{target_member.id}>"}
+                removed_m = False
+                new_rem = []
+                for w in rem_args:
+                    if not removed_m and w in mention_tokens:
+                        removed_m = True
+                        continue
+                    new_rem.append(w)
+                rem_args = new_rem
+            elif args and args[0].isdigit():
+                target_member = guild.get_member(int(args[0]))
+                if not target_member:
+                    try:
+                        target_member = await guild.fetch_member(int(args[0]))
+                    except Exception:
+                        pass
+                rem_args = args[1:]
+
+            role_query = " ".join(rem_args).strip()
+            if not target_member or not role_query:
+                await channel.send(f"❌ Usage: `{prefix}role @user <role name / id / keyword>`", allowed_mentions=discord.AllowedMentions.none())
+                return
+
+            assignable = [r for r in guild.roles if not r.is_default() and not r.managed]
+            q_clean = role_query.strip()
+            q_id_m = re.match(r'^<@&(\d+)>$|^(\d{15,20})$', q_clean)
+            q_low = q_clean.lower()
+
+            exact_role = None
+            candidates = []
+            if q_id_m:
+                rid = int(q_id_m.group(1) or q_id_m.group(2))
+                exact_role = guild.get_role(rid)
+                if exact_role and (exact_role.is_default() or exact_role.managed):
+                    await channel.send("❌ Cannot assign `@everyone` or a managed bot role.", allowed_mentions=discord.AllowedMentions.none())
+                    return
+            else:
+                for r in assignable:
+                    if r.name.lower() == q_low:
+                        exact_role = r
+                        break
+                if not exact_role:
+                    for r in assignable:
+                        rl = r.name.lower()
+                        if q_low in rl or rl in q_low:
+                            score = max(0.86 if rl.startswith(q_low) else 0.72, difflib.SequenceMatcher(None, q_low, rl).ratio())
+                            candidates.append((score, r))
+                        else:
+                            ratio = difflib.SequenceMatcher(None, q_low, rl).ratio()
+                            if ratio >= 0.45:
+                                candidates.append((ratio, r))
+                    candidates.sort(key=lambda x: x[0], reverse=True)
+
+            async def _apply_role_toggle(target_role: discord.Role, resp_fn):
+                if target_role >= guild.me.top_role:
+                    await resp_fn(f"❌ Friday's role is below **{discord.utils.escape_markdown(target_role.name)}**.")
+                    return
+                if not is_owner and not is_bot_owner and target_role >= author.top_role:
+                    await resp_fn(f"❌ You cannot manage **{discord.utils.escape_markdown(target_role.name)}** (equal/above your highest role).")
+                    return
+                try:
+                    if target_role in target_member.roles:
+                        await target_member.remove_roles(target_role, reason=f"[Staff: {author.name} ({author.id})] via prefix {prefix}role")
+                        emb = make_box_embed(
+                            title="ROLE REMOVED",
+                            description=f"➖ Removed **{discord.utils.escape_markdown(target_role.name)}** (`{target_role.id}`) from {target_member.mention}.",
+                            status="warning"
+                        )
+                    else:
+                        await target_member.add_roles(target_role, reason=f"[Staff: {author.name} ({author.id})] via prefix {prefix}role")
+                        emb = make_box_embed(
+                            title="ROLE ASSIGNED",
+                            description=f"➕ Added **{discord.utils.escape_markdown(target_role.name)}** (`{target_role.id}`) to {target_member.mention}.",
+                            status="success"
+                        )
+                    await resp_fn(embed=emb)
+                except discord.Forbidden:
+                    await resp_fn("❌ Friday lacks `Manage Roles` permission for this role.")
+                except Exception as ex:
+                    await resp_fn(f"❌ Role update failed: {ex}")
+
+            async def _send_no_ping(content=None, embed=None):
+                await channel.send(content=content, embed=embed, allowed_mentions=discord.AllowedMentions.none())
+
+            if exact_role:
+                await _apply_role_toggle(exact_role, _send_no_ping)
+                return
+
+            if not candidates:
+                await _send_no_ping(content=f"❌ No role matched `{discord.utils.escape_markdown(role_query)}`.")
+                return
+
+            best_score, best_role = candidates[0]
+            second_score = candidates[1][0] if len(candidates) > 1 else 0.0
+            if best_score >= 0.85 and (best_score - second_score) >= 0.12:
+                await _apply_role_toggle(best_role, _send_no_ping)
+                return
+
+            top_matches = [r for _, r in candidates[:5]]
+
+            class RoleMatchConfirmView(discord.ui.View):
+                def __init__(self):
+                    super().__init__(timeout=45)
+                    if len(top_matches) == 1:
+                        btn_yes = discord.ui.Button(label=f"Apply: {top_matches[0].name[:60]}", style=discord.ButtonStyle.success)
+                        btn_yes.callback = self._make_cb(top_matches[0])
+                        self.add_item(btn_yes)
+                    else:
+                        opts = [
+                            discord.SelectOption(label=r.name[:100], value=str(r.id), description=f"ID: {r.id}"[:100])
+                            for r in top_matches
+                        ]
+                        sel = discord.ui.Select(placeholder="Select the matching role...", options=opts)
+                        sel.callback = self._select_cb
+                        self.add_item(sel)
+                    btn_cancel = discord.ui.Button(label="Cancel", style=discord.ButtonStyle.secondary)
+                    btn_cancel.callback = self._cancel_cb
+                    self.add_item(btn_cancel)
+
+                def _make_cb(self, role_obj):
+                    async def _cb(inter: discord.Interaction):
+                        if inter.user.id != author.id:
+                            await inter.response.send_message("Only the command author can confirm.", ephemeral=True)
+                            return
+                        for child in self.children: child.disabled = True
+                        async def _edit_fn(content=None, embed=None):
+                            await inter.response.edit_message(content=content, embed=embed, view=self, allowed_mentions=discord.AllowedMentions.none())
+                        await _apply_role_toggle(role_obj, _edit_fn)
+                    return _cb
+
+                async def _select_cb(self, inter: discord.Interaction):
+                    if inter.user.id != author.id:
+                        await inter.response.send_message("Only the command author can confirm.", ephemeral=True)
+                        return
+                    picked = guild.get_role(int(inter.data["values"][0]))
+                    if not picked:
+                        await inter.response.edit_message(content="❌ Role no longer exists.", view=None)
+                        return
+                    for child in self.children: child.disabled = True
+                    async def _edit_fn(content=None, embed=None):
+                        await inter.response.edit_message(content=content, embed=embed, view=self, allowed_mentions=discord.AllowedMentions.none())
+                    await _apply_role_toggle(picked, _edit_fn)
+
+                async def _cancel_cb(self, inter: discord.Interaction):
+                    if inter.user.id != author.id:
+                        await inter.response.send_message("Only the command author can cancel.", ephemeral=True)
+                        return
+                    for child in self.children: child.disabled = True
+                    await inter.response.edit_message(content="❌ Role update cancelled.", embed=None, view=self)
+
+            action_word = "Remove" if best_role in target_member.roles else "Add"
+            match_list = "\n".join(f"• **{discord.utils.escape_markdown(r.name)}** (`{r.id}`)" for r in top_matches)
+            prompt_emb = make_box_embed(
+                title="CONFIRM ROLE MATCH",
+                description=(
+                    f"No exact match for `{discord.utils.escape_markdown(role_query)}`.\n"
+                    f"Closest match(es) for {target_member.mention}:\n{match_list}\n\n"
+                    f"Confirm to **{action_word.lower()}** the selected role (zero pings)."
+                ),
+                status="warning"
+            )
+            await channel.send(embed=prompt_emb, view=RoleMatchConfirmView(), allowed_mentions=discord.AllowedMentions.none())
 
 
 async def setup(bot):
