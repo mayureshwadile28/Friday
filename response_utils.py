@@ -15,12 +15,15 @@ STATUS_SYMBOLS = {
     "neutral": "•"
 }
 
+# Friday signature brand color (warm skin / peach tone matching Friday's avatar)
+FRIDAY_SKIN_COLOR = discord.Color(0xF2C9B2)
+
 # Modern Discord palette
 STATUS_COLORS = {
     "success": discord.Color.from_rgb(16, 185, 129),   # Emerald 500
     "error": discord.Color.from_rgb(239, 68, 68),      # Crimson 500
     "warning": discord.Color.from_rgb(245, 158, 11),   # Amber 500
-    "info": discord.Color.from_rgb(99, 102, 241),      # Indigo / Blurple 500
+    "info": FRIDAY_SKIN_COLOR,                         # Friday Skin / Peach
     "security": discord.Color.from_rgb(139, 92, 246),  # Violet 500
     "audio": discord.Color.from_rgb(168, 85, 247),     # Purple 500
     "neutral": discord.Color.from_rgb(43, 45, 49)      # Sleek Dark Slate
