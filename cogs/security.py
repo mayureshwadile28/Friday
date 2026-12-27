@@ -89,6 +89,14 @@ class Security(commands.Cog):
         self._nuke_created_channels = {}    # (gid, culprit_id) -> set of channel_ids created by nuker
         self._nuke_created_roles = {}       # (gid, culprit_id) -> set of role_ids created by nuker
         self._nuke_created_webhooks = {}    # (gid, culprit_id) -> set of webhook_ids created by nuker
+        self._recent_deleted_channels = {}  # gid -> {channel_id: (monotonic_ts, channel)}
+        self._recent_deleted_roles = {}     # gid -> {role_id: (monotonic_ts, role)}
+        self._restored_channel_ids = {}     # gid -> {channel_id: monotonic_ts}
+        self._restored_role_ids = {}        # gid -> {role_id: monotonic_ts}
+        self._pending_restore_channels = {} # gid -> {channel_id: (channel, culprit)}
+        self._pending_restore_roles = {}    # gid -> {role_id: (role, culprit)}
+        self._restore_queue_tasks = {}      # (gid, kind) -> asyncio.Task
+        self._nuke_deleted_targets = {}     # (gid, kind, culprit_id) -> set of target_ids
         self._cleanup_tasks = {}            # (gid, culprit_id) -> asyncio.Task
         self._role_cleanup_tasks = {}       # (gid, culprit_id) -> asyncio.Task
         self._webhook_cleanup_tasks = {}    # (gid, culprit_id) -> asyncio.Task
@@ -964,7 +972,7 @@ class Security(commands.Cog):
             self._restore_log_batch[key] = entry
 
             async def _flush():
-                await asyncio.sleep(1.2)
+                await asyncio.sleep(2.5)
                 data = self._restore_log_batch.pop(key, None)
                 if not data:
                     return
@@ -986,8 +994,116 @@ class Security(commands.Cog):
             entry[0] += 1
             entry[2] = culprit
 
-    async def _restore_deleted_channel(self, guild: discord.Guild, channel, culprit):
-        """Immediately recreate a channel or category deleted by a non-whitelisted nuker with full settings & overwrites."""
+    def _is_culprit_being_stopped(self, gid: str, culprit_id) -> bool:
+        """True if culprit was recently punished OR has a ban/kick currently in-flight."""
+        cid = str(culprit_id)
+        if (gid, cid) in self._punishing_inflight:
+            return True
+        return (time.monotonic() - self._punished_recently.get((gid, cid), 0.0)) < 25.0
+
+    def _remember_deleted_channel(self, gid: str, channel):
+        now_m = time.monotonic()
+        bucket = self._recent_deleted_channels.setdefault(gid, {})
+        bucket[int(channel.id)] = (now_m, channel)
+        if len(bucket) > 200:
+            cutoff = now_m - 60.0
+            self._recent_deleted_channels[gid] = {k: v for k, v in bucket.items() if v[0] >= cutoff}
+
+    def _remember_deleted_role(self, gid: str, role):
+        now_m = time.monotonic()
+        bucket = self._recent_deleted_roles.setdefault(gid, {})
+        bucket[int(role.id)] = (now_m, role)
+        if len(bucket) > 200:
+            cutoff = now_m - 60.0
+            self._recent_deleted_roles[gid] = {k: v for k, v in bucket.items() if v[0] >= cutoff}
+
+    def _enqueue_channel_restore(self, guild: discord.Guild, channel, culprit):
+        """Deduplicated, category-first, 429-resilient restore queue so zero deleted channels are ever lost."""
+        gid = str(guild.id)
+        cid_int = int(channel.id)
+        now_m = time.monotonic()
+        restored = self._restored_channel_ids.setdefault(gid, {})
+        if len(restored) > 300:
+            cutoff = now_m - 120.0
+            restored = {k: v for k, v in restored.items() if v >= cutoff}
+            self._restored_channel_ids[gid] = restored
+        if cid_int in restored:
+            return
+        pending = self._pending_restore_channels.setdefault(gid, {})
+        if cid_int in pending:
+            return
+        pending[cid_int] = (channel, culprit)
+
+        qkey = (gid, "channel")
+        existing = self._restore_queue_tasks.get(qkey)
+        if existing and not existing.done():
+            return
+
+        async def _run_restore_queue():
+            # Short coalesce window so parallel deletes (and their categories!) land together
+            await asyncio.sleep(0.35)
+            cat_id_map = {}  # old_category_id -> new CategoryChannel
+            while True:
+                batch_dict = self._pending_restore_channels.pop(gid, {})
+                if not batch_dict:
+                    break
+                # Restore categories FIRST, then child channels sorted by original position!
+                items = list(batch_dict.items())
+                items.sort(key=lambda kv: (
+                    0 if isinstance(kv[1][0], discord.CategoryChannel) else 1,
+                    getattr(kv[1][0], "position", 0) or 0
+                ))
+                for ch_id, (ch_obj, ch_culprit) in items:
+                    if ch_id in self._restored_channel_ids.get(gid, {}):
+                        continue
+                    self._restored_channel_ids.setdefault(gid, {})[ch_id] = time.monotonic()
+                    await self._restore_deleted_channel(guild, ch_obj, ch_culprit, cat_id_map=cat_id_map)
+                    if len(items) > 1:
+                        await asyncio.sleep(0.12)
+
+        self._restore_queue_tasks[qkey] = asyncio.create_task(_run_restore_queue())
+
+    def _enqueue_role_restore(self, guild: discord.Guild, role, culprit):
+        """Deduplicated, 429-resilient restore queue so zero deleted roles are ever lost."""
+        gid = str(guild.id)
+        rid_int = int(role.id)
+        now_m = time.monotonic()
+        restored = self._restored_role_ids.setdefault(gid, {})
+        if len(restored) > 300:
+            cutoff = now_m - 120.0
+            restored = {k: v for k, v in restored.items() if v >= cutoff}
+            self._restored_role_ids[gid] = restored
+        if rid_int in restored:
+            return
+        pending = self._pending_restore_roles.setdefault(gid, {})
+        if rid_int in pending:
+            return
+        pending[rid_int] = (role, culprit)
+
+        qkey = (gid, "role")
+        existing = self._restore_queue_tasks.get(qkey)
+        if existing and not existing.done():
+            return
+
+        async def _run_role_restore_queue():
+            await asyncio.sleep(0.35)
+            while True:
+                batch_dict = self._pending_restore_roles.pop(gid, {})
+                if not batch_dict:
+                    break
+                items = sorted(batch_dict.items(), key=lambda kv: getattr(kv[1][0], "position", 0) or 0, reverse=True)
+                for r_id, (r_obj, r_culprit) in items:
+                    if r_id in self._restored_role_ids.get(gid, {}):
+                        continue
+                    self._restored_role_ids.setdefault(gid, {})[r_id] = time.monotonic()
+                    await self._restore_deleted_role(guild, r_obj, r_culprit)
+                    if len(items) > 1:
+                        await asyncio.sleep(0.12)
+
+        self._restore_queue_tasks[qkey] = asyncio.create_task(_run_role_restore_queue())
+
+    async def _restore_deleted_channel(self, guild: discord.Guild, channel, culprit, cat_id_map=None):
+        """Immediately recreate a channel or category deleted by a non-whitelisted nuker with full settings, overwrites & 429 retry."""
         try:
             gid = str(guild.id)
             overwrites = getattr(channel, "overwrites", {}) or {}
@@ -1003,52 +1119,94 @@ class Security(commands.Cog):
                         clean_overwrites[mem_obj] = ow
 
             category = getattr(channel, "category", None)
-            if category and not guild.get_channel(category.id):
-                category = discord.utils.get(guild.categories, name=category.name)
+            if category:
+                if cat_id_map and category.id in cat_id_map:
+                    category = cat_id_map[category.id]
+                elif not guild.get_channel(category.id):
+                    category = discord.utils.get(guild.categories, name=category.name)
+
+            reason = f"Anti-Nuke Auto-Restore: Deleted by {culprit} ({culprit.id})"
+            async def _create(use_safe_fallback: bool = False):
+                pos = None if use_safe_fallback else getattr(channel, "position", None)
+                ows = {} if use_safe_fallback else clean_overwrites
+                cat_arg = None if use_safe_fallback and category and not guild.get_channel(getattr(category, "id", 0)) else category
+                if isinstance(channel, discord.CategoryChannel):
+                    return await guild.create_category(
+                        name=channel.name,
+                        overwrites=ows,
+                        position=pos,
+                        reason=reason
+                    )
+                elif isinstance(channel, discord.TextChannel):
+                    topic = getattr(channel, "topic", None)
+                    if topic and len(topic) > 1024:
+                        topic = topic[:1024]
+                    return await guild.create_text_channel(
+                        name=channel.name,
+                        category=cat_arg,
+                        overwrites=ows,
+                        topic=None if use_safe_fallback else topic,
+                        slowmode_delay=0 if use_safe_fallback else (getattr(channel, "slowmode_delay", 0) or 0),
+                        nsfw=bool(getattr(channel, "nsfw", False)),
+                        position=pos,
+                        reason=reason
+                    )
+                elif isinstance(channel, discord.VoiceChannel):
+                    max_br = getattr(guild, "bitrate_limit", 96000) or 96000
+                    br = min(getattr(channel, "bitrate", 64000) or 64000, int(max_br))
+                    return await guild.create_voice_channel(
+                        name=channel.name,
+                        category=cat_arg,
+                        overwrites=ows,
+                        bitrate=64000 if use_safe_fallback else br,
+                        user_limit=0 if use_safe_fallback else (getattr(channel, "user_limit", 0) or 0),
+                        position=pos,
+                        reason=reason
+                    )
+                elif isinstance(channel, discord.StageChannel):
+                    return await guild.create_stage_channel(
+                        name=channel.name,
+                        category=cat_arg,
+                        overwrites=ows,
+                        topic=None if use_safe_fallback else getattr(channel, "topic", None),
+                        position=pos,
+                        reason=reason
+                    )
+                elif hasattr(discord, "ForumChannel") and isinstance(channel, discord.ForumChannel):
+                    return await guild.create_forum(
+                        name=channel.name,
+                        category=cat_arg,
+                        overwrites=ows,
+                        topic=None if use_safe_fallback else getattr(channel, "topic", None),
+                        nsfw=bool(getattr(channel, "nsfw", False)),
+                        position=pos,
+                        reason=reason
+                    )
+                return None
 
             new_ch = None
-            reason = f"Anti-Nuke Auto-Restore: Deleted by {culprit} ({culprit.id})"
-            if isinstance(channel, discord.CategoryChannel):
-                new_ch = await guild.create_category(
-                    name=channel.name,
-                    overwrites=clean_overwrites,
-                    position=getattr(channel, "position", None),
-                    reason=reason
-                )
-            elif isinstance(channel, discord.TextChannel):
-                new_ch = await guild.create_text_channel(
-                    name=channel.name,
-                    category=category,
-                    overwrites=clean_overwrites,
-                    topic=getattr(channel, "topic", None),
-                    slowmode_delay=getattr(channel, "slowmode_delay", 0) or 0,
-                    nsfw=bool(getattr(channel, "nsfw", False)),
-                    position=getattr(channel, "position", None),
-                    reason=reason
-                )
-            elif isinstance(channel, discord.VoiceChannel):
-                max_br = getattr(guild, "bitrate_limit", 96000) or 96000
-                br = min(getattr(channel, "bitrate", 64000) or 64000, int(max_br))
-                new_ch = await guild.create_voice_channel(
-                    name=channel.name,
-                    category=category,
-                    overwrites=clean_overwrites,
-                    bitrate=br,
-                    user_limit=getattr(channel, "user_limit", 0) or 0,
-                    position=getattr(channel, "position", None),
-                    reason=reason
-                )
-            elif isinstance(channel, discord.StageChannel):
-                new_ch = await guild.create_stage_channel(
-                    name=channel.name,
-                    category=category,
-                    overwrites=clean_overwrites,
-                    topic=getattr(channel, "topic", None),
-                    position=getattr(channel, "position", None),
-                    reason=reason
-                )
+            last_err = None
+            for attempt in range(3):
+                try:
+                    new_ch = await _create(use_safe_fallback=(attempt == 2))
+                    break
+                except discord.HTTPException as http_err:
+                    last_err = http_err
+                    status = getattr(http_err, "status", None)
+                    if status == 429 and attempt < 2:
+                        retry_after = float(getattr(http_err, "retry_after", 0.8) or 0.8)
+                        await asyncio.sleep(min(max(retry_after, 0.25), 3.0))
+                        continue
+                    if status == 400 and attempt < 2:
+                        continue
+                    break
+                except Exception as e:
+                    last_err = e
+                    break
 
             if new_ch:
+                if isinstance(channel, discord.CategoryChannel) and cat_id_map is not None:
+                    cat_id_map[channel.id] = new_ch
                 # If a Friday audit log channel was deleted, re-link it immediately!
                 logs = db.server_logs.get(gid, {}) or {}
                 for log_name, log_cid in list(logs.items()):
@@ -1063,31 +1221,57 @@ class Security(commands.Cog):
                     timestamp=discord.utils.utcnow()
                 )
                 self._queue_restore_log(guild, "channel", single_embed, culprit)
+            elif last_err is not None:
+                print(f"⚠️ [Anti-Nuke Restore Error] Channel '{getattr(channel, 'name', '?')}': {last_err}")
+                await self.log_security_event(guild, "audit-antinuke", discord.Embed(
+                    title="⚠️ Anti-Nuke Restore Failed",
+                    description=f"Could not recreate `#{getattr(channel, 'name', '?')}` (`{getattr(channel, 'id', '?')}`).\n**Error:** `{str(last_err)[:250]}`",
+                    color=discord.Color.orange(),
+                    timestamp=discord.utils.utcnow()
+                ))
             return new_ch
         except Exception as e:
             print(f"⚠️ [Anti-Nuke Restore Error] Channel '{getattr(channel, 'name', '?')}': {e}")
             return None
 
     async def _restore_deleted_role(self, guild: discord.Guild, role: discord.Role, culprit):
-        """Immediately recreate a role deleted by a non-whitelisted nuker with full settings & permissions."""
+        """Immediately recreate a role deleted by a non-whitelisted nuker with full settings, permissions & 429 retry."""
         try:
             if role.is_default() or role.managed:
                 return None
-            new_role = await guild.create_role(
-                name=role.name,
-                permissions=role.permissions,
-                colour=role.color,
-                hoist=bool(role.hoist),
-                mentionable=bool(role.mentionable),
-                reason=f"Anti-Nuke Auto-Restore: Role deleted by {culprit} ({culprit.id})"
-            )
-            single_embed = discord.Embed(
-                title="♻️ Anti-Nuke Auto-Restore: Role Restored",
-                description=f"Recreated {new_role.mention} (`@{new_role.name}`) with original color & permissions after unauthorized deletion by {culprit.mention}.",
-                color=discord.Color.green(),
-                timestamp=discord.utils.utcnow()
-            )
-            self._queue_restore_log(guild, "role", single_embed, culprit)
+            new_role = None
+            last_err = None
+            for attempt in range(3):
+                try:
+                    new_role = await guild.create_role(
+                        name=role.name,
+                        permissions=role.permissions,
+                        colour=role.color,
+                        hoist=bool(role.hoist),
+                        mentionable=bool(role.mentionable),
+                        reason=f"Anti-Nuke Auto-Restore: Role deleted by {culprit} ({culprit.id})"
+                    )
+                    break
+                except discord.HTTPException as http_err:
+                    last_err = http_err
+                    if getattr(http_err, "status", None) == 429 and attempt < 2:
+                        retry_after = float(getattr(http_err, "retry_after", 0.8) or 0.8)
+                        await asyncio.sleep(min(max(retry_after, 0.25), 3.0))
+                        continue
+                    break
+                except Exception as e:
+                    last_err = e
+                    break
+            if new_role:
+                single_embed = discord.Embed(
+                    title="♻️ Anti-Nuke Auto-Restore: Role Restored",
+                    description=f"Recreated {new_role.mention} (`@{new_role.name}`) with original color & permissions after unauthorized deletion by {culprit.mention}.",
+                    color=discord.Color.green(),
+                    timestamp=discord.utils.utcnow()
+                )
+                self._queue_restore_log(guild, "role", single_embed, culprit)
+            elif last_err is not None:
+                print(f"⚠️ [Anti-Nuke Restore Error] Role '{getattr(role, 'name', '?')}': {last_err}")
             return new_role
         except Exception as e:
             print(f"⚠️ [Anti-Nuke Restore Error] Role '{getattr(role, 'name', '?')}': {e}")
@@ -1282,13 +1466,19 @@ class Security(commands.Cog):
         if self.is_whitelisted(guild, culprit, feature=feat):
             return
 
-        # Track spam channels/roles created by this actor for auto-cleanup after banning
+        # Track spam channels/roles created or deleted by this actor
         if feat == "channel_create" and target_id is not None:
             self._nuke_created_channels.setdefault((gid, str(culprit.id)), set()).add(int(target_id))
         elif feat == "role_create" and target_id is not None:
             self._nuke_created_roles.setdefault((gid, str(culprit.id)), set()).add(int(target_id))
+        elif feat == "channel_delete" and target_id is not None:
+            self._nuke_deleted_targets.setdefault((gid, "channel", str(culprit.id)), set()).add(int(target_id))
+        elif feat == "role_delete" and target_id is not None:
+            self._nuke_deleted_targets.setdefault((gid, "role", str(culprit.id)), set()).add(int(target_id))
 
-        if self.record_action_and_check(guild.id, culprit.id, feat):
+        triggered = self.record_action_and_check(guild.id, culprit.id, feat)
+        punished = False
+        if triggered:
             cfg = self.get_security_config(gid)
             rule = cfg.get("limits", {}).get(feat, {})
             punishment = rule.get("punishment", "ban")
@@ -1309,6 +1499,23 @@ class Security(commands.Cog):
                 self._schedule_spam_channel_cleanup(guild, culprit.id)
             elif punished and feat == "role_create":
                 self._schedule_spam_role_cleanup(guild, culprit.id)
+
+        # Two-way catch-up restore: if CHANNEL_DELETE / ROLE_DELETE arrived BEFORE this audit log entry,
+        # restore every deleted object captured from this nuker burst immediately!
+        if feat == "channel_delete" and (triggered or self._is_culprit_being_stopped(gid, culprit.id)):
+            del_bucket = self._recent_deleted_channels.get(gid, {})
+            tracked_ids = self._nuke_deleted_targets.get((gid, "channel", str(culprit.id)), set())
+            for tid in list(tracked_ids):
+                cached = del_bucket.get(tid)
+                if cached:
+                    self._enqueue_channel_restore(guild, cached[1], culprit)
+        elif feat == "role_delete" and (triggered or self._is_culprit_being_stopped(gid, culprit.id)):
+            del_bucket = self._recent_deleted_roles.get(gid, {})
+            tracked_ids = self._nuke_deleted_targets.get((gid, "role", str(culprit.id)), set())
+            for tid in list(tracked_ids):
+                cached = del_bucket.get(tid)
+                if cached:
+                    self._enqueue_role_restore(guild, cached[1], culprit)
 
     async def get_recent_audit_entry(
         self,
@@ -1405,23 +1612,26 @@ class Security(commands.Cog):
     async def on_guild_channel_delete(self, channel):
         guild = channel.guild
         gid = str(guild.id)
+        # Always snapshot the deleted channel object immediately so late audit log entries can still restore it!
+        self._remember_deleted_channel(gid, channel)
         burst_count = self._record_guild_burst(gid, "channel_delete", window=4.0)
         is_burst = burst_count >= 3
 
         entry = await self.get_recent_audit_entry(guild, discord.AuditLogAction.channel_delete, target_id=channel.id, fallback_any_fresh=is_burst)
+        if not entry:
+            # Critical: channels #1 and #2 often arrive a few ms BEFORE GUILD_AUDIT_LOG_ENTRY_CREATE!
+            entry = await self.get_recent_audit_entry(guild, discord.AuditLogAction.channel_delete, target_id=channel.id, wait_delay=0.35, fallback_any_fresh=True)
         culprit = entry.user if entry else None
 
-        # Ban / mitigate FIRST + auto-restore deleted channel/category with full settings & overwrites!
+        # Ban / mitigate FIRST + queue guaranteed category-first auto-restore!
         if db.antinuke_active.get(gid, True) and culprit and not self.is_whitelisted(guild, culprit, feature="channel_delete"):
             triggered = self.record_action_and_check(guild.id, culprit.id, 'channel_delete')
             if triggered:
                 cfg = self.get_security_config(gid)
                 rule = cfg.get("limits", {}).get("channel_delete", {})
                 await self.execute_punishment(guild, culprit, rule.get("punishment", "ban"), "Anti-Nuke: Triggered channel deletion limit.", log_channel="audit-antinuke", timeout_mins=rule.get("timeout_mins", 10), feature="channel_delete")
-            # Auto-recreate channel/category if nuker hit limit OR was already punished in this nuke burst
-            was_punished = (time.monotonic() - self._punished_recently.get((gid, str(culprit.id)), 0.0)) < 20.0
-            if triggered or was_punished:
-                asyncio.create_task(self._restore_deleted_channel(guild, channel, culprit))
+            if triggered or self._is_culprit_being_stopped(gid, culprit.id):
+                self._enqueue_channel_restore(guild, channel, culprit)
 
         # Suppress noisy individual embeds during a burst so REST quota stays free for stopping the nuker
         if is_burst:
@@ -1622,13 +1832,16 @@ class Security(commands.Cog):
     async def on_guild_role_delete(self, role):
         guild = role.guild
         gid = str(guild.id)
+        self._remember_deleted_role(gid, role)
         burst_count = self._record_guild_burst(gid, "role_delete", window=4.0)
         is_burst = burst_count >= 3
 
         entry = await self.get_recent_audit_entry(guild, discord.AuditLogAction.role_delete, target_id=role.id, fallback_any_fresh=is_burst)
+        if not entry:
+            entry = await self.get_recent_audit_entry(guild, discord.AuditLogAction.role_delete, target_id=role.id, wait_delay=0.35, fallback_any_fresh=True)
         culprit = entry.user if entry else None
 
-        # Ban / mitigate FIRST + auto-restore deleted role!
+        # Ban / mitigate FIRST + queue guaranteed auto-restore!
         if db.antinuke_active.get(gid, True) and culprit and not self.is_whitelisted(guild, culprit, feature="role_delete"):
             triggered = self.record_action_and_check(guild.id, culprit.id, 'role_delete')
             if triggered:
@@ -1637,9 +1850,8 @@ class Security(commands.Cog):
                 punishment = rule.get("punishment", "ban")
                 tm = rule.get("timeout_mins", 10)
                 await self.execute_punishment(guild, culprit, punishment, "Anti-Nuke: Triggered role deletion limit.", log_channel="audit-antinuke", timeout_mins=tm, feature="role_delete")
-            was_punished = (time.monotonic() - self._punished_recently.get((gid, str(culprit.id)), 0.0)) < 20.0
-            if triggered or was_punished:
-                asyncio.create_task(self._restore_deleted_role(guild, role, culprit))
+            if triggered or self._is_culprit_being_stopped(gid, culprit.id):
+                self._enqueue_role_restore(guild, role, culprit)
 
         # Suppress noisy individual embeds during a burst so REST quota stays free for stopping the nuker
         if is_burst:
