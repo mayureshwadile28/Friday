@@ -2452,9 +2452,10 @@ class Security(commands.Cog):
                 await self._handle_webhook_spam(guild, message.channel, webhook_id, reason, window=window)
             return
 
-        # ── Branch B: Unwhitelisted Bot Spam / Cross-Channel / Ping-Raid Guard ──
-        # Play-bot safe: single-channel rate/dup thresholds are relaxed so game/music bots aren't
-        # false-banned, while true raid signals (@everyone, mass mention, 4+ channels in 4s) trigger instantly!
+        # ── Branch B: Bot Spam / Cross-Channel / Ping-Raid Guard (3-Tier Verified Bot Aware) ──
+        # Verified public bots (OwO, Dank Memer, Carl-bot, Dyno, etc.) are exempt from single-channel
+        # rate/duplicate game spam, but remain strictly guarded against @everyone raids, 5+ channel
+        # spreads, and ALL channel/role/webhook Anti-Nuke actions. Unverified bots stay strictly guarded.
         if getattr(author, "bot", False):
             if self.is_whitelisted(guild, author) or self.is_whitelisted(guild, author, feature="antispam"):
                 return
@@ -2466,6 +2467,14 @@ class Security(commands.Cog):
             rate_limit = max(6, int(antispam.get("rate_limit", 5) or 5) + 2)
             dup_limit = max(4, int(antispam.get("duplicate_limit", 3) or 3) + 1)
             newline_limit = max(2, int(antispam.get("newline_limit", 4) or 4))
+
+            pub_flags = getattr(author, "public_flags", None)
+            is_verified_bot = bool(getattr(pub_flags, "verified_bot", False))
+            is_command_reply = bool(
+                getattr(message, "interaction", None)
+                or getattr(message, "interaction_metadata", None)
+                or getattr(message, "reference", None)
+            )
 
             mention_rule = cfg.get("limits", {}).get("mention", {})
             raw_content = message.content or ""
@@ -2480,26 +2489,39 @@ class Security(commands.Cog):
             bucket = self.message_tracker.setdefault(gid, {}).setdefault(uid, [])
             msg_id = getattr(message, "id", None)
             if not (msg_id and any(len(e) > 2 and e[2] == msg_id for e in bucket)):
-                bucket.append((now, raw_content.strip().lower(), msg_id, is_ev, ch_id))
-            bucket[:] = [e for e in bucket if now - e[0] <= window]
-            distinct_channels = {e[4] for e in bucket if len(e) > 4 and e[4]}
+                bucket.append((now, raw_content.strip().lower(), msg_id, is_ev, ch_id, is_command_reply))
+            track_window = max(window, 6.0)
+            bucket[:] = [e for e in bucket if now - e[0] <= track_window]
+
+            recent = [e for e in bucket if now - e[0] <= window]
+            unsolicited = [e for e in recent if not (len(e) > 5 and e[5])]
+            distinct_channels = {e[4] for e in recent if len(e) > 4 and e[4]}
+            ev_count = sum(1 for e in bucket if len(e) > 3 and e[3])
 
             reason = None
-            raw_lines = [ln.strip() for ln in raw_content.splitlines() if ln.strip()]
-            if is_ev:
-                reason = "Unwhitelisted bot @everyone/@here ping"
-            elif mention_rule.get("enabled", True) and total_mentions >= mention_limit:
-                reason = f"Bot mass-mention flood ({total_mentions} mentions in one message)"
-            elif len(distinct_channels) >= 4:
-                reason = f"Bot cross-channel spam raid ({len(distinct_channels)} channels in {window}s)"
-            elif len(bucket) >= rate_limit:
-                reason = f"Bot spam flood ({len(bucket)} messages in {window}s)"
-            elif len(bucket) >= dup_limit:
-                last_c = [e[1] for e in bucket[-dup_limit:] if len(e[1]) > 2]
-                if len(last_c) >= dup_limit and len(set(last_c)) == 1:
-                    reason = "Bot repeated identical message flood"
-            elif len(raw_lines) >= newline_limit * 2:
-                reason = f"Bot paragraph/newline flood ({len(raw_lines)} lines)"
+            if is_verified_bot:
+                # Verified bots (OwO, Dank Memer, etc.): ONLY catch real compromised-bot raid patterns!
+                recent_3s_chs = {e[4] for e in bucket if (now - e[0] <= 3.0) and len(e) > 4 and e[4]}
+                if ev_count >= 2:
+                    reason = f"Verified bot @everyone/@here ping raid ({ev_count} pings in 6s)"
+                elif len(recent_3s_chs) >= 5:
+                    reason = f"Verified bot cross-channel raid ({len(recent_3s_chs)} channels in 3s)"
+            else:
+                raw_lines = [ln.strip() for ln in raw_content.splitlines() if ln.strip()]
+                if is_ev:
+                    reason = "Unverified bot @everyone/@here ping"
+                elif mention_rule.get("enabled", True) and total_mentions >= mention_limit:
+                    reason = f"Bot mass-mention flood ({total_mentions} mentions in one message)"
+                elif len(distinct_channels) >= 4:
+                    reason = f"Bot cross-channel spam raid ({len(distinct_channels)} channels in {window}s)"
+                elif len(unsolicited) >= rate_limit:
+                    reason = f"Bot spam flood ({len(unsolicited)} unsolicited messages in {window}s)"
+                elif len(unsolicited) >= dup_limit:
+                    last_c = [e[1] for e in unsolicited[-dup_limit:] if len(e[1]) > 2]
+                    if len(last_c) >= dup_limit and len(set(last_c)) == 1:
+                        reason = "Bot repeated identical message flood"
+                elif not is_command_reply and len(raw_lines) >= newline_limit * 2:
+                    reason = f"Bot paragraph/newline flood ({len(raw_lines)} lines)"
 
             if reason:
                 self.message_tracker[gid][uid] = []
