@@ -104,6 +104,7 @@ class Security(commands.Cog):
         self._restore_log_batch = {}        # (gid, kind) -> [count, task]
         self._perm_alerted = {}             # gid -> last_perm_alert_ts
         self._webhook_alerted = {}          # (gid, culprit_id) -> last_ts
+        self._webhook_spam_inflight = set() # (gid, webhook_id) -> active cleanup
         self._last_punish_prune = 0.0
         self.invite_regex = re.compile(r"(?:https?://)?(?:www\.)?(?:discord\.(?:gg|io|me|li)|discord(?:app)?\.com/invite|dsc\.gg)/[a-zA-Z0-9\-_]+", re.IGNORECASE)
         self.link_regex = re.compile(r"(?:https?://|www\.)[^\s]+", re.IGNORECASE)
@@ -472,17 +473,23 @@ class Security(commands.Cog):
                             success = True
                     elif punishment_type == "timeout":
                         if isinstance(culprit, discord.Member):
-                            # DISCORD API SPEC: Discord strictly prohibits timing out users with ADMINISTRATOR permission.
-                            # If culprit has Administrator permission from roles lower than Friday, revoke those roles first!
-                            if culprit.guild_permissions.administrator:
-                                admin_roles = [r for r in culprit.roles if (r.permissions.administrator or r.permissions.manage_guild or r.permissions.manage_roles) and r < guild.me.top_role]
-                                if admin_roles:
-                                    try:
-                                        await culprit.remove_roles(*admin_roles, reason=f"Revoking admin role before timeout: {reason}")
-                                    except Exception:
-                                        pass
-                            await culprit.timeout(datetime.timedelta(minutes=timeout_mins), reason=reason)
-                            success = True
+                            # Discord strictly forbids timing out bots (HTTP 400). Escalate to ban for unwhitelisted bots!
+                            if getattr(culprit, "bot", False):
+                                await guild.ban(culprit, reason=f"{reason} (Escalated timeout -> ban for bot)", delete_message_seconds=0)
+                                action_name = "BAN (Bot Escalation)"
+                                success = True
+                            else:
+                                # DISCORD API SPEC: Discord strictly prohibits timing out users with ADMINISTRATOR permission.
+                                # If culprit has Administrator permission from roles lower than Friday, revoke those roles first!
+                                if culprit.guild_permissions.administrator:
+                                    admin_roles = [r for r in culprit.roles if (r.permissions.administrator or r.permissions.manage_guild or r.permissions.manage_roles) and r < guild.me.top_role]
+                                    if admin_roles:
+                                        try:
+                                            await culprit.remove_roles(*admin_roles, reason=f"Revoking admin role before timeout: {reason}")
+                                        except Exception:
+                                            pass
+                                await culprit.timeout(datetime.timedelta(minutes=timeout_mins), reason=reason)
+                                success = True
                         else:
                             success = False
                             error_detail = "Target is not currently a member in this server."
@@ -2342,14 +2349,168 @@ class Security(commands.Cog):
                     try: await member.kick(reason="Anti-Raid: Mass join velocity surge.")
                     except Exception: pass
 
+    async def _handle_webhook_spam(self, guild: discord.Guild, channel, webhook_id: int, reason: str, window: float = 4.0):
+        """Purge messages from a spamming rogue webhook and delete the webhook itself (deduplicated)."""
+        gid = str(guild.id)
+        key = (gid, str(webhook_id))
+        if key in self._webhook_spam_inflight:
+            return
+        self._webhook_spam_inflight.add(key)
+        deleted_wh = False
+        purged = 0
+        try:
+            # 1. Delete the rogue webhook FIRST to stop further messages immediately
+            try:
+                webhooks = await guild.webhooks()
+                for wh in webhooks:
+                    if str(wh.id) == str(webhook_id):
+                        await wh.delete(reason=f"Anti-Nuke: {reason}")
+                        deleted_wh = True
+                        break
+            except Exception as e:
+                print(f"⚠️ [Anti-Spam Webhook Delete] {e}")
+
+            # 2. Purge recent spam messages from this webhook
+            now_ts = time.time()
+            try:
+                msgs = await channel.purge(
+                    limit=50,
+                    check=lambda m: getattr(m, "webhook_id", None) == webhook_id and (now_ts - m.created_at.timestamp()) <= max(window + 15, 20)
+                )
+                purged = len(msgs)
+            except Exception:
+                pass
+
+            embed = discord.Embed(
+                title="🚨 Rogue Webhook Spam Stopped",
+                description=(
+                    f"**Webhook ID:** `{webhook_id}`\n"
+                    f"**Channel:** {channel.mention}\n"
+                    f"**Reason:** {reason}\n"
+                    f"**Webhook Deleted:** {'✅ Yes' if deleted_wh else '⚠️ Could not delete'}\n"
+                    f"**Messages Purged:** `{purged}`"
+                ),
+                color=discord.Color.red(),
+                timestamp=discord.utils.utcnow()
+            )
+            await self.log_security_event(guild, "audit-antinuke", embed)
+            try:
+                live_monitor.record_security(guild.id)
+                live_monitor.log_event(
+                    guild.id, "antinuke",
+                    f"Webhook spam blocked ({webhook_id})",
+                    f"{reason} · deleted={deleted_wh} purged={purged}",
+                    level="danger", actor=f"webhook:{webhook_id}"
+                )
+            except Exception:
+                pass
+        finally:
+            self._webhook_spam_inflight.discard(key)
+
     @commands.Cog.listener()
     async def on_message(self, message):
-        if not message.guild or message.author.bot: return
+        if not message.guild:
+            return
         guild = message.guild
         gid = str(guild.id)
         author = message.author
+        if self.bot.user and author.id == self.bot.user.id:
+            return
+        if not db.antinuke_active.get(gid, True):
+            return
+        cfg = self.get_security_config(gid)
+        antispam = cfg.get("antispam", {})
 
-        # Resolve author to Member if uncached
+        # ── Branch A: Webhook Spam Guard (webhooks always have author.bot == True!) ──
+        webhook_id = getattr(message, "webhook_id", None)
+        if webhook_id:
+            if not antispam.get("enabled", True):
+                return
+            now = time.time()
+            window = float(antispam.get("time_window", 4) or 4)
+            rate_limit = max(2, int(antispam.get("rate_limit", 5) or 5))
+            dup_limit = max(2, int(antispam.get("duplicate_limit", 3) or 3))
+            wh_key = f"wh:{webhook_id}"
+            bucket = self.message_tracker.setdefault(gid, {}).setdefault(wh_key, [])
+            msg_id = getattr(message, "id", None)
+            if not (msg_id and any(len(e) > 2 and e[2] == msg_id for e in bucket)):
+                bucket.append((now, (message.content or "").strip().lower(), msg_id, bool(getattr(message, "mention_everyone", False))))
+            bucket[:] = [e for e in bucket if now - e[0] <= window]
+
+            reason = None
+            if len(bucket) >= rate_limit:
+                reason = f"Webhook spam flood ({len(bucket)} messages in {window}s)"
+            elif sum(1 for e in bucket if len(e) > 3 and e[3]) >= 2:
+                reason = "Webhook @everyone/@here ping raid"
+            elif len(bucket) >= dup_limit:
+                last_c = [e[1] for e in bucket[-dup_limit:] if len(e[1]) > 2]
+                if len(last_c) >= dup_limit and len(set(last_c)) == 1:
+                    reason = "Webhook duplicate message flood"
+            if reason:
+                self.message_tracker[gid][wh_key] = []
+                await self._handle_webhook_spam(guild, message.channel, webhook_id, reason, window=window)
+            return
+
+        # ── Branch B: Unwhitelisted Bot Spam / Ping-Raid Guard ──
+        if getattr(author, "bot", False):
+            if self.is_whitelisted(guild, author) or self.is_whitelisted(guild, author, feature="antispam"):
+                return
+            if not antispam.get("enabled", True):
+                return
+            now = time.time()
+            uid = str(author.id)
+            window = float(antispam.get("time_window", 4) or 4)
+            rate_limit = max(2, int(antispam.get("rate_limit", 5) or 5))
+            dup_limit = max(2, int(antispam.get("duplicate_limit", 3) or 3))
+            newline_limit = max(2, int(antispam.get("newline_limit", 4) or 4))
+
+            mention_rule = cfg.get("limits", {}).get("mention", {})
+            raw_content = message.content or ""
+            total_mentions = max(
+                len(message.mentions) + len(message.role_mentions),
+                len(re.findall(r'<@!?\d+>', raw_content)) + len(re.findall(r'<@&\d+>', raw_content))
+            )
+            mention_limit = int(mention_rule.get("limit", 5) or 5)
+
+            bucket = self.message_tracker.setdefault(gid, {}).setdefault(uid, [])
+            msg_id = getattr(message, "id", None)
+            if not (msg_id and any(len(e) > 2 and e[2] == msg_id for e in bucket)):
+                bucket.append((now, raw_content.strip().lower(), msg_id, bool(getattr(message, "mention_everyone", False))))
+            bucket[:] = [e for e in bucket if now - e[0] <= window]
+
+            reason = None
+            raw_lines = [ln.strip() for ln in raw_content.splitlines() if ln.strip()]
+            if mention_rule.get("enabled", True) and total_mentions >= mention_limit:
+                reason = f"Bot mass-mention flood ({total_mentions} mentions in one message)"
+            elif sum(1 for e in bucket if len(e) > 3 and e[3]) >= 2:
+                reason = "Bot @everyone/@here spam raid"
+            elif len(bucket) >= rate_limit:
+                reason = f"Bot spam flood ({len(bucket)} messages in {window}s)"
+            elif len(bucket) >= dup_limit:
+                last_c = [e[1] for e in bucket[-dup_limit:] if len(e[1]) > 2]
+                if len(last_c) >= dup_limit and len(set(last_c)) == 1:
+                    reason = "Bot repeated identical message flood"
+            elif len(raw_lines) >= newline_limit * 2:
+                reason = f"Bot paragraph/newline flood ({len(raw_lines)} lines)"
+
+            if reason:
+                self.message_tracker[gid][uid] = []
+                # Ban immediately FIRST (Discord forbids timing out bots), then purge spam!
+                await self.execute_punishment(
+                    guild, author, "ban",
+                    f"Anti-Nuke Spam Shield: {reason}",
+                    log_channel="audit-antinuke", feature="antispam"
+                )
+                try:
+                    await message.channel.purge(
+                        limit=50,
+                        check=lambda m: m.author.id == author.id and (now - m.created_at.timestamp()) <= max(window + 15, 20)
+                    )
+                except Exception:
+                    pass
+            return
+
+        # Resolve human author to Member if uncached
         if not isinstance(author, discord.Member) and guild:
             cached_author = guild.get_member(author.id)
             if cached_author:
@@ -2359,9 +2520,6 @@ class Security(commands.Cog):
                     author = await guild.fetch_member(author.id)
                 except Exception:
                     pass
-
-        if not db.antinuke_active.get(gid, True): return
-        cfg = self.get_security_config(gid)
 
         # Check if author is Server Owner, Bot, or explicitly Whitelisted
         is_owner_or_bot = (author.id == guild.owner_id or author.id == self.bot.user.id)
