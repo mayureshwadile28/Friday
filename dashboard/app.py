@@ -6337,9 +6337,10 @@ def get_guild_live_console(gid):
     except Exception:
         tz_offset = -330
 
+    since_boot = str(flask_request.args.get("boot_id", "") or "")
     try:
         import live_monitor
-        snap = live_monitor.get_snapshot(gid_str, since_seq=since, tz_offset_mins=tz_offset)
+        snap = live_monitor.get_snapshot(gid_str, since_seq=since, tz_offset_mins=tz_offset, since_boot=since_boot)
         guild = bot_instance.get_guild(int(gid_str))
         live_stats = {}
         if guild:
@@ -6387,6 +6388,8 @@ def get_guild_live_console(gid):
         ping_ms = round(latency * 1000) if latency >= 0 else 0
         return jsonify({
             "success": True,
+            "boot_id": snap.get("boot_id", ""),
+            "day_key": snap.get("day_key", ""),
             "live_stats": live_stats,
             "events": snap["events"],
             "next_seq": snap["next_seq"],

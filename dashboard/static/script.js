@@ -73735,7 +73735,7 @@ function bindGwClaimEvents() {
 }
 
 /* ───────────────────── LIVE CONSOLE & SERVER ANALYTICS ───────────────────── */
-const LC_MAX_CACHED_LOGS = 500;
+const LC_MAX_CACHED_LOGS = 1500;
 let lcPollTimer = null;
 let lcPaused = false;
 let lcActiveCat = 'all';
@@ -73744,6 +73744,8 @@ let lcGuildId = null;
 let lcLogs = [];
 let lcSeenSeqs = new Set();
 let lcLastSeq = 0;
+let lcBootId = '';
+let lcDayKey = '';
 let lcCharts = {};
 let lcWired = false;
 
@@ -73769,20 +73771,33 @@ function lcFormatUptime(secs) {
     return `${m}m`;
 }
 
+function lcEventKey(ev, fallbackBoot) {
+    const b = (ev && ev.boot_id) ? ev.boot_id : (fallbackBoot || 'legacy');
+    return `${b}:${ev.seq}`;
+}
+
 function lcLoadCache(gid) {
     lcLogs = [];
     lcSeenSeqs = new Set();
     lcLastSeq = 0;
+    lcBootId = '';
+    lcDayKey = '';
     try {
         const raw = localStorage.getItem(lcCacheKey(gid));
         if (!raw) return;
         const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
+        if (parsed && typeof parsed === 'object' && Array.isArray(parsed.logs)) {
+            lcBootId = parsed.boot_id || '';
+            lcDayKey = parsed.day_key || '';
+            lcLogs = parsed.logs.slice(-LC_MAX_CACHED_LOGS);
+        } else if (Array.isArray(parsed)) {
             lcLogs = parsed.slice(-LC_MAX_CACHED_LOGS);
-            for (const item of lcLogs) {
-                if (item && item.seq != null) {
-                    lcSeenSeqs.add(item.seq);
-                    if (item.seq > lcLastSeq) lcLastSeq = item.seq;
+        }
+        for (const item of lcLogs) {
+            if (item && item.seq != null) {
+                lcSeenSeqs.add(lcEventKey(item, lcBootId));
+                if ((!lcBootId || item.boot_id === lcBootId) && item.seq > lcLastSeq) {
+                    lcLastSeq = item.seq;
                 }
             }
         }
@@ -73791,7 +73806,11 @@ function lcLoadCache(gid) {
 
 function lcSaveCache(gid) {
     try {
-        localStorage.setItem(lcCacheKey(gid), JSON.stringify(lcLogs.slice(-LC_MAX_CACHED_LOGS)));
+        localStorage.setItem(lcCacheKey(gid), JSON.stringify({
+            boot_id: lcBootId,
+            day_key: lcDayKey,
+            logs: lcLogs.slice(-LC_MAX_CACHED_LOGS)
+        }));
     } catch (e) {}
 }
 
@@ -74044,7 +74063,7 @@ async function pollLiveConsoleOnce() {
     }
     try {
         const tzOffset = new Date().getTimezoneOffset();
-        const res = await fetch(`/api/guild/${encodeURIComponent(gid)}/live-console?since=${lcLastSeq}&tz_offset=${tzOffset}`);
+        const res = await fetch(`/api/guild/${encodeURIComponent(gid)}/live-console?since=${lcLastSeq}&tz_offset=${tzOffset}&boot_id=${encodeURIComponent(lcBootId || '')}`);
         if (!res.ok) {
             lcSetStatus(`HTTP ${res.status}`, 'error');
             return;
@@ -74054,16 +74073,35 @@ async function pollLiveConsoleOnce() {
             lcSetStatus('Bot offline', 'error');
             return;
         }
+        // Auto-vanish yesterday's cache cleanly at 12:00 AM rollover
+        if (data.day_key && lcDayKey && data.day_key !== lcDayKey) {
+            lcLogs = [];
+            lcSeenSeqs = new Set();
+            lcLastSeq = 0;
+            try { localStorage.removeItem(lcCacheKey(gid)); } catch (e) {}
+        }
+        if (data.day_key) lcDayKey = data.day_key;
+
+        // Bot restarted? Reset sequence cursor so zero new events are ever skipped!
+        if (data.boot_id && lcBootId && data.boot_id !== lcBootId) {
+            lcBootId = data.boot_id;
+            lcLastSeq = 0;
+        } else if (data.boot_id && !lcBootId) {
+            lcBootId = data.boot_id;
+        }
+
         let added = false;
         for (const ev of (data.events || [])) {
-            if (ev && ev.seq != null && !lcSeenSeqs.has(ev.seq)) {
-                lcSeenSeqs.add(ev.seq);
+            if (!ev || ev.seq == null) continue;
+            const eKey = lcEventKey(ev, data.boot_id || lcBootId);
+            if (!lcSeenSeqs.has(eKey)) {
+                lcSeenSeqs.add(eKey);
                 lcLogs.push(ev);
-                if (ev.seq > lcLastSeq) lcLastSeq = ev.seq;
                 added = true;
             }
+            if (ev.seq > lcLastSeq) lcLastSeq = ev.seq;
         }
-        if (data.next_seq && data.next_seq > lcLastSeq) {
+        if (typeof data.next_seq === 'number') {
             lcLastSeq = data.next_seq;
         }
         if (lcLogs.length > LC_MAX_CACHED_LOGS) {

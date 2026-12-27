@@ -12,7 +12,8 @@ import threading
 import time
 
 START_TIME = time.time()
-MAX_EVENTS_PER_GUILD = 300
+BOOT_ID = str(int(START_TIME * 1000))
+MAX_EVENTS_PER_GUILD = 1500  # ~270 KB max per guild for a full day in RAM (0 disk)
 MAX_HOURS_KEEP = 24
 MAX_TOP_KEYS = 80
 
@@ -20,6 +21,31 @@ _lock = threading.Lock()
 _seq = 0
 _events = {}      # gid_str -> deque of event dicts
 _analytics = {}   # gid_str -> compact counter dicts
+_current_day_key = ""
+
+
+def _day_key(ts: float | None = None, tz_offset_mins: int = -330) -> str:
+    """Local day key (defaults to IST UTC+05:30) for automatic 12:00 AM rollover."""
+    shift_secs = -int(tz_offset_mins) * 60
+    dt = datetime.fromtimestamp((ts or time.time()) + shift_secs, tz=timezone.utc)
+    return dt.strftime("%Y-%m-%d")
+
+
+def _maybe_rollover_day():
+    """Clear yesterday's RAM logs & daily totals automatically at 12:00 AM IST. Called under _lock."""
+    global _current_day_key
+    dk = _day_key()
+    if not _current_day_key:
+        _current_day_key = dk
+        return
+    if dk != _current_day_key:
+        _current_day_key = dk
+        _events.clear()
+        for a in _analytics.values():
+            for k in a.get("totals", {}):
+                a["totals"][k] = 0
+            a["top_commands"].clear()
+            a["top_channels"].clear()
 
 
 def _bucket_key(ts: float | None = None) -> str:
@@ -100,6 +126,7 @@ def log_event(
     entry = {
         "ts": now,
         "iso": datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "boot_id": BOOT_ID,
         "cat": (category or "system")[:16],
         "level": (level or "info")[:10],
         "actor": (actor or "")[:48],
@@ -108,6 +135,7 @@ def log_event(
     }
     try:
         with _lock:
+            _maybe_rollover_day()
             _seq += 1
             entry["seq"] = _seq
             buf = _events.get(gid_str)
@@ -219,11 +247,12 @@ def record_vc_count(guild_id, human_count: int):
         pass
 
 
-def get_snapshot(guild_id, since_seq: int = 0, tz_offset_mins: int = -330) -> dict:
+def get_snapshot(guild_id, since_seq: int = 0, tz_offset_mins: int = -330, since_boot: str = "") -> dict:
     """
     Return incremental events after `since_seq` + compact 24h analytics arrays
     aligned EXACTLY to the viewer's local hour (`tz_offset_mins` follows JS
     `Date.prototype.getTimezoneOffset()`, so IST UTC+05:30 is -330).
+    Automatically ignores stale `since_seq` if `since_boot != BOOT_ID` (bot restart!).
     """
     gid_str = str(guild_id)
     now = time.time()
@@ -252,10 +281,17 @@ def get_snapshot(guild_id, since_seq: int = 0, tz_offset_mins: int = -330) -> di
     def _max_series(bucket_map):
         return [max(bucket_map.get(b1, 0), bucket_map.get(b2, 0)) for b1, b2 in hour_buckets]
 
+    # If the bot restarted since the browser's last poll, send all current-boot events!
+    effective_since = 0 if (since_boot and since_boot != BOOT_ID) else max(0, int(since_seq or 0))
+
     with _lock:
+        _maybe_rollover_day()
         buf = _events.get(gid_str)
         if buf:
-            new_events = [e for e in buf if e["seq"] > since_seq]
+            # Also auto-recover if client holds a stale seq higher than current boot's _seq
+            if effective_since > _seq:
+                effective_since = 0
+            new_events = [e for e in buf if e["seq"] > effective_since]
             last_seq = buf[-1]["seq"]
         else:
             new_events = []
@@ -277,10 +313,13 @@ def get_snapshot(guild_id, since_seq: int = 0, tz_offset_mins: int = -330) -> di
             "top_channels": {"labels": [k for k, _ in top_chans], "values": [v for _, v in top_chans]},
             "totals": dict(a["totals"]),
         }
+        cur_dk = _current_day_key or _day_key(now, tz_off)
 
     return {
+        "boot_id": BOOT_ID,
+        "day_key": cur_dk,
         "events": new_events,
-        "next_seq": max(since_seq, last_seq),
+        "next_seq": last_seq,
         "analytics": analytics_out,
         "uptime_secs": int(now - START_TIME),
     }
