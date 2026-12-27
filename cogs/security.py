@@ -65,8 +65,10 @@ DEFAULT_SECURITY_CONFIG = {
     },
     "antispam": {
         "enabled": True,
-        "rate_limit": 4,
-        "time_window": 2,
+        "rate_limit": 5,
+        "time_window": 4,
+        "burst_limit": 4,
+        "burst_window": 2,
         "duplicate_limit": 3,
         "newline_limit": 4,
         "action": "timeout"
@@ -2868,8 +2870,10 @@ class Security(commands.Cog):
         if antispam.get("enabled", True):
             now = time.time()
             uid = str(author.id)
-            window = antispam.get("time_window", 2)
-            rate_limit = antispam.get("rate_limit", 4)
+            window = antispam.get("time_window", 4)
+            rate_limit = antispam.get("rate_limit", 5)
+            burst_window = float(antispam.get("burst_window", 2) or 2)
+            burst_limit = max(2, int(antispam.get("burst_limit", 4) or 4))
             dup_limit = antispam.get("duplicate_limit", 3)
             newline_limit = max(2, int(antispam.get("newline_limit", 4) or 4))
             action = antispam.get("action", "timeout")
@@ -2949,10 +2953,19 @@ class Security(commands.Cog):
                 )
                 return
 
-            # Check rate flood
-            if len(entries) >= rate_limit:
+            # Check dual-window rate flood: fast burst (4 in 2s) OR sustained (5 in 4s)
+            burst_entries = [e for e in entries_all if now - e[0] <= burst_window]
+            hit_burst = len(burst_entries) >= burst_limit
+            hit_sustained = len(entries) >= rate_limit
+            if hit_burst or hit_sustained:
+                purge_win = burst_window if hit_burst else window
+                spam_reason = (
+                    f"Anti-Spam: Burst flood ({len(burst_entries)} messages in {burst_window:g}s)."
+                    if hit_burst
+                    else f"Anti-Spam: Sent {len(entries)} messages in {window}s."
+                )
                 try:
-                    await message.channel.purge(limit=25, check=lambda m: m.author.id == author.id and (now - m.created_at.timestamp()) <= window + 5)
+                    await message.channel.purge(limit=25, check=lambda m: m.author.id == author.id and (now - m.created_at.timestamp()) <= purge_win + 5)
                 except Exception:
                     pass
                 try:
@@ -2961,7 +2974,7 @@ class Security(commands.Cog):
                     await warn_msg.delete(delay=5)
                 except Exception:
                     pass
-                await self.execute_punishment(guild, author, action, f"Anti-Spam: Sent {len(entries)} messages in {window}s.", log_channel="audit-antispam", timeout_mins=tm)
+                await self.execute_punishment(guild, author, action, spam_reason, log_channel="audit-antispam", timeout_mins=tm)
                 self.message_tracker[gid][uid] = []
                 return
 
