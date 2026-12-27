@@ -406,7 +406,7 @@ class Security(commands.Cog):
                 except Exception as e:
                     print(f"⚠️ [Security Log Error] Failed sending to {channel_name} ({chan_id_int}) in {guild.name}: {e}")
 
-    async def execute_punishment(self, guild: discord.Guild, culprit: discord.Member, punishment_type: str, reason: str, log_channel="audit-antinuke", timeout_mins=None, feature: str = None):
+    async def execute_punishment(self, guild: discord.Guild, culprit: discord.Member, punishment_type: str, reason: str, log_channel="audit-antinuke", timeout_mins=None, feature: str = None, delete_message_seconds: int = 0):
         if not culprit or self.is_whitelisted(guild, culprit, feature=feature):
             return False
 
@@ -448,12 +448,13 @@ class Security(commands.Cog):
         except Exception:
             timeout_mins = 10
 
+        del_secs = max(0, min(604800, int(delete_message_seconds or 0)))
         error_detail = None
         try:
             for _attempt in range(2):
                 try:
                     if punishment_type == "ban":
-                        await guild.ban(culprit, reason=reason, delete_message_seconds=0)
+                        await guild.ban(culprit, reason=reason, delete_message_seconds=del_secs)
                         success = True
                     elif punishment_type == "kick":
                         if isinstance(culprit, discord.Member):
@@ -475,7 +476,7 @@ class Security(commands.Cog):
                         if isinstance(culprit, discord.Member):
                             # Discord strictly forbids timing out bots (HTTP 400). Escalate to ban for unwhitelisted bots!
                             if getattr(culprit, "bot", False):
-                                await guild.ban(culprit, reason=f"{reason} (Escalated timeout -> ban for bot)", delete_message_seconds=0)
+                                await guild.ban(culprit, reason=f"{reason} (Escalated timeout -> ban for bot)", delete_message_seconds=del_secs)
                                 action_name = "BAN (Bot Escalation)"
                                 success = True
                             else:
@@ -2451,7 +2452,9 @@ class Security(commands.Cog):
                 await self._handle_webhook_spam(guild, message.channel, webhook_id, reason, window=window)
             return
 
-        # ── Branch B: Unwhitelisted Bot Spam / Ping-Raid Guard ──
+        # ── Branch B: Unwhitelisted Bot Spam / Cross-Channel / Ping-Raid Guard ──
+        # Play-bot safe: single-channel rate/dup thresholds are relaxed so game/music bots aren't
+        # false-banned, while true raid signals (@everyone, mass mention, 4+ channels in 4s) trigger instantly!
         if getattr(author, "bot", False):
             if self.is_whitelisted(guild, author) or self.is_whitelisted(guild, author, feature="antispam"):
                 return
@@ -2460,8 +2463,8 @@ class Security(commands.Cog):
             now = time.time()
             uid = str(author.id)
             window = float(antispam.get("time_window", 4) or 4)
-            rate_limit = max(2, int(antispam.get("rate_limit", 5) or 5))
-            dup_limit = max(2, int(antispam.get("duplicate_limit", 3) or 3))
+            rate_limit = max(6, int(antispam.get("rate_limit", 5) or 5) + 2)
+            dup_limit = max(4, int(antispam.get("duplicate_limit", 3) or 3) + 1)
             newline_limit = max(2, int(antispam.get("newline_limit", 4) or 4))
 
             mention_rule = cfg.get("limits", {}).get("mention", {})
@@ -2471,19 +2474,24 @@ class Security(commands.Cog):
                 len(re.findall(r'<@!?\d+>', raw_content)) + len(re.findall(r'<@&\d+>', raw_content))
             )
             mention_limit = int(mention_rule.get("limit", 5) or 5)
+            ch_id = getattr(message.channel, "id", 0)
+            is_ev = bool(getattr(message, "mention_everyone", False))
 
             bucket = self.message_tracker.setdefault(gid, {}).setdefault(uid, [])
             msg_id = getattr(message, "id", None)
             if not (msg_id and any(len(e) > 2 and e[2] == msg_id for e in bucket)):
-                bucket.append((now, raw_content.strip().lower(), msg_id, bool(getattr(message, "mention_everyone", False))))
+                bucket.append((now, raw_content.strip().lower(), msg_id, is_ev, ch_id))
             bucket[:] = [e for e in bucket if now - e[0] <= window]
+            distinct_channels = {e[4] for e in bucket if len(e) > 4 and e[4]}
 
             reason = None
             raw_lines = [ln.strip() for ln in raw_content.splitlines() if ln.strip()]
-            if mention_rule.get("enabled", True) and total_mentions >= mention_limit:
+            if is_ev:
+                reason = "Unwhitelisted bot @everyone/@here ping"
+            elif mention_rule.get("enabled", True) and total_mentions >= mention_limit:
                 reason = f"Bot mass-mention flood ({total_mentions} mentions in one message)"
-            elif sum(1 for e in bucket if len(e) > 3 and e[3]) >= 2:
-                reason = "Bot @everyone/@here spam raid"
+            elif len(distinct_channels) >= 4:
+                reason = f"Bot cross-channel spam raid ({len(distinct_channels)} channels in {window}s)"
             elif len(bucket) >= rate_limit:
                 reason = f"Bot spam flood ({len(bucket)} messages in {window}s)"
             elif len(bucket) >= dup_limit:
@@ -2495,19 +2503,13 @@ class Security(commands.Cog):
 
             if reason:
                 self.message_tracker[gid][uid] = []
-                # Ban immediately FIRST (Discord forbids timing out bots), then purge spam!
+                # Ban with delete_message_seconds=3600 so Discord wipes ALL spam across ALL channels in 1 call!
                 await self.execute_punishment(
                     guild, author, "ban",
                     f"Anti-Nuke Spam Shield: {reason}",
-                    log_channel="audit-antinuke", feature="antispam"
+                    log_channel="audit-antinuke", feature="antispam",
+                    delete_message_seconds=3600
                 )
-                try:
-                    await message.channel.purge(
-                        limit=50,
-                        check=lambda m: m.author.id == author.id and (now - m.created_at.timestamp()) <= max(window + 15, 20)
-                    )
-                except Exception:
-                    pass
             return
 
         # Resolve human author to Member if uncached
@@ -2723,12 +2725,39 @@ class Security(commands.Cog):
             if msg_id:
                 already_tracked = any(len(entry) > 2 and entry[2] == msg_id for entry in self.message_tracker[gid][uid])
 
+            ch_id = getattr(message.channel, "id", 0)
+            is_ev = bool(getattr(message, "mention_everyone", False))
             if not already_tracked:
-                self.message_tracker[gid][uid].append((now, message.content.strip().lower(), msg_id))
+                self.message_tracker[gid][uid].append((now, message.content.strip().lower(), msg_id, is_ev, ch_id))
 
-            self.message_tracker[gid][uid] = [entry for entry in self.message_tracker[gid][uid] if now - entry[0] <= window]
+            track_window = max(window, 6.0)
+            self.message_tracker[gid][uid] = [entry for entry in self.message_tracker[gid][uid] if now - entry[0] <= track_window]
 
-            entries = self.message_tracker[gid][uid]
+            entries_all = self.message_tracker[gid][uid]
+            entries = [e for e in entries_all if now - e[0] <= window]
+
+            # Self-bot / compromised user-token raid guards (ban + wipe ALL channels in 1 Discord call!)
+            ev_count = sum(1 for e in entries_all if len(e) > 3 and e[3])
+            distinct_channels = {e[4] for e in entries if len(e) > 4 and e[4]}
+            if ev_count >= 2:
+                self.message_tracker[gid][uid] = []
+                await self.execute_punishment(
+                    guild, author, "ban",
+                    f"Anti-Nuke Self-Bot Shield: {ev_count} @everyone/@here pings within 6s.",
+                    log_channel="audit-antinuke", feature="antispam",
+                    delete_message_seconds=3600
+                )
+                return
+            if len(distinct_channels) >= 4:
+                self.message_tracker[gid][uid] = []
+                await self.execute_punishment(
+                    guild, author, "ban",
+                    f"Anti-Nuke Self-Bot Shield: Cross-channel spam raid ({len(distinct_channels)} channels in {window}s).",
+                    log_channel="audit-antinuke", feature="antispam",
+                    delete_message_seconds=3600
+                )
+                return
+
             # Check rate flood
             if len(entries) >= rate_limit:
                 try:
@@ -2759,7 +2788,16 @@ class Security(commands.Cog):
                         await warn_msg.delete(delay=5)
                     except Exception:
                         pass
-                    await self.execute_punishment(guild, author, action, "Anti-Spam: Repeated identical message flood.", log_channel="audit-antispam", timeout_mins=tm)
+                    dup_chs = {e[4] for e in entries[-dup_limit:] if len(e) > 4 and e[4]}
+                    if len(dup_chs) >= 3:
+                        await self.execute_punishment(
+                            guild, author, "ban",
+                            f"Anti-Nuke Self-Bot Shield: Identical flood across {len(dup_chs)} channels.",
+                            log_channel="audit-antinuke", feature="antispam",
+                            delete_message_seconds=3600
+                        )
+                    else:
+                        await self.execute_punishment(guild, author, action, "Anti-Spam: Repeated identical message flood.", log_channel="audit-antispam", timeout_mins=tm)
                     self.message_tracker[gid][uid] = []
                     return
 
