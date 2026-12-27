@@ -32,19 +32,18 @@ for site_candidate in [
     if os.path.exists(site_candidate) and site_candidate not in sys.path:
         sys.path.insert(0, site_candidate)
 
-# Auto-install missing packages on cloud container startup if needed
+# Fast dependency presence check (find_spec takes <5ms vs importing yt_dlp/edge_tts which took 30s+)
+import importlib.util
 for import_name, pkg_name in [("easy_pil", "easy-pil"), ("yt_dlp", "yt-dlp"), ("PIL", "Pillow"), ("pyjokes", "pyjokes"), ("chat_exporter", "chat-exporter"), ("edge_tts", "edge-tts>=7.3.1")]:
-    try:
-        __import__(import_name)
-    except ImportError:
+    if importlib.util.find_spec(import_name) is None:
         import subprocess
         print(f"📦 Auto-installing missing dependency '{pkg_name}'...")
         try:
-            subprocess.check_call([sys.executable, "-m", "pip", "install", pkg_name, "--break-system-packages"])
+            subprocess.check_call([sys.executable, "-m", "pip", "install", pkg_name, "--break-system-packages"], timeout=60)
             print(f"✅ Successfully installed '{pkg_name}'!")
         except Exception:
             try:
-                subprocess.check_call([sys.executable, "-m", "pip", "install", pkg_name])
+                subprocess.check_call([sys.executable, "-m", "pip", "install", pkg_name], timeout=60)
                 print(f"✅ Successfully installed '{pkg_name}'!")
             except Exception as e:
                 print(f"⚠️ Failed to auto-install {pkg_name}: {e}")
