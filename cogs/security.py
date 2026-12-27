@@ -7,6 +7,7 @@ import datetime
 import re
 import copy
 from database import db
+import live_monitor
 
 CHANNELS_TO_CHECK = [
     "audit-deleted",
@@ -548,6 +549,18 @@ class Security(commands.Cog):
             timestamp=discord.utils.utcnow()
         )
         await self.log_security_event(guild, log_channel, embed)
+        try:
+            live_monitor.record_security(guild.id)
+            live_monitor.log_event(
+                guild.id,
+                "antinuke" if log_channel == "audit-antinuke" else "mod",
+                f"{action_name} {'executed' if success else 'FAILED'}: {getattr(culprit, 'name', culprit.id)}",
+                f"{reason}" + (f" ({error_detail})" if error_detail else ""),
+                level="danger" if success else "warn",
+                actor=f"{getattr(culprit, 'name', culprit.id)} ({culprit.id})",
+            )
+        except Exception:
+            pass
         return success
 
     async def handle_nuker_punishment(self, guild, culprit, reason):
@@ -914,6 +927,10 @@ class Security(commands.Cog):
                     timestamp=discord.utils.utcnow()
                 )
                 await self.log_security_event(guild, "audit-antinuke", embed)
+                try:
+                    live_monitor.log_event(guild.id, "antinuke", f"Spam cleanup: deleted {deleted} channel(s)", f"Created by {culprit_id}", level="ok", actor=str(culprit_id))
+                except Exception:
+                    pass
 
         self._cleanup_tasks[key] = asyncio.create_task(_cleanup())
 
@@ -1221,8 +1238,16 @@ class Security(commands.Cog):
                     timestamp=discord.utils.utcnow()
                 )
                 self._queue_restore_log(guild, "channel", single_embed, culprit)
+                try:
+                    live_monitor.log_event(guild.id, "antinuke", f"Channel restored: #{new_ch.name}", f"Deleted by {getattr(culprit, 'name', culprit.id)}", level="ok", actor=str(getattr(culprit, "id", "")))
+                except Exception:
+                    pass
             elif last_err is not None:
                 print(f"⚠️ [Anti-Nuke Restore Error] Channel '{getattr(channel, 'name', '?')}': {last_err}")
+                try:
+                    live_monitor.log_event(guild.id, "error", f"Channel restore FAILED: #{getattr(channel, 'name', '?')}", str(last_err)[:180], level="danger")
+                except Exception:
+                    pass
                 await self.log_security_event(guild, "audit-antinuke", discord.Embed(
                     title="⚠️ Anti-Nuke Restore Failed",
                     description=f"Could not recreate `#{getattr(channel, 'name', '?')}` (`{getattr(channel, 'id', '?')}`).\n**Error:** `{str(last_err)[:250]}`",
@@ -1270,6 +1295,10 @@ class Security(commands.Cog):
                     timestamp=discord.utils.utcnow()
                 )
                 self._queue_restore_log(guild, "role", single_embed, culprit)
+                try:
+                    live_monitor.log_event(guild.id, "antinuke", f"Role restored: @{new_role.name}", f"Deleted by {getattr(culprit, 'name', culprit.id)}", level="ok", actor=str(getattr(culprit, "id", "")))
+                except Exception:
+                    pass
             elif last_err is not None:
                 print(f"⚠️ [Anti-Nuke Restore Error] Role '{getattr(role, 'name', '?')}': {last_err}")
             return new_role

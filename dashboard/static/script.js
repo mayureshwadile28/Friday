@@ -1688,6 +1688,7 @@ const tabTitles = {
 
 
 
+    'liveConsoleSection': 'Live Console & Analytics',
     'antinukeSection': 'Anti-Nuke Protection',
 
 
@@ -9920,7 +9921,7 @@ async function selectGuild(guild) {
     try {
         localStorage.removeItem('friday_active_tab');
     } catch (e) {}
-    const defaultTab = 'antinukeSection';
+    const defaultTab = 'liveConsoleSection';
     const defaultTabEl = document.querySelector(`.nav-item[data-tab="${defaultTab}"]`);
     if (defaultTabEl) {
         tabs.forEach(t => t.classList.remove('active'));
@@ -9949,7 +9950,7 @@ async function selectGuild(guild) {
 
 
 
-    const activeTab = activeTabEl ? activeTabEl.dataset.tab : 'antinukeSection';
+    const activeTab = activeTabEl ? activeTabEl.dataset.tab : 'liveConsoleSection';
 
 
 
@@ -12001,6 +12002,11 @@ async function loadDataForActiveTab() {
 
 
 
+    if (activeTab === 'liveConsoleSection') {
+        await startLiveConsole();
+        return;
+    }
+    stopLiveConsole();
     if (activeTab === 'antinukeSection') await loadAntinukeSettings();
 
 
@@ -73727,5 +73733,369 @@ function bindGwClaimEvents() {
         });
     }
 }
+
+/* ───────────────────── LIVE CONSOLE & SERVER ANALYTICS ───────────────────── */
+const LC_MAX_CACHED_LOGS = 500;
+let lcPollTimer = null;
+let lcPaused = false;
+let lcActiveCat = 'all';
+let lcSearchQuery = '';
+let lcGuildId = null;
+let lcLogs = [];
+let lcSeenSeqs = new Set();
+let lcLastSeq = 0;
+let lcCharts = {};
+let lcWired = false;
+
+function lcCacheKey(gid) {
+    return `friday_live_logs_${gid}`;
+}
+
+function lcEscapeHtml(str) {
+    return String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+}
+
+function lcFormatUptime(secs) {
+    secs = Math.max(0, Number(secs) || 0);
+    const d = Math.floor(secs / 86400);
+    const h = Math.floor((secs % 86400) / 3600);
+    const m = Math.floor((secs % 3600) / 60);
+    if (d > 0) return `${d}d ${h}h ${m}m`;
+    if (h > 0) return `${h}h ${m}m`;
+    return `${m}m`;
+}
+
+function lcLoadCache(gid) {
+    lcLogs = [];
+    lcSeenSeqs = new Set();
+    lcLastSeq = 0;
+    try {
+        const raw = localStorage.getItem(lcCacheKey(gid));
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+            lcLogs = parsed.slice(-LC_MAX_CACHED_LOGS);
+            for (const item of lcLogs) {
+                if (item && item.seq != null) {
+                    lcSeenSeqs.add(item.seq);
+                    if (item.seq > lcLastSeq) lcLastSeq = item.seq;
+                }
+            }
+        }
+    } catch (e) {}
+}
+
+function lcSaveCache(gid) {
+    try {
+        localStorage.setItem(lcCacheKey(gid), JSON.stringify(lcLogs.slice(-LC_MAX_CACHED_LOGS)));
+    } catch (e) {}
+}
+
+function lcSetStatus(text, stateClass) {
+    const pill = document.getElementById('lcLivePill');
+    const label = document.getElementById('lcLiveStatusText');
+    if (label) label.textContent = text;
+    if (pill) {
+        pill.classList.remove('paused', 'error');
+        if (stateClass) pill.classList.add(stateClass);
+    }
+}
+
+function lcRenderTerminal() {
+    const body = document.getElementById('lcTerminalBody');
+    const countEl = document.getElementById('lcLogCount');
+    if (countEl) countEl.textContent = `${lcLogs.length} logs cached`;
+    if (!body) return;
+
+    const q = lcSearchQuery.trim().toLowerCase();
+    const filtered = lcLogs.filter(ev => {
+        if (lcActiveCat !== 'all' && ev.cat !== lcActiveCat) return false;
+        if (q) {
+            const hay = `${ev.title || ''} ${ev.detail || ''} ${ev.actor || ''} ${ev.cat || ''}`.toLowerCase();
+            if (!hay.includes(q)) return false;
+        }
+        return true;
+    });
+
+    if (!filtered.length) {
+        body.innerHTML = `<div class="lc-term-empty">No matching events yet. Waiting for activity...</div>`;
+        return;
+    }
+
+    const html = filtered.slice(-250).map(ev => {
+        const dt = ev.iso ? new Date(ev.iso) : new Date((ev.ts || Date.now() / 1000) * 1000);
+        const timeStr = dt.toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+        const cat = lcEscapeHtml(ev.cat || 'system');
+        const level = lcEscapeHtml(ev.level || 'info');
+        const title = lcEscapeHtml(ev.title || '');
+        const detail = ev.detail ? `<span class="lc-log-detail">— ${lcEscapeHtml(ev.detail)}</span>` : '';
+        return `<div class="lc-log-row"><span class="lc-log-time">${timeStr}</span><span class="lc-log-badge cat-${cat}">${cat}</span><span class="lc-log-msg level-${level}"><strong>${title}</strong>${detail}</span></div>`;
+    }).join('');
+    const nearBottom = (body.scrollHeight - body.scrollTop - body.clientHeight) < 60;
+    body.innerHTML = html;
+    if (nearBottom && !lcPaused) body.scrollTop = body.scrollHeight;
+}
+
+function lcUpdateKpis(stats, analytics, botStatus) {
+    const setText = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+    if (stats) {
+        setText('lcKpiMembers', Number(stats.member_count || 0).toLocaleString());
+        setText('lcKpiMembersSub', `Humans: ${Number(stats.humans || 0).toLocaleString()} • Bots: ${Number(stats.bots || 0).toLocaleString()}`);
+        setText('lcKpiOnline', Number(stats.online || 0).toLocaleString());
+        setText('lcKpiPresenceSub', `Idle: ${stats.idle || 0} • DND: ${stats.dnd || 0}`);
+        setText('lcKpiVoice', Number(stats.in_voice || 0).toLocaleString());
+        setText('lcKpiVoiceSub', `Active VC rooms: ${stats.active_vc_rooms || 0}`);
+        setText('lcKpiChannels', `${stats.channels || 0} ch`);
+        setText('lcKpiStructureSub', `Roles: ${stats.roles || 0} • Boost Lvl ${stats.boost_tier || 0} (${stats.boosts || 0})`);
+        const shieldEl = document.getElementById('lcKpiShield');
+        if (shieldEl) {
+            shieldEl.textContent = stats.antinuke_active ? 'ARMED' : 'OFF';
+            shieldEl.className = `lc-kpi-val ${stats.antinuke_active ? 'lc-green' : 'lc-red'}`;
+        }
+    }
+    if (botStatus) {
+        setText('lcKpiPing', `${botStatus.ping_ms ?? '—'} ms`);
+        setText('lcKpiUptimeSub', `Uptime: ${lcFormatUptime(botStatus.uptime_secs)}`);
+    }
+    if (analytics && analytics.totals) {
+        const t = analytics.totals;
+        setText('lcKpiSecSub', `Triggers (24h): ${t.security || 0}`);
+        setText('lcTotalMsgTag', `${t.messages || 0} msgs • ${t.commands || 0} cmds`);
+        setText('lcTotalJoinTag', `+${(t.human_joins || 0) + (t.bot_joins || 0)} / -${t.leaves || 0}`);
+        setText('lcSecTag', `${t.security || 0} alerts`);
+    }
+}
+
+function lcRenderCharts(stats, analytics) {
+    if (typeof Chart === 'undefined' || !analytics) return;
+    const baseGrid = 'rgba(255,255,255,0.06)';
+    const baseTick = '#94a3b8';
+
+    const upsert = (key, canvasId, cfg) => {
+        const canvas = document.getElementById(canvasId);
+        if (!canvas) return;
+        if (lcCharts[key]) {
+            lcCharts[key].data = cfg.data;
+            lcCharts[key].update('none');
+            return;
+        }
+        lcCharts[key] = new Chart(canvas, cfg);
+    };
+
+    const labels = analytics.labels || [];
+    upsert('activity', 'lcChartActivity', {
+        type: 'line',
+        data: {
+            labels,
+            datasets: [
+                { label: 'Messages', data: analytics.messages || [], borderColor: '#60a5fa', backgroundColor: 'rgba(96,165,250,0.16)', fill: true, tension: 0.35, pointRadius: 1.5 },
+                { label: 'Commands', data: analytics.commands || [], borderColor: '#a78bfa', backgroundColor: 'rgba(167,139,250,0.12)', fill: true, tension: 0.35, pointRadius: 1.5 },
+            ]
+        },
+        options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { labels: { color: baseTick, boxWidth: 12 } } }, scales: { x: { ticks: { color: baseTick, maxTicksLimit: 8 }, grid: { color: baseGrid } }, y: { beginAtZero: true, ticks: { color: baseTick }, grid: { color: baseGrid } } } }
+    });
+
+    upsert('members', 'lcChartMembers', {
+        type: 'bar',
+        data: {
+            labels,
+            datasets: [
+                { label: 'Humans Joined', data: analytics.human_joins || [], backgroundColor: 'rgba(52,211,153,0.75)' },
+                { label: 'Bots Joined', data: analytics.bot_joins || [], backgroundColor: 'rgba(96,165,250,0.75)' },
+                { label: 'Left', data: analytics.leaves || [], backgroundColor: 'rgba(248,113,113,0.75)' },
+            ]
+        },
+        options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { labels: { color: baseTick, boxWidth: 12 } } }, scales: { x: { ticks: { color: baseTick, maxTicksLimit: 8 }, grid: { color: baseGrid } }, y: { beginAtZero: true, ticks: { color: baseTick }, grid: { color: baseGrid } } } }
+    });
+
+    const pData = stats ? [stats.online || 0, stats.idle || 0, stats.dnd || 0, stats.offline || 0] : [0, 0, 0, 0];
+    upsert('presence', 'lcChartPresence', {
+        type: 'doughnut',
+        data: {
+            labels: ['Online', 'Idle', 'DND', 'Offline'],
+            datasets: [{ data: pData, backgroundColor: ['#10b981', '#f59e0b', '#ef4444', '#475569'], borderWidth: 0 }]
+        },
+        options: { responsive: true, maintainAspectRatio: false, cutout: '62%', plugins: { legend: { position: 'right', labels: { color: baseTick, boxWidth: 12 } } } }
+    });
+
+    upsert('security', 'lcChartSecurity', {
+        type: 'bar',
+        data: {
+            labels,
+            datasets: [
+                { label: 'Security Alerts', data: analytics.security || [], backgroundColor: 'rgba(239,68,68,0.72)' },
+                { label: 'VC Peak', data: analytics.vc_peak || [], type: 'line', borderColor: '#38bdf8', backgroundColor: 'rgba(56,189,248,0.1)', tension: 0.3, pointRadius: 2 },
+            ]
+        },
+        options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { labels: { color: baseTick, boxWidth: 12 } } }, scales: { x: { ticks: { color: baseTick, maxTicksLimit: 8 }, grid: { color: baseGrid } }, y: { beginAtZero: true, ticks: { color: baseTick }, grid: { color: baseGrid } } } }
+    });
+
+    const tc = analytics.top_commands || { labels: [], values: [] };
+    upsert('topCmds', 'lcChartTopCmds', {
+        type: 'bar',
+        data: {
+            labels: tc.labels.length ? tc.labels : ['No commands yet'],
+            datasets: [{ label: 'Uses', data: tc.values.length ? tc.values : [0], backgroundColor: 'rgba(88,101,242,0.82)', borderRadius: 6 }]
+        },
+        options: { indexAxis: 'y', responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { beginAtZero: true, ticks: { color: baseTick }, grid: { color: baseGrid } }, y: { ticks: { color: '#e2e8f0' }, grid: { display: false } } } }
+    });
+
+    const tch = analytics.top_channels || { labels: [], values: [] };
+    upsert('topChans', 'lcChartTopChans', {
+        type: 'bar',
+        data: {
+            labels: tch.labels.length ? tch.labels : ['No activity yet'],
+            datasets: [{ label: 'Messages', data: tch.values.length ? tch.values : [0], backgroundColor: 'rgba(16,185,129,0.78)', borderRadius: 6 }]
+        },
+        options: { indexAxis: 'y', responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { beginAtZero: true, ticks: { color: baseTick }, grid: { color: baseGrid } }, y: { ticks: { color: '#e2e8f0' }, grid: { display: false } } } }
+    });
+}
+
+function wireLiveConsoleUI() {
+    if (lcWired) return;
+    lcWired = true;
+
+    const filterRow = document.getElementById('lcFilterRow');
+    if (filterRow) {
+        filterRow.addEventListener('click', e => {
+            const btn = e.target.closest('.lc-filter-pill');
+            if (!btn) return;
+            filterRow.querySelectorAll('.lc-filter-pill').forEach(b => b.classList.remove('active'));
+            btn.classList.add('active');
+            lcActiveCat = btn.dataset.cat || 'all';
+            lcRenderTerminal();
+        });
+    }
+
+    const searchEl = document.getElementById('lcSearchInput');
+    if (searchEl) {
+        searchEl.addEventListener('input', () => {
+            lcSearchQuery = searchEl.value || '';
+            lcRenderTerminal();
+        });
+    }
+
+    const pauseBtn = document.getElementById('lcPauseBtn');
+    if (pauseBtn) {
+        pauseBtn.addEventListener('click', () => {
+            lcPaused = !lcPaused;
+            pauseBtn.textContent = lcPaused ? 'Resume' : 'Pause';
+            lcSetStatus(lcPaused ? 'Paused' : 'Live (3s)', lcPaused ? 'paused' : '');
+            if (!lcPaused) pollLiveConsoleOnce();
+        });
+    }
+
+    const refreshBtn = document.getElementById('lcRefreshBtn');
+    if (refreshBtn) {
+        refreshBtn.addEventListener('click', () => pollLiveConsoleOnce());
+    }
+
+    const clearBtn = document.getElementById('lcClearBtn');
+    if (clearBtn) {
+        clearBtn.addEventListener('click', () => {
+            lcLogs = [];
+            lcSeenSeqs = new Set();
+            if (lcGuildId) {
+                try { localStorage.removeItem(lcCacheKey(lcGuildId)); } catch (e) {}
+            }
+            lcRenderTerminal();
+        });
+    }
+
+    const exportBtn = document.getElementById('lcExportBtn');
+    if (exportBtn) {
+        exportBtn.addEventListener('click', () => {
+            const lines = lcLogs.map(ev => `[${ev.iso || ''}] [${(ev.cat || '').toUpperCase()}] ${ev.title || ''}${ev.detail ? ' — ' + ev.detail : ''}`);
+            const blob = new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `friday-live-logs-${lcGuildId || 'server'}.txt`;
+            a.click();
+            URL.revokeObjectURL(url);
+        });
+    }
+
+    document.addEventListener('visibilitychange', () => {
+        if (document.hidden) {
+            if (lcPollTimer) { clearInterval(lcPollTimer); lcPollTimer = null; }
+        } else {
+            const activeTab = document.querySelector('.nav-item.active');
+            if (activeTab && activeTab.dataset.tab === 'liveConsoleSection' && !lcPollTimer) {
+                pollLiveConsoleOnce();
+                lcPollTimer = setInterval(pollLiveConsoleOnce, 3000);
+            }
+        }
+    });
+}
+
+async function pollLiveConsoleOnce() {
+    if (lcPaused) return;
+    const gid = (typeof currentGuildId !== 'undefined' && currentGuildId) ? String(currentGuildId) : null;
+    if (!gid) return;
+    if (lcGuildId !== gid) {
+        lcGuildId = gid;
+        lcLoadCache(gid);
+        lcRenderTerminal();
+    }
+    try {
+        const res = await fetch(`/api/guild/${encodeURIComponent(gid)}/live-console?since=${lcLastSeq}`);
+        if (!res.ok) {
+            lcSetStatus(`HTTP ${res.status}`, 'error');
+            return;
+        }
+        const data = await res.json();
+        if (!data || !data.success) {
+            lcSetStatus('Bot offline', 'error');
+            return;
+        }
+        let added = false;
+        for (const ev of (data.events || [])) {
+            if (ev && ev.seq != null && !lcSeenSeqs.has(ev.seq)) {
+                lcSeenSeqs.add(ev.seq);
+                lcLogs.push(ev);
+                if (ev.seq > lcLastSeq) lcLastSeq = ev.seq;
+                added = true;
+            }
+        }
+        if (data.next_seq && data.next_seq > lcLastSeq) {
+            lcLastSeq = data.next_seq;
+        }
+        if (lcLogs.length > LC_MAX_CACHED_LOGS) {
+            lcLogs = lcLogs.slice(-LC_MAX_CACHED_LOGS);
+        }
+        if (added) {
+            lcSaveCache(gid);
+            lcRenderTerminal();
+        } else {
+            const countEl = document.getElementById('lcLogCount');
+            if (countEl) countEl.textContent = `${lcLogs.length} logs cached`;
+        }
+        lcUpdateKpis(data.live_stats, data.analytics, data.bot_status);
+        lcRenderCharts(data.live_stats, data.analytics);
+        lcSetStatus('Live (3s)', '');
+    } catch (e) {
+        lcSetStatus('Disconnected', 'error');
+    }
+}
+
+async function startLiveConsole() {
+    wireLiveConsoleUI();
+    await pollLiveConsoleOnce();
+    if (lcPollTimer) clearInterval(lcPollTimer);
+    lcPollTimer = setInterval(pollLiveConsoleOnce, 3000);
+}
+
+function stopLiveConsole() {
+    if (lcPollTimer) {
+        clearInterval(lcPollTimer);
+        lcPollTimer = null;
+    }
+}
+
 
 

@@ -166,7 +166,8 @@ async def setup_hook():
         "cogs.ludo",
         "cogs.economy",
         "cogs.tts",
-        "cogs.daily_greetings"
+        "cogs.daily_greetings",
+        "cogs.live_monitor"
     ]
     for cog in cogs_list:
         try:

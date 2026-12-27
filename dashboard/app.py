@@ -6319,6 +6319,84 @@ def test_guild_daily_greeting(gid):
         return jsonify({"success": False, "error": str(e)}), 500
 
 
+# ───────────────────── Live Console & Server Analytics ─────────────────────
+
+@app.route('/api/guild/<gid>/live-console', methods=['GET'])
+def get_guild_live_console(gid):
+    gid_str = str(gid)
+    if not bot_instance:
+        return jsonify({"success": False, "error": "Bot is not connected yet."}), 503
+    if not gid_str.isdigit():
+        return jsonify({"success": False, "error": "Invalid guild ID."}), 400
+    try:
+        since = int(flask_request.args.get("since", 0) or 0)
+    except Exception:
+        since = 0
+
+    try:
+        import live_monitor
+        snap = live_monitor.get_snapshot(gid_str, since_seq=since)
+        guild = bot_instance.get_guild(int(gid_str))
+        live_stats = {}
+        if guild:
+            members = list(getattr(guild, "members", []) or [])
+            humans = sum(1 for m in members if not getattr(m, "bot", False))
+            bots = len(members) - humans
+            online = idle = dnd = offline = 0
+            for m in members:
+                st = str(getattr(m, "status", "offline")).lower()
+                if st == "online":
+                    online += 1
+                elif st == "idle":
+                    idle += 1
+                elif st == "dnd":
+                    dnd += 1
+                else:
+                    offline += 1
+            vcs = list(getattr(guild, "voice_channels", []) or [])
+            in_voice = 0
+            active_vc_rooms = 0
+            for vc in vcs:
+                vc_h = sum(1 for m in getattr(vc, "members", []) if not getattr(m, "bot", False))
+                if vc_h > 0:
+                    active_vc_rooms += 1
+                    in_voice += vc_h
+            live_stats = {
+                "name": guild.name,
+                "member_count": int(getattr(guild, "member_count", None) or len(members)),
+                "humans": humans,
+                "bots": bots,
+                "online": online,
+                "idle": idle,
+                "dnd": dnd,
+                "offline": offline,
+                "in_voice": in_voice,
+                "active_vc_rooms": active_vc_rooms,
+                "channels": len(getattr(guild, "channels", []) or []),
+                "roles": len(getattr(guild, "roles", []) or []),
+                "boost_tier": int(getattr(guild, "premium_tier", 0) or 0),
+                "boosts": int(getattr(guild, "premium_subscription_count", 0) or 0),
+                "antinuke_active": bool(db.antinuke_active.get(gid_str, True)),
+            }
+
+        latency = getattr(bot_instance, "latency", 0.0) or 0.0
+        ping_ms = round(latency * 1000) if latency >= 0 else 0
+        return jsonify({
+            "success": True,
+            "live_stats": live_stats,
+            "events": snap["events"],
+            "next_seq": snap["next_seq"],
+            "analytics": snap["analytics"],
+            "bot_status": {
+                "ping_ms": ping_ms,
+                "uptime_secs": snap["uptime_secs"],
+                "guilds": len(getattr(bot_instance, "guilds", []) or []),
+            }
+        })
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
 # ───────────────────── Bot Lifecycle ─────────────────────
 
 @app.route('/api/bot/stop', methods=['POST'])
