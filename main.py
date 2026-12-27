@@ -49,15 +49,17 @@ for import_name, pkg_name in [("easy_pil", "easy-pil"), ("yt_dlp", "yt-dlp"), ("
             except Exception as e:
                 print(f"⚠️ Failed to auto-install {pkg_name}: {e}")
 
-# Always ensure yt-dlp is updated to latest release on startup (fixes YouTube signature & cipher rotations)
-try:
-    import subprocess
-    subprocess.run([sys.executable, "-m", "pip", "install", "-U", "yt-dlp"], check=False)
-except Exception:
-    pass
-
 load_dotenv()
 TOKEN = os.getenv('DISCORD_TOKEN')
+
+# Optional yt-dlp upgrade (disabled by default so restarts are instant and never hang on low-RAM VMs).
+# Set AUTO_UPDATE_YTDLP=1 in .env to enable, or update manually via: venv/bin/pip install -U yt-dlp
+if os.environ.get("AUTO_UPDATE_YTDLP") == "1":
+    try:
+        import subprocess
+        subprocess.run([sys.executable, "-m", "pip", "install", "-U", "yt-dlp"], check=False, timeout=45)
+    except Exception as e:
+        print(f"⚠️ Skipped yt-dlp auto-update: {e}")
 
 from database import db
 from emoji_utils import install_app_emoji_hook
