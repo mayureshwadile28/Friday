@@ -22,20 +22,31 @@ _events = {}      # gid_str -> deque of event dicts
 _analytics = {}   # gid_str -> compact counter dicts
 
 
-def _hour_key(ts: float | None = None) -> str:
+def _bucket_key(ts: float | None = None) -> str:
+    """30-minute UTC bucket key so half-hour timezones like IST (+05:30) align to exact local hours."""
     dt = datetime.fromtimestamp(ts or time.time(), tz=timezone.utc)
-    return dt.strftime("%Y-%m-%d %H:00")
+    half = 30 if dt.minute >= 30 else 0
+    return dt.strftime("%Y-%m-%d %H:") + f"{half:02d}"
+
+
+def _prune_hour_map(m: dict, cutoff_ts: float):
+    if len(m) <= (MAX_HOURS_KEEP * 2) + 12:
+        return
+    cutoff_key = _bucket_key(cutoff_ts)
+    stale = [k for k in m if k < cutoff_key]
+    for k in stale:
+        m.pop(k, None)
 
 
 def _new_analytics() -> dict:
     return {
-        "messages": defaultdict(int),      # hour_key -> count
-        "commands": defaultdict(int),      # hour_key -> count
-        "human_joins": defaultdict(int),   # hour_key -> count
-        "bot_joins": defaultdict(int),     # hour_key -> count
-        "leaves": defaultdict(int),        # hour_key -> count
-        "security": defaultdict(int),      # hour_key -> count
-        "vc_peak": defaultdict(int),       # hour_key -> peak humans in VC
+        "messages": defaultdict(int),      # 30-min UTC bucket -> count
+        "commands": defaultdict(int),      # 30-min UTC bucket -> count
+        "human_joins": defaultdict(int),   # 30-min UTC bucket -> count
+        "bot_joins": defaultdict(int),     # 30-min UTC bucket -> count
+        "leaves": defaultdict(int),        # 30-min UTC bucket -> count
+        "security": defaultdict(int),      # 30-min UTC bucket -> count
+        "vc_peak": defaultdict(int),       # 30-min UTC bucket -> peak humans in VC
         "top_commands": defaultdict(int),  # cmd_name -> count
         "top_channels": defaultdict(int),  # channel_name -> count
         "totals": {
@@ -56,15 +67,6 @@ def _get_analytics(gid_str: str) -> dict:
         a = _new_analytics()
         _analytics[gid_str] = a
     return a
-
-
-def _prune_hour_map(m: dict, cutoff_ts: float):
-    if len(m) <= MAX_HOURS_KEEP + 6:
-        return
-    cutoff_key = _hour_key(cutoff_ts)
-    stale = [k for k in m if k < cutoff_key]
-    for k in stale:
-        m.pop(k, None)
 
 
 def _prune_top_map(m: dict):
@@ -123,7 +125,7 @@ def record_message(guild_id, channel_name: str = ""):
     if not guild_id:
         return
     gid_str = str(guild_id)
-    hk = _hour_key()
+    hk = _bucket_key()
     try:
         with _lock:
             a = _get_analytics(gid_str)
@@ -142,7 +144,7 @@ def record_command(guild_id, command_name: str):
     if not guild_id:
         return
     gid_str = str(guild_id)
-    hk = _hour_key()
+    hk = _bucket_key()
     try:
         with _lock:
             a = _get_analytics(gid_str)
@@ -160,7 +162,7 @@ def record_join(guild_id, is_bot: bool = False):
     if not guild_id:
         return
     gid_str = str(guild_id)
-    hk = _hour_key()
+    hk = _bucket_key()
     key = "bot_joins" if is_bot else "human_joins"
     try:
         with _lock:
@@ -176,7 +178,7 @@ def record_leave(guild_id):
     if not guild_id:
         return
     gid_str = str(guild_id)
-    hk = _hour_key()
+    hk = _bucket_key()
     try:
         with _lock:
             a = _get_analytics(gid_str)
@@ -191,7 +193,7 @@ def record_security(guild_id):
     if not guild_id:
         return
     gid_str = str(guild_id)
-    hk = _hour_key()
+    hk = _bucket_key()
     try:
         with _lock:
             a = _get_analytics(gid_str)
@@ -206,7 +208,7 @@ def record_vc_count(guild_id, human_count: int):
     if not guild_id:
         return
     gid_str = str(guild_id)
-    hk = _hour_key()
+    hk = _bucket_key()
     try:
         with _lock:
             a = _get_analytics(gid_str)
@@ -217,12 +219,38 @@ def record_vc_count(guild_id, human_count: int):
         pass
 
 
-def get_snapshot(guild_id, since_seq: int = 0) -> dict:
-    """Return incremental events after `since_seq` + compact 24h analytics arrays."""
+def get_snapshot(guild_id, since_seq: int = 0, tz_offset_mins: int = -330) -> dict:
+    """
+    Return incremental events after `since_seq` + compact 24h analytics arrays
+    aligned EXACTLY to the viewer's local hour (`tz_offset_mins` follows JS
+    `Date.prototype.getTimezoneOffset()`, so IST UTC+05:30 is -330).
+    """
     gid_str = str(guild_id)
     now = time.time()
-    hours = [_hour_key(now - (MAX_HOURS_KEEP - 1 - i) * 3600) for i in range(MAX_HOURS_KEEP)]
-    labels = [h[-5:] for h in hours]  # "HH:00" UTC
+    try:
+        tz_off = max(-840, min(840, int(tz_offset_mins)))
+    except Exception:
+        tz_off = -330
+    shift_secs = -tz_off * 60  # e.g. IST: +19800s
+
+    # Anchor to the viewer's current local hour start (in shifted epoch space)
+    local_now_ts = now + shift_secs
+    local_cur_hour = int(local_now_ts // 3600) * 3600
+
+    labels = []
+    hour_buckets = []  # list of (utc_bucket_key_1, utc_bucket_key_2) per local hour
+    for i in range(MAX_HOURS_KEEP):
+        lh_start = local_cur_hour - (MAX_HOURS_KEEP - 1 - i) * 3600
+        ldt = datetime.fromtimestamp(lh_start, tz=timezone.utc)
+        labels.append(ldt.strftime("%H:00"))
+        utc_start = lh_start - shift_secs
+        hour_buckets.append((_bucket_key(utc_start), _bucket_key(utc_start + 1800)))
+
+    def _sum_series(bucket_map):
+        return [bucket_map.get(b1, 0) + bucket_map.get(b2, 0) for b1, b2 in hour_buckets]
+
+    def _max_series(bucket_map):
+        return [max(bucket_map.get(b1, 0), bucket_map.get(b2, 0)) for b1, b2 in hour_buckets]
 
     with _lock:
         buf = _events.get(gid_str)
@@ -238,13 +266,13 @@ def get_snapshot(guild_id, since_seq: int = 0) -> dict:
         top_chans = sorted(a["top_channels"].items(), key=lambda kv: kv[1], reverse=True)[:8]
         analytics_out = {
             "labels": labels,
-            "messages": [a["messages"].get(h, 0) for h in hours],
-            "commands": [a["commands"].get(h, 0) for h in hours],
-            "human_joins": [a["human_joins"].get(h, 0) for h in hours],
-            "bot_joins": [a["bot_joins"].get(h, 0) for h in hours],
-            "leaves": [a["leaves"].get(h, 0) for h in hours],
-            "security": [a["security"].get(h, 0) for h in hours],
-            "vc_peak": [a["vc_peak"].get(h, 0) for h in hours],
+            "messages": _sum_series(a["messages"]),
+            "commands": _sum_series(a["commands"]),
+            "human_joins": _sum_series(a["human_joins"]),
+            "bot_joins": _sum_series(a["bot_joins"]),
+            "leaves": _sum_series(a["leaves"]),
+            "security": _sum_series(a["security"]),
+            "vc_peak": _max_series(a["vc_peak"]),
             "top_commands": {"labels": [k for k, _ in top_cmds], "values": [v for _, v in top_cmds]},
             "top_channels": {"labels": [k for k, _ in top_chans], "values": [v for _, v in top_chans]},
             "totals": dict(a["totals"]),

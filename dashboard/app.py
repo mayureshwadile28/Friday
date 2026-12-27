@@ -6332,10 +6332,14 @@ def get_guild_live_console(gid):
         since = int(flask_request.args.get("since", 0) or 0)
     except Exception:
         since = 0
+    try:
+        tz_offset = int(flask_request.args.get("tz_offset", -330))
+    except Exception:
+        tz_offset = -330
 
     try:
         import live_monitor
-        snap = live_monitor.get_snapshot(gid_str, since_seq=since)
+        snap = live_monitor.get_snapshot(gid_str, since_seq=since, tz_offset_mins=tz_offset)
         guild = bot_instance.get_guild(int(gid_str))
         live_stats = {}
         if guild:

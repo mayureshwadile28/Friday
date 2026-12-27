@@ -74043,7 +74043,8 @@ async function pollLiveConsoleOnce() {
         lcRenderTerminal();
     }
     try {
-        const res = await fetch(`/api/guild/${encodeURIComponent(gid)}/live-console?since=${lcLastSeq}`);
+        const tzOffset = new Date().getTimezoneOffset();
+        const res = await fetch(`/api/guild/${encodeURIComponent(gid)}/live-console?since=${lcLastSeq}&tz_offset=${tzOffset}`);
         if (!res.ok) {
             lcSetStatus(`HTTP ${res.status}`, 'error');
             return;
