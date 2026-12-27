@@ -2260,12 +2260,23 @@ class Music(commands.Cog):
     async def set_voice_channel_status(self, channel: Optional[discord.VoiceChannel], status: str):
         if not channel or not isinstance(channel, discord.VoiceChannel):
             return
-        try:
-            route = discord.http.Route('PUT', '/channels/{channel_id}/voice-status', channel_id=channel.id)
-            clean_status = status[:500]
-            await self.bot.http.request(route, json={'status': clean_status, 'emoji_name': None, 'emoji_id': None})
-        except Exception:
-            pass
+        route = discord.http.Route('PUT', '/channels/{channel_id}/voice-status', channel_id=channel.id)
+        # Strip old leading unicode symbols so fr_headphone renders cleanly on the left
+        clean_status = status.lstrip("✦♪♫🎵🎧 ").strip()[:450]
+        # Prefer guild emoji named fr_headphone if present; otherwise Friday's Application Emoji
+        hp_id = "1586007307018440714"
+        hp_name = "fr_headphone"
+        hp_markup = "<a:fr_headphone:1586007307018440714>"
+        for payload in (
+            {'status': clean_status, 'emoji_id': hp_id, 'emoji_name': hp_name},
+            {'status': f"{hp_markup} {clean_status}"[:500], 'emoji_id': None, 'emoji_name': None},
+            {'status': f"🎧 {clean_status}"[:500], 'emoji_id': None, 'emoji_name': None},
+        ):
+            try:
+                await self.bot.http.request(route, json=payload)
+                return
+            except Exception:
+                continue
 
     async def clear_voice_channel_status(self, channel: Optional[discord.VoiceChannel]):
         if not channel or not isinstance(channel, discord.VoiceChannel):
@@ -3944,7 +3955,7 @@ class Music(commands.Cog):
                         history.pop(0)
 
                 if vc and vc.channel:
-                    status_title = f"✦ {next_song.title}"[:48]
+                    status_title = f"{next_song.title}"[:48]
                     asyncio.create_task(self.set_voice_channel_status(vc.channel, status_title))
 
                 vc.play(source, after=after_play)
@@ -4272,7 +4283,7 @@ class Music(commands.Cog):
                         asyncio.create_task(self.ensure_autoplay_queued(guild.id))
 
                     if vc and vc.channel:
-                        status_title = f"♪ {song.title}"[:48]
+                        status_title = f"{song.title}"[:48]
                         asyncio.create_task(self.set_voice_channel_status(vc.channel, status_title))
 
                     asyncio.create_task(self._send_now_playing_panel(guild.id, song, vol, send_fn, new_token))
