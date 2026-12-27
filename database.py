@@ -230,5 +230,71 @@ class Database:
                 self._flush_timer = t
                 t.start()
 
+    def purge_guild(self, guild_id) -> dict:
+        """
+        Completely delete all stored VM data for a single Discord guild across:
+          - friday_memory.json (all top-level guild-keyed dicts + guild_id-tagged rows like court_cases/temp_voice_active)
+          - data/activity.db (all guild_id tables)
+          - data/economy.db (all guild_id tables)
+        """
+        import sqlite3
+
+        gid_str = str(guild_id)
+        gid_int = int(gid_str) if gid_str.isdigit() else None
+        json_removed = 0
+
+        with self._lock:
+            payload = self._build_payload_locked()
+            for table_name, table_val in list(payload.items()):
+                if not isinstance(table_val, dict):
+                    continue
+                if gid_str in table_val:
+                    table_val.pop(gid_str, None)
+                    json_removed += 1
+                if gid_int is not None and gid_int in table_val:
+                    table_val.pop(gid_int, None)
+                    json_removed += 1
+                # Also remove flat dicts keyed by case/channel ID that carry a guild_id field
+                if table_name in ("court_cases", "temp_voice_active"):
+                    for k, v in list(table_val.items()):
+                        if isinstance(v, dict) and str(v.get("guild_id") or "") == gid_str:
+                            table_val.pop(k, None)
+                            json_removed += 1
+                self.__dict__[table_name] = table_val
+            self.data = payload
+            self._dirty = True
+
+        self.flush()
+
+        # Clean SQLite tables in data/activity.db and data/economy.db
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        sqlite_removed = 0
+        db_tables = {
+            os.path.join(base_dir, "data", "activity.db"): [
+                "member_messages", "member_voice", "channel_messages", "channel_names", "channel_voice"
+            ],
+            os.path.join(base_dir, "data", "economy.db"): [
+                "economy_users", "economy_inventory", "economy_transactions", "economy_active_games", "economy_coin_drops"
+            ],
+        }
+        for db_path, tables in db_tables.items():
+            if not os.path.exists(db_path):
+                continue
+            try:
+                con = sqlite3.connect(db_path, timeout=10)
+                cur = con.cursor()
+                existing = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                for tbl in tables:
+                    if tbl not in existing:
+                        continue
+                    cur.execute(f"DELETE FROM {tbl} WHERE CAST(guild_id AS TEXT) = ?", (gid_str,))
+                    sqlite_removed += max(0, cur.rowcount or 0)
+                con.commit()
+                con.close()
+            except Exception as e:
+                print(f"⚠️ [DB Purge] Failed cleaning {db_path} for guild {gid_str}: {e}")
+
+        return {"json_keys_removed": json_removed, "sqlite_rows_removed": sqlite_removed}
+
 
 db = Database()

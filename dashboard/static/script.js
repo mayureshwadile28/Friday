@@ -74050,6 +74050,88 @@ function wireLiveConsoleUI() {
             }
         }
     });
+
+    // Danger Zone: Leave Server & Delete VM Data modal
+    const leaveBtn = document.getElementById('lcLeaveServerBtn');
+    const modal = document.getElementById('lcLeaveModal');
+    const cancelBtn = document.getElementById('lcLeaveCancelBtn');
+    const confirmBtn = document.getElementById('lcLeaveConfirmBtn');
+    const pwInput = document.getElementById('lcLeavePassword');
+    const errBox = document.getElementById('lcLeaveError');
+    const nameEl = document.getElementById('lcLeaveServerName');
+    const idEl = document.getElementById('lcLeaveServerId');
+
+    const closeModal = () => {
+        if (modal) modal.style.display = 'none';
+        if (pwInput) pwInput.value = '';
+        if (errBox) { errBox.style.display = 'none'; errBox.textContent = ''; }
+    };
+
+    if (leaveBtn && modal) {
+        leaveBtn.addEventListener('click', () => {
+            const gid = (typeof currentGuildId !== 'undefined' && currentGuildId) ? String(currentGuildId) : '';
+            if (!gid) {
+                if (typeof showToast === 'function') showToast('Select a server first.', 'error');
+                return;
+            }
+            const gName = (document.getElementById('guildNameDisplay')?.textContent || 'this server').trim();
+            if (nameEl) nameEl.textContent = gName;
+            if (idEl) idEl.textContent = gid;
+            if (errBox) { errBox.style.display = 'none'; errBox.textContent = ''; }
+            if (pwInput) pwInput.value = '';
+            modal.style.display = 'flex';
+            if (pwInput) setTimeout(() => pwInput.focus(), 50);
+        });
+    }
+    if (cancelBtn) cancelBtn.addEventListener('click', closeModal);
+    if (modal) {
+        modal.addEventListener('click', e => {
+            if (e.target === modal) closeModal();
+        });
+    }
+    if (confirmBtn) {
+        confirmBtn.addEventListener('click', async () => {
+            const gid = (typeof currentGuildId !== 'undefined' && currentGuildId) ? String(currentGuildId) : '';
+            const password = pwInput ? pwInput.value : '';
+            if (!gid) return;
+            if (!password) {
+                if (errBox) { errBox.textContent = 'Please enter the confirmation password.'; errBox.style.display = 'block'; }
+                return;
+            }
+            confirmBtn.disabled = true;
+            confirmBtn.textContent = 'Removing...';
+            try {
+                const res = await fetch(`/api/guild/${encodeURIComponent(gid)}/leave-and-purge`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ password })
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) {
+                    if (errBox) { errBox.textContent = data.error || 'Failed to remove server.'; errBox.style.display = 'block'; }
+                    return;
+                }
+                try { localStorage.removeItem(lcCacheKey(gid)); } catch (e) {}
+                closeModal();
+                stopLiveConsole();
+                if (typeof showToast === 'function') {
+                    showToast(data.message || 'Friday left the server and wiped its data.', 'success');
+                }
+                setTimeout(() => window.location.reload(), 900);
+            } catch (err) {
+                if (errBox) { errBox.textContent = 'Network error. Please retry.'; errBox.style.display = 'block'; }
+            } finally {
+                confirmBtn.disabled = false;
+                confirmBtn.textContent = 'Confirm Leave & Wipe';
+            }
+        });
+    }
+    if (pwInput && confirmBtn) {
+        pwInput.addEventListener('keydown', e => {
+            if (e.key === 'Enter') confirmBtn.click();
+            else if (e.key === 'Escape') closeModal();
+        });
+    }
 }
 
 async function pollLiveConsoleOnce() {

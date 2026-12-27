@@ -323,3 +323,11 @@ def get_snapshot(guild_id, since_seq: int = 0, tz_offset_mins: int = -330, since
         "analytics": analytics_out,
         "uptime_secs": int(now - START_TIME),
     }
+
+
+def clear_guild(guild_id):
+    """Remove all RAM ring-buffer logs and analytics for a guild (used on Leave & Purge)."""
+    gid_str = str(guild_id)
+    with _lock:
+        _events.pop(gid_str, None)
+        _analytics.pop(gid_str, None)

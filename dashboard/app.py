@@ -6404,6 +6404,67 @@ def get_guild_live_console(gid):
         return jsonify({"success": False, "error": str(e)}), 500
 
 
+_LEAVE_PW_SALT = "friday-leave-guard-v1:"
+_LEAVE_PW_SHA256 = "e3aaf1ac18d13319d8abd3756117789b378395ebc5eee3f014075e83b572df9f"
+
+
+@app.route('/api/guild/<gid>/leave-and-purge', methods=['POST'])
+def leave_and_purge_guild(gid):
+    import hashlib
+    import hmac
+
+    gid_str = str(gid)
+    if not gid_str.isdigit():
+        return jsonify({"success": False, "error": "Invalid server ID."}), 400
+
+    data = flask_request.json or {}
+    provided = str(data.get("password") or "")
+    env_pw = os.environ.get("LEAVE_SERVER_PASSWORD")
+    if env_pw:
+        pw_ok = hmac.compare_digest(provided, env_pw)
+    else:
+        digest = hashlib.sha256((_LEAVE_PW_SALT + provided).encode("utf-8")).hexdigest()
+        pw_ok = hmac.compare_digest(digest, _LEAVE_PW_SHA256)
+
+    if not pw_ok:
+        return jsonify({"success": False, "error": "Incorrect confirmation password."}), 403
+
+    left_guild = False
+    guild_name = gid_str
+    if bot_instance:
+        guild = bot_instance.get_guild(int(gid_str))
+        if guild:
+            guild_name = guild.name
+            try:
+                fut = asyncio.run_coroutine_threadsafe(guild.leave(), bot_instance.loop)
+                fut.result(timeout=15)
+                left_guild = True
+            except Exception as e:
+                return jsonify({"success": False, "error": f"Failed to leave Discord server: {e}"}), 500
+
+    purge_stats = {}
+    try:
+        purge_stats = db.purge_guild(gid_str)
+    except Exception as e:
+        return jsonify({"success": False, "error": f"Left server, but failed wiping DB: {e}"}), 500
+
+    try:
+        import live_monitor
+        live_monitor.clear_guild(gid_str)
+    except Exception:
+        pass
+
+    return jsonify({
+        "success": True,
+        "left_guild": left_guild,
+        "stats": purge_stats,
+        "message": (
+            f"Friday left '{guild_name}' and deleted {purge_stats.get('json_keys_removed', 0)} config/data entries "
+            f"+ {purge_stats.get('sqlite_rows_removed', 0)} DB rows."
+        )
+    })
+
+
 # ───────────────────── Bot Lifecycle ─────────────────────
 
 @app.route('/api/bot/stop', methods=['POST'])

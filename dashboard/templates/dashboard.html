@@ -792,6 +792,32 @@
     </div>
 </div>
 
+<!-- Danger Zone: Leave Server & Wipe VM Data -->
+<div class="lc-danger-zone">
+    <div>
+        <h3 class="lc-danger-title">Danger Zone — Remove Friday From This Server</h3>
+        <p class="lc-danger-desc">Makes Friday leave the currently selected Discord server and permanently deletes all of its settings, backups, logs, XP, activity, and economy data from the VM.</p>
+    </div>
+    <button type="button" class="btn-action-danger" id="lcLeaveServerBtn">Leave Server &amp; Delete Data</button>
+</div>
+
+<!-- Password Confirmation Modal -->
+<div class="lc-modal-backdrop" id="lcLeaveModal" style="display:none;">
+    <div class="lc-modal-card">
+        <h3 class="lc-modal-title">Remove Friday &amp; Delete Server Data?</h3>
+        <p class="lc-modal-desc">
+            You are about to remove Friday from <strong id="lcLeaveServerName">this server</strong> (<code id="lcLeaveServerId">—</code>) and permanently delete all stored VM data for it. This cannot be undone.
+        </p>
+        <label class="lc-modal-label" for="lcLeavePassword">Enter confirmation password</label>
+        <input type="password" id="lcLeavePassword" class="lc-modal-input" placeholder="Password required..." autocomplete="off" />
+        <div class="lc-modal-error" id="lcLeaveError" style="display:none;"></div>
+        <div class="lc-modal-actions">
+            <button type="button" class="btn-action-secondary" id="lcLeaveCancelBtn">Cancel</button>
+            <button type="button" class="btn-action-danger" id="lcLeaveConfirmBtn">Confirm Leave &amp; Wipe</button>
+        </div>
+    </div>
+</div>
+
 </div>
 
 <!-- ──────────────── MODULE 1: ANTI-NUKE & SECURITY COMMAND CENTER ──────────────── -->
