@@ -1592,11 +1592,14 @@ class Court(commands.Cog):
             if expires_at and expires_at <= now and not case_data.get("role_expired"):
                 gid = case_data.get("guild_id")
                 uid = case_data.get("defendant_id")
-                if gid and uid and role_id:
-                    guild = self.bot.get_guild(int(gid))
+                gid_s = str(gid) if gid is not None else ""
+                uid_s = str(uid) if uid is not None else ""
+                rid_s = str(role_id) if role_id is not None else ""
+                if gid_s.isdigit() and uid_s.isdigit() and rid_s.isdigit():
+                    guild = self.bot.get_guild(int(gid_s))
                     if guild:
-                        member = guild.get_member(int(uid))
-                        role = guild.get_role(int(role_id))
+                        member = guild.get_member(int(uid_s))
+                        role = guild.get_role(int(rid_s))
                         if member and role and role in member.roles:
                             try:
                                 await member.remove_roles(role, reason=f"Court of Friday sentence expired ({case_id})")
