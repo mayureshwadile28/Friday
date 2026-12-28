@@ -146,6 +146,24 @@ class VoiceKickSelectView(discord.ui.View):
         except Exception:
             pass
 
+# Full voice + built-in chat permissions granted ONLY on a single private/hidden temp VC
+# (overrides restrictive @everyone or simple-member role denies without touching server roles).
+VC_MEMBER_ACCESS_KWARGS = {
+    "view_channel": True,
+    "connect": True,
+    "speak": True,
+    "stream": True,
+    "send_messages": True,
+    "read_message_history": True,
+    "embed_links": True,
+    "attach_files": True,
+    "add_reactions": True,
+    "use_external_emojis": True,
+    "use_application_commands": True,
+    "send_messages_in_threads": True,
+}
+
+
 class PermitMemberSelect(discord.ui.UserSelect):
     def __init__(self, cog_ref, channel: discord.VoiceChannel, owner_id: int):
         self.cog_ref = cog_ref
@@ -160,30 +178,28 @@ class PermitMemberSelect(discord.ui.UserSelect):
             await interaction.response.send_message("🔒 Access Denied: Only the room owner can add members.", ephemeral=True)
             return
 
+        # Defer so adding multiple members never hits Discord's 3s interaction timeout
+        await interaction.response.defer(ephemeral=True)
         added = []
         failed = []
         for user in self.values:
+            target = (interaction.guild.get_member(user.id) if interaction.guild else None) or user
             try:
                 await self.channel.set_permissions(
-                    user,
-                    view_channel=True,
-                    connect=True,
-                    speak=True,
-                    stream=True,
-                    send_messages=True,
-                    read_message_history=True,
+                    target,
+                    **VC_MEMBER_ACCESS_KWARGS,
                     reason=f"Added to temp VC by room owner ({interaction.user.name})"
                 )
-                added.append(user.mention)
+                added.append(target.mention)
             except Exception:
-                failed.append(getattr(user, "display_name", str(user.id)))
+                failed.append(getattr(target, "display_name", str(target.id)))
 
         parts = []
         if added:
-            parts.append(f"✅ Granted **voice + chat** access to: {', '.join(added)}")
+            parts.append(f"✅ Granted full **voice + chat** access (only for this VC) to: {', '.join(added)}")
         if failed:
             parts.append(f"⚠️ Failed for: {', '.join(failed)}")
-        await interaction.response.send_message("\n".join(parts) or "No changes made.", ephemeral=True)
+        await interaction.followup.send("\n".join(parts) or "No changes made.", ephemeral=True)
 
 class VoicePermitSelectView(discord.ui.View):
     def __init__(self, cog_ref, channel: discord.VoiceChannel, owner_id: int):
@@ -272,11 +288,14 @@ class VoiceControlView(discord.ui.View):
 
         try:
             await channel.set_permissions(interaction.guild.default_role, connect=not new_locked)
-            await channel.set_permissions(
-                interaction.user,
-                view_channel=True, connect=True, speak=True, stream=True,
-                send_messages=True, read_message_history=True
-            )
+            await channel.set_permissions(interaction.user, **VC_MEMBER_ACCESS_KWARGS)
+            if new_locked:
+                for m in get_human_members(channel):
+                    if m.id != interaction.user.id:
+                        try:
+                            await channel.set_permissions(m, **VC_MEMBER_ACCESS_KWARGS)
+                        except Exception:
+                            pass
             fresh_view = VoiceControlView(
                 self.cog_ref, channel_id=channel.id, owner_id=owner_id,
                 locked=new_locked, hidden=channel_data.get("hidden", False)
@@ -307,21 +326,13 @@ class VoiceControlView(discord.ui.View):
 
         try:
             await channel.set_permissions(interaction.guild.default_role, view_channel=not new_hidden)
-            await channel.set_permissions(
-                interaction.user,
-                view_channel=True, connect=True, speak=True, stream=True,
-                send_messages=True, read_message_history=True
-            )
+            await channel.set_permissions(interaction.user, **VC_MEMBER_ACCESS_KWARGS)
             # Keep chat visible for anyone currently inside the hidden VC!
             if new_hidden:
                 for m in get_human_members(channel):
                     if m.id != interaction.user.id:
                         try:
-                            await channel.set_permissions(
-                                m,
-                                view_channel=True, connect=True, speak=True, stream=True,
-                                send_messages=True, read_message_history=True
-                            )
+                            await channel.set_permissions(m, **VC_MEMBER_ACCESS_KWARGS)
                         except Exception:
                             pass
             fresh_view = VoiceControlView(
@@ -402,11 +413,7 @@ class VoiceControlView(discord.ui.View):
 
         # Grant full room & chat manage permissions to new owner
         try:
-            await channel.set_permissions(
-                interaction.user,
-                connect=True, speak=True, stream=True, view_channel=True,
-                send_messages=True, read_message_history=True
-            )
+            await channel.set_permissions(interaction.user, **VC_MEMBER_ACCESS_KWARGS)
         except Exception:
             pass
 
@@ -681,12 +688,7 @@ class TempVoice(commands.Cog):
                 try:
                     await after.channel.set_permissions(
                         member,
-                        view_channel=True,
-                        connect=True,
-                        speak=True,
-                        stream=True,
-                        send_messages=True,
-                        read_message_history=True,
+                        **VC_MEMBER_ACCESS_KWARGS,
                         reason="Auto-grant chat & voice access inside hidden/locked temp VC"
                     )
                 except Exception:
@@ -747,8 +749,13 @@ class TempVoice(commands.Cog):
                     guild.me: discord.PermissionOverwrite(
                         connect=True,
                         manage_channels=True,
+                        manage_roles=True,
                         move_members=True,
-                        view_channel=True
+                        view_channel=True,
+                        send_messages=True,
+                        read_message_history=True,
+                        embed_links=True,
+                        attach_files=True,
                     )
                 }
 
@@ -963,11 +970,13 @@ class TempVoice(commands.Cog):
         db.temp_voice_active = self.active_channels
         db.save_data()
         await vc.set_permissions(interaction.guild.default_role, connect=False)
-        await vc.set_permissions(
-            interaction.user,
-            view_channel=True, connect=True, speak=True, stream=True,
-            send_messages=True, read_message_history=True
-        )
+        await vc.set_permissions(interaction.user, **VC_MEMBER_ACCESS_KWARGS)
+        for m in get_human_members(vc):
+            if m.id != interaction.user.id:
+                try:
+                    await vc.set_permissions(m, **VC_MEMBER_ACCESS_KWARGS)
+                except Exception:
+                    pass
         await self.update_panel_embed(vc)
         await self.sync_channel_vc_roles(vc)
         await interaction.response.send_message("🔒 Your room is now **Locked**! Others cannot join.", ephemeral=True)
@@ -1014,19 +1023,11 @@ class TempVoice(commands.Cog):
         db.temp_voice_active = self.active_channels
         db.save_data()
         await vc.set_permissions(interaction.guild.default_role, view_channel=False)
-        await vc.set_permissions(
-            interaction.user,
-            view_channel=True, connect=True, speak=True, stream=True,
-            send_messages=True, read_message_history=True
-        )
+        await vc.set_permissions(interaction.user, **VC_MEMBER_ACCESS_KWARGS)
         for m in get_human_members(vc):
             if m.id != interaction.user.id:
                 try:
-                    await vc.set_permissions(
-                        m,
-                        view_channel=True, connect=True, speak=True, stream=True,
-                        send_messages=True, read_message_history=True
-                    )
+                    await vc.set_permissions(m, **VC_MEMBER_ACCESS_KWARGS)
                 except Exception:
                     pass
         await self.update_panel_embed(vc)
@@ -1126,6 +1127,10 @@ class TempVoice(commands.Cog):
 
         try:
             await member.move_to(None, reason=f"Disconnected by room owner ({interaction.user.name})")
+            try:
+                await vc.set_permissions(member, overwrite=None, reason="Revoked access after kick from temp VC")
+            except Exception:
+                pass
             await interaction.response.send_message(f"👞 Disconnected **{member.display_name}** from your room.", ephemeral=True)
         except discord.Forbidden:
             await interaction.response.send_message("❌ Friday lacks `Move Members` permission.", ephemeral=True)
@@ -1151,11 +1156,7 @@ class TempVoice(commands.Cog):
         data["owner_id"] = interaction.user.id
         db.temp_voice_active = self.active_channels
         db.save_data()
-        await vc.set_permissions(
-            interaction.user,
-            connect=True, speak=True, stream=True, view_channel=True,
-            send_messages=True, read_message_history=True
-        )
+        await vc.set_permissions(interaction.user, **VC_MEMBER_ACCESS_KWARGS)
         await self.update_panel_embed(vc)
         await interaction.response.send_message(f"👑 You have successfully claimed ownership of **{vc.name}**!")
 
