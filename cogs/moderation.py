@@ -449,10 +449,10 @@ class Moderation(commands.Cog):
     @app_commands.command(name="timeout", description="Timeout a member for a set number of minutes.")
     @app_commands.default_permissions(moderate_members=True)
     async def timeout(self, interaction: discord.Interaction, member: discord.Member, minutes: int, reason: str = "Rule violation."):
+        if not await self.require_mod_permission(interaction, "moderate_members", "Moderate Members (Timeout)"):
+            return
         await interaction.response.defer(ephemeral=False)
         try:
-            if not await self.require_mod_permission(interaction, "moderate_members", "Moderate Members (Timeout)"):
-                return
             gid = str(interaction.guild.id)
             if member.id == interaction.user.id:
                 return await reply_box(interaction, "You cannot timeout yourself.", title="INVALID TARGET", status="warning", ephemeral=True)
@@ -501,10 +501,10 @@ class Moderation(commands.Cog):
     @app_commands.command(name="untimeout", description="Remove a timeout from a member.")
     @app_commands.default_permissions(moderate_members=True)
     async def untimeout(self, interaction: discord.Interaction, member: discord.Member, reason: str = "Timeout lifted."):
+        if not await self.require_mod_permission(interaction, "moderate_members", "Moderate Members (Timeout)"):
+            return
         await interaction.response.defer(ephemeral=False)
         try:
-            if not await self.require_mod_permission(interaction, "moderate_members", "Moderate Members (Timeout)"):
-                return
             gid = str(interaction.guild.id)
             if member.id == interaction.guild.owner_id:
                 return await reply_box(interaction, "The server owner cannot be timed out.", title="IMMUNITY RESTRICTION", status="warning", ephemeral=True)
@@ -2556,9 +2556,13 @@ class Moderation(commands.Cog):
                 if target_role >= guild.me.top_role:
                     await resp_fn(f"❌ Friday's role is below **{discord.utils.escape_markdown(target_role.name)}**.")
                     return
-                if not is_owner and not is_bot_owner and target_role >= author.top_role:
-                    await resp_fn(f"❌ You cannot manage **{discord.utils.escape_markdown(target_role.name)}** (equal/above your highest role).")
-                    return
+                if not is_owner and not is_bot_owner:
+                    if target_member.id != author.id and target_member.top_role >= author.top_role:
+                        await resp_fn(f"❌ You cannot modify roles on {target_member.mention} (equal/above your highest role).")
+                        return
+                    if target_role >= author.top_role:
+                        await resp_fn(f"❌ You cannot manage **{discord.utils.escape_markdown(target_role.name)}** (equal/above your highest role).")
+                        return
                 try:
                     if target_role in target_member.roles:
                         await target_member.remove_roles(target_role, reason=f"[Staff: {author.name} ({author.id})] via prefix {prefix}role")

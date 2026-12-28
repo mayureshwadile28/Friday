@@ -7,6 +7,7 @@ import datetime
 import re
 import copy
 import difflib
+from collections import deque
 from database import db
 import live_monitor
 
@@ -78,13 +79,25 @@ DEFAULT_SECURITY_CONFIG = {
 class AntiPurgeDecisionView(discord.ui.View):
     """Owner decision buttons when a verified bot or non-whitelisted member purges >= 100 messages."""
     def __init__(self, cog, guild_id: int, culprit_id: int, culprit_name: str, count: int):
-        super().__init__(timeout=86400)
+        super().__init__(timeout=None)
         self.cog = cog
         self.guild_id = int(guild_id)
         self.culprit_id = int(culprit_id)
         self.culprit_name = culprit_name
         self.count = count
         self.decided = False
+        self.add_item(discord.ui.Button(
+            label="Ban / Take Action", style=discord.ButtonStyle.danger, emoji="🔨",
+            custom_id=f"apv:ban:{self.guild_id}:{self.culprit_id}:{self.count}"
+        ))
+        self.add_item(discord.ui.Button(
+            label="Ignore Once", style=discord.ButtonStyle.secondary, emoji="✅",
+            custom_id=f"apv:ign:{self.guild_id}:{self.culprit_id}:{self.count}"
+        ))
+        self.add_item(discord.ui.Button(
+            label="Allow Future Purges", style=discord.ButtonStyle.success, emoji="🛡️",
+            custom_id=f"apv:wl:{self.guild_id}:{self.culprit_id}:{self.count}"
+        ))
 
     def _is_owner(self, interaction: discord.Interaction, guild: discord.Guild) -> bool:
         if guild and interaction.user.id == guild.owner_id:
@@ -97,60 +110,25 @@ class AntiPurgeDecisionView(discord.ui.View):
         for item in self.children:
             item.disabled = True
 
-    @discord.ui.button(label="Ban / Take Action", style=discord.ButtonStyle.danger, emoji="🔨")
-    async def ban_actor(self, interaction: discord.Interaction, button: discord.ui.Button):
-        guild = self.cog.bot.get_guild(self.guild_id)
-        if not guild or not self._is_owner(interaction, guild):
-            await interaction.response.send_message("⛔ Only the Server Owner can decide this.", ephemeral=True)
-            return
-        if self.decided:
-            await interaction.response.send_message("Already handled.", ephemeral=True)
-            return
-        self.decided = True
-        self._disable_all()
-        target = guild.get_member(self.culprit_id) or discord.Object(id=self.culprit_id)
-        ok = await self.cog.execute_punishment(
-            guild, target, "ban",
-            f"Owner approved Anti-Purge ban ({self.count} messages purged).",
-            log_channel="audit-antinuke", feature="message_bulk_delete"
-        )
-        status = f"🔨 **Banned** `{self.culprit_name}` (`{self.culprit_id}`)." if ok else f"⚠️ Failed to ban `{self.culprit_name}` (check role hierarchy)."
-        await interaction.response.edit_message(content=status, view=self)
-
-    @discord.ui.button(label="Ignore Once", style=discord.ButtonStyle.secondary, emoji="✅")
-    async def ignore_once(self, interaction: discord.Interaction, button: discord.ui.Button):
-        guild = self.cog.bot.get_guild(self.guild_id)
-        if not guild or not self._is_owner(interaction, guild):
-            await interaction.response.send_message("⛔ Only the Server Owner can decide this.", ephemeral=True)
-            return
-        self.decided = True
-        self._disable_all()
-        await interaction.response.edit_message(content=f"✅ Ignored this purge by `{self.culprit_name}` (will still notify next time).", view=self)
-
-    @discord.ui.button(label="Allow Future Purges", style=discord.ButtonStyle.success, emoji="🛡️")
-    async def whitelist_future(self, interaction: discord.Interaction, button: discord.ui.Button):
-        guild = self.cog.bot.get_guild(self.guild_id)
-        if not guild or not self._is_owner(interaction, guild):
-            await interaction.response.send_message("⛔ Only the Server Owner can decide this.", ephemeral=True)
-            return
-        self.decided = True
-        self._disable_all()
-        gid_s = str(self.guild_id)
-        if not hasattr(db, "feature_whitelists") or not isinstance(db.feature_whitelists, dict):
-            db.feature_whitelists = {}
-        fw = db.feature_whitelists.setdefault(gid_s, {})
-        lst = fw.setdefault("message_bulk_delete", [])
-        if self.culprit_id not in lst and str(self.culprit_id) not in [str(x) for x in lst]:
-            lst.append(self.culprit_id)
-            db.save_data()
-        await interaction.response.edit_message(content=f"🛡️ Whitelisted `{self.culprit_name}` (`{self.culprit_id}`) for future bulk purges.", view=self)
-
 class Security(commands.Cog):
+    @staticmethod
+    def _is_dangerous_role(r) -> bool:
+        p = r.permissions
+        return bool(
+            p.administrator or p.manage_guild or p.ban_members or p.kick_members
+            or p.manage_roles or p.manage_channels or p.manage_webhooks
+            or p.moderate_members or p.mention_everyone
+        )
+
     def __init__(self, bot):
         self.bot = bot
         self.action_tracker = {}
-        self.recent_joins = {}      # guild_id -> list of join timestamps
-        self.message_tracker = {}   # guild_id -> user_id -> list of (timestamp, content)
+        self.recent_joins = {}      # guild_id -> list of (timestamp, member_id)
+        self.message_tracker = {}   # guild_id -> user_id -> list of tuples
+        self._counted_event_keys = deque(maxlen=1500)
+        self._counted_event_set = set()
+        self._raid_lockdown_until = {}  # gid -> monotonic ts
+        self._raid_swept_ids = deque(maxlen=500)
         # Pro real-time Anti-Nuke state (Wick/Security-style zero-delay architecture)
         self._audit_locks = {}              # (gid, action) -> asyncio.Lock (coalesces REST calls during bursts)
         self._audit_cache = {}              # (gid, action) -> (monotonic_ts, [entries])
@@ -183,7 +161,10 @@ class Security(commands.Cog):
         self._purge_alerted = {}            # (gid, uid) -> last_alert_ts
         self._last_punish_prune = 0.0
         self.invite_regex = re.compile(r"(?:https?://)?(?:www\.)?(?:discord\.(?:gg|io|me|li)|discord(?:app)?\.com/invite|dsc\.gg)/[a-zA-Z0-9\-_]+", re.IGNORECASE)
-        self.link_regex = re.compile(r"(?:https?://|www\.)[^\s]+", re.IGNORECASE)
+        self.link_regex = re.compile(
+            r"(?:https?://|www\.)[^\s]+|\b[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.(?:xyz|top|click|club|gift|gifts|ru|su|tk|ml|ga|cf|gq|zip|mov|loan|click|work|rest|site|online|shop|store|bio|cc|pw|ws)(?:/[^\s]*)?",
+            re.IGNORECASE
+        )
 
     def get_security_config(self, gid: str):
         """Retrieve guild security config merged with defaults."""
@@ -409,31 +390,99 @@ class Security(commands.Cog):
             pass
         return False
 
-    def record_action_and_check(self, guild_id, user_id, action_type):
+    def record_action_and_check(self, guild_id, user_id, action_type, event_key=None):
         gid = str(guild_id)
         uid = str(user_id)
         now = time.time()
-        time_window = 60 
-        
+        time_window = 60
+
         if gid not in self.action_tracker:
             self.action_tracker[gid] = {}
         if uid not in self.action_tracker[gid] or not isinstance(self.action_tracker[gid][uid], dict):
             self.action_tracker[gid][uid] = {}
         if action_type not in self.action_tracker[gid][uid]:
             self.action_tracker[gid][uid][action_type] = []
-            
-        self.action_tracker[gid][uid][action_type].append(now)
+
+        # Deduplicate across on_audit_log_entry_create + individual Discord listeners!
+        dedup_hit = False
+        if event_key is not None:
+            dk = (gid, action_type, str(event_key))
+            if dk in self._counted_event_set:
+                dedup_hit = True
+            else:
+                if len(self._counted_event_keys) >= self._counted_event_keys.maxlen:
+                    oldest = self._counted_event_keys.popleft()
+                    self._counted_event_set.discard(oldest)
+                self._counted_event_keys.append(dk)
+                self._counted_event_set.add(dk)
+
+        if not dedup_hit:
+            self.action_tracker[gid][uid][action_type].append(now)
         self.action_tracker[gid][uid][action_type] = [t for t in self.action_tracker[gid][uid][action_type] if now - t <= time_window]
-        
+
         cfg = self.get_security_config(gid)
         limit_rule = cfg.get("limits", {}).get(action_type, {})
         limit = limit_rule.get("limit") or db.nuke_settings.get(gid, {}).get(action_type, DEFAULT_SECURITY_CONFIG["limits"].get(action_type, {}).get("limit", 1))
         enabled = limit_rule.get("enabled", True)
-        
+
         if not enabled:
             return False
-            
+
         return len(self.action_tracker[gid][uid][action_type]) >= limit
+
+    @commands.Cog.listener()
+    async def on_interaction(self, interaction: discord.Interaction):
+        """Persistent handler for AntiPurgeDecisionView buttons so they survive VM restarts."""
+        if interaction.type != discord.InteractionType.component:
+            return
+        cid = (interaction.data or {}).get("custom_id", "")
+        if not cid.startswith("apv:"):
+            return
+        parts = cid.split(":")
+        if len(parts) < 4:
+            return
+        _, verb, gid_s, uid_s = parts[0], parts[1], parts[2], parts[3]
+        cnt = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 100
+        if not gid_s.isdigit() or not uid_s.isdigit():
+            return
+        guild = self.bot.get_guild(int(gid_s))
+        if not guild:
+            await interaction.response.send_message("❌ Server not found.", ephemeral=True)
+            return
+        is_bot_owner = bool(getattr(self.bot, "owner_id", None) and interaction.user.id == self.bot.owner_id)
+        if interaction.user.id != guild.owner_id and not is_bot_owner:
+            await interaction.response.send_message("⛔ Only the Server Owner can decide this.", ephemeral=True)
+            return
+
+        culprit_id = int(uid_s)
+        target = guild.get_member(culprit_id) or discord.Object(id=culprit_id)
+        c_name = getattr(target, "name", str(culprit_id))
+
+        disabled_view = discord.ui.View(timeout=None)
+        if verb == "ban":
+            ok = await self.execute_punishment(
+                guild, target, "ban",
+                f"Owner approved Anti-Purge ban ({cnt} messages purged).",
+                log_channel="audit-antinuke", feature="message_bulk_delete"
+            )
+            msg = f"🔨 **Banned** `{c_name}` (`{culprit_id}`)." if ok else f"⚠️ Failed to ban `{c_name}` (check role hierarchy)."
+        elif verb == "wl":
+            if not hasattr(db, "feature_whitelists") or not isinstance(db.feature_whitelists, dict):
+                db.feature_whitelists = {}
+            fw = db.feature_whitelists.setdefault(gid_s, {})
+            lst = fw.setdefault("message_bulk_delete", [])
+            if culprit_id not in lst and str(culprit_id) not in [str(x) for x in lst]:
+                lst.append(culprit_id)
+                db.save_data()
+            msg = f"🛡️ Whitelisted `{c_name}` (`{culprit_id}`) for future bulk purges."
+        else:
+            msg = f"✅ Ignored this purge by `{c_name}` (will still notify next time)."
+
+        try:
+            await interaction.response.edit_message(content=msg, view=disabled_view)
+        except Exception:
+            if not interaction.response.is_done():
+                await interaction.response.send_message(msg, ephemeral=True)
 
     def format_actor(self, entry, fallback: str = "Unknown / External Integration") -> str:
         """Resolve who performed an action, attributing staff member when Friday executed a mod command."""
@@ -542,7 +591,7 @@ class Security(commands.Cog):
                             success = True
                     elif punishment_type == "strip_roles":
                         if isinstance(culprit, discord.Member):
-                            dangerous_roles = [r for r in culprit.roles if (r.permissions.administrator or r.permissions.manage_guild or r.permissions.ban_members or r.permissions.manage_roles or r.permissions.manage_channels) and r < guild.me.top_role]
+                            dangerous_roles = [r for r in culprit.roles if not r.is_default() and self._is_dangerous_role(r) and r < guild.me.top_role]
                             if dangerous_roles:
                                 await culprit.remove_roles(*dangerous_roles, reason=reason)
                             success = True
@@ -595,8 +644,7 @@ class Security(commands.Cog):
                 try:
                     subordinate_dangerous_roles = [
                         r for r in culprit.roles
-                        if (r.permissions.administrator or r.permissions.manage_guild or r.permissions.ban_members or r.permissions.manage_roles or r.permissions.manage_channels)
-                        and r < guild.me.top_role
+                        if not r.is_default() and self._is_dangerous_role(r) and r < guild.me.top_role
                     ]
                     if subordinate_dangerous_roles:
                         await culprit.remove_roles(*subordinate_dangerous_roles, reason=f"Emergency partial mitigation: {reason}")
@@ -1665,7 +1713,8 @@ class Security(commands.Cog):
         elif feat == "role_delete" and target_id is not None:
             self._nuke_deleted_targets.setdefault((gid, "role", str(culprit.id)), set()).add(int(target_id))
 
-        triggered = self.record_action_and_check(guild.id, culprit.id, feat)
+        ev_key = getattr(entry, "id", None) or (f"{feat}:{target_id}" if target_id is not None else None)
+        triggered = self.record_action_and_check(guild.id, culprit.id, feat, event_key=ev_key)
         punished = False
         if triggered:
             cfg = self.get_security_config(gid)
@@ -1814,7 +1863,8 @@ class Security(commands.Cog):
 
         # Ban / mitigate FIRST + queue guaranteed category-first auto-restore!
         if db.antinuke_active.get(gid, True) and culprit and not self.is_whitelisted(guild, culprit, feature="channel_delete"):
-            triggered = self.record_action_and_check(guild.id, culprit.id, 'channel_delete')
+            ev_key = getattr(entry, "id", None) or f"channel_delete:{channel.id}"
+            triggered = self.record_action_and_check(guild.id, culprit.id, 'channel_delete', event_key=ev_key)
             if triggered:
                 cfg = self.get_security_config(gid)
                 rule = cfg.get("limits", {}).get("channel_delete", {})
@@ -1860,7 +1910,8 @@ class Security(commands.Cog):
         # Track + Ban / mitigate FIRST before spending REST quota on logs!
         if db.antinuke_active.get(gid, True) and culprit and not self.is_whitelisted(guild, culprit, feature="channel_create"):
             self._nuke_created_channels.setdefault((gid, str(culprit.id)), set()).add(int(channel.id))
-            if self.record_action_and_check(guild.id, culprit.id, 'channel_create'):
+            ev_key = getattr(entry, "id", None) or f"channel_create:{channel.id}"
+            if self.record_action_and_check(guild.id, culprit.id, 'channel_create', event_key=ev_key):
                 cfg = self.get_security_config(gid)
                 rule = cfg.get("limits", {}).get("channel_create", {})
                 punished = await self.execute_punishment(guild, culprit, rule.get("punishment", "ban"), "Anti-Nuke: Triggered channel creation limit.", log_channel="audit-antinuke", timeout_mins=rule.get("timeout_mins", 10), feature="channel_create")
@@ -2032,7 +2083,8 @@ class Security(commands.Cog):
 
         # Ban / mitigate FIRST + queue guaranteed auto-restore!
         if db.antinuke_active.get(gid, True) and culprit and not self.is_whitelisted(guild, culprit, feature="role_delete"):
-            triggered = self.record_action_and_check(guild.id, culprit.id, 'role_delete')
+            ev_key = getattr(entry, "id", None) or f"role_delete:{role.id}"
+            triggered = self.record_action_and_check(guild.id, culprit.id, 'role_delete', event_key=ev_key)
             if triggered:
                 cfg = self.get_security_config(gid)
                 rule = cfg.get("limits", {}).get("role_delete", {})
@@ -2094,7 +2146,8 @@ class Security(commands.Cog):
         # Track + Ban / mitigate FIRST before spending REST quota on logs!
         if db.antinuke_active.get(gid, True) and culprit and not self.is_whitelisted(guild, culprit, feature="role_create"):
             self._nuke_created_roles.setdefault((gid, str(culprit.id)), set()).add(int(role.id))
-            should_punish = self.record_action_and_check(guild.id, culprit.id, 'role_create')
+            ev_key = getattr(entry, "id", None) or f"role_create:{role.id}"
+            should_punish = self.record_action_and_check(guild.id, culprit.id, 'role_create', event_key=ev_key)
             if should_punish:
                 cfg = self.get_security_config(gid)
                 rule = cfg.get("limits", {}).get("role_create", {})
@@ -2358,7 +2411,8 @@ class Security(commands.Cog):
         if not db.antinuke_active.get(gid, True): return
         if not culprit: return
         if self.is_whitelisted(guild, culprit, feature="ban"): return
-        should_punish = self.record_action_and_check(guild.id, culprit.id, 'ban')
+        ev_key = getattr(entry, "id", None) or f"ban:{user.id}"
+        should_punish = self.record_action_and_check(guild.id, culprit.id, 'ban', event_key=ev_key)
         if should_punish:
             cfg = self.get_security_config(gid)
             rule = cfg.get("limits", {}).get("ban", {})
@@ -2407,7 +2461,8 @@ class Security(commands.Cog):
             await self.log_security_event(guild, "audit-timeouts", embed)
 
             if db.antinuke_active.get(gid, True) and not self.is_whitelisted(guild, culprit, feature="kick"):
-                should_punish = self.record_action_and_check(guild.id, culprit.id, 'kick')
+                ev_key = getattr(entry, "id", None) or f"kick:{member.id}"
+                should_punish = self.record_action_and_check(guild.id, culprit.id, 'kick', event_key=ev_key)
                 if should_punish:
                     cfg = self.get_security_config(gid)
                     rule = cfg.get("limits", {}).get("kick", {})
@@ -2469,38 +2524,79 @@ class Security(commands.Cog):
         embed.set_thumbnail(url=member.display_avatar.url)
         await self.log_security_event(guild, "audit-members", embed)
 
-        # 3. Anti-Raid Join Flood Protection
+        # 3. Anti-Raid Join Flood Protection (with real native Discord Lockdown + retroactive wave sweep!)
         antiraid = cfg.get("antiraid", {})
         if antinuke_on and antiraid.get("enabled", True):
             now = time.time()
-            window = antiraid.get("time_window", 10)
-            threshold = antiraid.get("join_threshold", 5)
+            window = float(antiraid.get("time_window", 10) or 10)
+            threshold = max(2, int(antiraid.get("join_threshold", 5) or 5))
 
-            if gid not in self.recent_joins:
-                self.recent_joins[gid] = []
-            self.recent_joins[gid].append(now)
-            self.recent_joins[gid] = [t for t in self.recent_joins[gid] if now - t <= window]
+            wave = self.recent_joins.setdefault(gid, [])
+            wave.append((now, member.id))
+            wave[:] = [(t, uid) for t, uid in wave if now - t <= window]
 
-            if len(self.recent_joins[gid]) >= threshold:
+            if len(wave) >= threshold:
+                action = antiraid.get("action", "lockdown")
+                tm = max(1, int(antiraid.get("timeout_mins", 10) or 10))
+                lockdown_applied = False
+
+                # Real native Discord lockdown: pauses invites & DMs server-wide for 30 min in 1 API call!
+                if action == "lockdown" and time.monotonic() >= self._raid_lockdown_until.get(gid, 0.0):
+                    self._raid_lockdown_until[gid] = time.monotonic() + 1800.0
+                    try:
+                        until_dt = discord.utils.utcnow() + datetime.timedelta(minutes=30)
+                        await guild.edit(
+                            invites_disabled_until=until_dt,
+                            dms_disabled_until=until_dt,
+                            reason="Anti-Raid: Automated 30m server lockdown (invites & DMs paused)."
+                        )
+                        lockdown_applied = True
+                    except Exception as e:
+                        print(f"⚠️ [Anti-Raid Lockdown] {guild.name}: {e}")
+
+                # Retroactively sweep ALL joiners in the raid wave (not just #5 onward!)
+                swept_now = 0
+                for _, raider_id in list(wave):
+                    if raider_id in self._raid_swept_ids:
+                        continue
+                    self._raid_swept_ids.append(raider_id)
+                    raider = guild.get_member(raider_id)
+                    if not raider or self.is_whitelisted(guild, raider):
+                        continue
+                    try:
+                        if action == "ban":
+                            await raider.ban(reason="Anti-Raid: Mass join velocity surge.", delete_message_seconds=3600)
+                        elif action == "timeout":
+                            await raider.timeout(datetime.timedelta(minutes=tm), reason="Anti-Raid: Mass join velocity surge.")
+                        else:
+                            await raider.kick(reason="Anti-Raid: Mass join velocity surge (wave swept).")
+                        swept_now += 1
+                    except Exception:
+                        pass
+
                 embed = discord.Embed(
                     title="🚨 ANTI-RAID TRIGGERED: MASS JOIN SURGE",
-                    description=f"Detected **{len(self.recent_joins[gid])} joins** in {window} seconds!\n**Raider Member:** {member.mention} (`{member.id}`)\nAction taken: Automatic Quarantine/Protection.",
+                    description=(
+                        f"Detected **{len(wave)} joins** in {window:g} seconds!\n"
+                        f"**Action:** `{action.upper()}`"
+                        + (" (Native 30m invite & DM pause active!)" if lockdown_applied else "")
+                        + f"\n**Wave Members Swept:** `{swept_now}`\n"
+                        f"**Latest Raider:** {member.mention} (`{member.id}`)"
+                    ),
                     color=discord.Color.red(),
                     timestamp=discord.utils.utcnow()
                 )
                 await self.log_security_event(guild, "audit-antiraid", embed)
-
-                action = antiraid.get("action", "kick")
-                tm = antiraid.get("timeout_mins", 10)
-                if action == "ban":
-                    try: await member.ban(reason="Anti-Raid: Mass join velocity surge.")
-                    except Exception: pass
-                elif action == "timeout":
-                    try: await member.timeout(datetime.timedelta(minutes=tm), reason="Anti-Raid: Mass join velocity surge.")
-                    except Exception: pass
-                else:
-                    try: await member.kick(reason="Anti-Raid: Mass join velocity surge.")
-                    except Exception: pass
+                try:
+                    live_monitor.record_security(guild.id)
+                    live_monitor.log_event(
+                        guild.id, "antinuke",
+                        f"Anti-Raid wave stopped ({len(wave)} joins/{window:g}s)",
+                        f"action={action} swept={swept_now} lockdown={lockdown_applied}",
+                        level="danger", actor=str(member.id)
+                    )
+                except Exception:
+                    pass
 
     async def _handle_webhook_spam(self, guild: discord.Guild, channel, webhook_id: int, reason: str, window: float = 4.0):
         """Purge messages from a spamming rogue webhook and delete the webhook itself (deduplicated)."""
