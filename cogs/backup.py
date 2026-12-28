@@ -50,7 +50,7 @@ def serialize_guild_data(guild: discord.Guild) -> dict:
             continue
         if r.managed:
             continue
-        roles_data.append({
+        role_entry = {
             "id": str(r.id),
             "name": r.name,
             "color": r.color.value,
@@ -58,7 +58,17 @@ def serialize_guild_data(guild: discord.Guild) -> dict:
             "mentionable": bool(r.mentionable),
             "permissions": r.permissions.value,
             "position": r.position
-        })
+        }
+        # Lightweight staff/elevated assignment imaging (capped at 200 IDs/role to keep VM RAM/JSON tiny)
+        rp = r.permissions
+        is_elevated = any((
+            rp.administrator, rp.manage_guild, rp.ban_members, rp.kick_members,
+            rp.manage_roles, rp.manage_channels, rp.manage_webhooks,
+            rp.moderate_members, rp.mention_everyone,
+        ))
+        if is_elevated:
+            role_entry["member_ids"] = [str(m.id) for m in r.members[:200] if not getattr(m, "bot", False)]
+        roles_data.append(role_entry)
 
     # 2. Capture Categories
     categories_data = []

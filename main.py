@@ -140,6 +140,7 @@ async def setup_hook():
     # Load all cogs BEFORE bot connects so persistent views are ready for interactions
     cogs_list = [
         "cogs.moderation",
+        "cogs.prefix_router",
         "cogs.security",
         "cogs.anti_abuse",
         "cogs.leveling",

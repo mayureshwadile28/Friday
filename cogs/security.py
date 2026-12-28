@@ -67,7 +67,9 @@ DEFAULT_SECURITY_CONFIG = {
         "enabled": True,
         "join_threshold": 5,
         "time_window": 10,
-        "action": "lockdown"
+        "action": "lockdown",
+        "join_gate_enabled": False,
+        "min_account_age_hours": 24
     },
     "antispam": {
         "enabled": True,
@@ -77,7 +79,10 @@ DEFAULT_SECURITY_CONFIG = {
         "burst_window": 2,
         "duplicate_limit": 3,
         "newline_limit": 4,
-        "action": "timeout"
+        "action": "timeout",
+        "heat_enabled": True,
+        "heat_threshold": 10.0,
+        "heat_decay_per_sec": 1.2
     }
 }
 
@@ -163,6 +168,11 @@ class Security(commands.Cog):
         self._purge_counts = {}             # (gid, uid) -> list of (ts, count)
         self._purge_alerted = {}            # (gid, uid) -> last_alert_ts
         self._last_punish_prune = 0.0
+        # Lightweight decaying Heat Anti-Spam state (auto-pruned, pure arithmetic)
+        self._spam_heat = {}                # gid -> {uid: [heat, last_ts]}
+        self._heat_panic_trips = {}         # gid -> deque of (ts, uid)
+        self._heat_panic_until = {}         # gid -> monotonic_ts
+        self._last_heat_prune = 0.0
         self.invite_regex = re.compile(r"(?:https?://)?(?:www\.)?(?:discord\.(?:gg|io|me|li)|discord(?:app)?\.com/invite|dsc\.gg)/[a-zA-Z0-9\-_]+", re.IGNORECASE)
         # Match http(s)/www links, high-signal bare scam TLDs, OR generic TLDs only when a /path follows
         # (prevents false positives on "backup.zip", "clip.mov", "my.work", "ok.top")
@@ -562,7 +572,7 @@ class Security(commands.Cog):
 
         # Deduplicate concurrent/repeat punishments (including Anti-Nuke timeout rules!)
         # so Friday never wastes its 50 req/s REST budget punishing the same actor twice!
-        is_severe = punishment_type in ("ban", "kick", "strip_roles") or (log_channel == "audit-antinuke" and punishment_type == "timeout")
+        is_severe = punishment_type in ("ban", "kick", "strip_roles", "quarantine") or (log_channel == "audit-antinuke" and punishment_type == "timeout")
         recent_ts = self._punished_recently.get((gid, cid), 0.0)
         if is_severe and (now_m - recent_ts) < 15.0:
             return False
@@ -616,6 +626,15 @@ class Security(commands.Cog):
                         else:
                             no_op_strip = True
                             success = True
+                    elif punishment_type == "quarantine":
+                        if isinstance(culprit, discord.Member):
+                            q_ok, q_err = await self.quarantine_member(guild, culprit, getattr(self.bot.user, "id", 0), reason)
+                            success = q_ok
+                            if not q_ok:
+                                error_detail = q_err or "Quarantine failed."
+                        else:
+                            success = False
+                            error_detail = "Target is not currently a member in this server."
                     elif punishment_type == "timeout":
                         if isinstance(culprit, discord.Member):
                             # Discord strictly forbids timing out bots (HTTP 400). Escalate to ban for unwhitelisted bots!
@@ -714,7 +733,7 @@ class Security(commands.Cog):
             pass
         # Record automated punishments in the unified case ledger strictly post-action (zero hot-path latency).
         # Skip no-op strip_roles when zero dangerous roles were actually removed.
-        if success and not no_op_strip and case_store is not None and punishment_type in ("ban", "kick", "timeout", "strip_roles"):
+        if success and not no_op_strip and case_store is not None and punishment_type in ("ban", "kick", "timeout", "strip_roles", "quarantine"):
             try:
                 bot_user = getattr(self.bot, "user", None)
                 mod_id = bot_user.id if bot_user else 0
@@ -738,6 +757,148 @@ class Security(commands.Cog):
 
     async def handle_nuker_punishment(self, guild, culprit, reason):
         return await self.execute_punishment(guild, culprit, "ban", reason, log_channel="audit-antinuke")
+
+    async def _get_or_create_quarantine_role(self, guild: discord.Guild):
+        """Lazily fetch or create the locked Quarantined role (zero churn unless Quarantine is actually used)."""
+        gid = str(guild.id)
+        q_map = db.data.setdefault("quarantine_role_ids", {})
+        rid = q_map.get(gid)
+        if rid and str(rid).isdigit():
+            existing = guild.get_role(int(rid))
+            if existing:
+                return existing
+        existing = discord.utils.get(guild.roles, name="Quarantined")
+        if existing and not existing.managed:
+            q_map[gid] = str(existing.id)
+            db.save_data()
+            return existing
+        q_role = await guild.create_role(
+            name="Quarantined",
+            permissions=discord.Permissions.none(),
+            colour=discord.Color.dark_grey(),
+            hoist=False,
+            mentionable=False,
+            reason="Friday Quarantine Hold role (auto-created)",
+        )
+        # Deny send/speak/threads across channels in one lightweight capped pass (max 60 channels)
+        deny_ow = discord.PermissionOverwrite(
+            send_messages=False,
+            add_reactions=False,
+            speak=False,
+            create_public_threads=False,
+            create_private_threads=False,
+            send_messages_in_threads=False,
+        )
+        for ch in list(guild.channels)[:60]:
+            try:
+                await ch.set_permissions(q_role, overwrite=deny_ow, reason="Friday Quarantine Hold lockdown")
+            except Exception:
+                pass
+        q_map[gid] = str(q_role.id)
+        db.save_data()
+        return q_role
+
+    async def quarantine_member(self, guild: discord.Guild, member: discord.Member, actor_id: int = 0, reason: str = "Security Quarantine Hold") -> tuple[bool, str]:
+        """Saves & strips a member's removable roles and places them under a locked Quarantine Hold."""
+        if not member or not guild:
+            return False, "Invalid member or guild."
+        if member.id == guild.owner_id:
+            return False, "Cannot quarantine the Server Owner."
+        if guild.me and member.top_role >= guild.me.top_role:
+            return False, "Target role is above Friday's highest role."
+        try:
+            q_role = await self._get_or_create_quarantine_role(guild)
+        except Exception as e:
+            return False, f"Failed to create Quarantined role: {e}"
+        if guild.me and q_role >= guild.me.top_role:
+            return False, "Quarantined role is above Friday's highest role."
+
+        gid = str(guild.id)
+        uid = str(member.id)
+        removable = [
+            r for r in member.roles
+            if not r.is_default() and not r.managed and r.id != q_role.id and (not guild.me or r < guild.me.top_role)
+        ]
+        keep = [
+            r for r in member.roles
+            if r.is_default() or r.managed or (guild.me and r >= guild.me.top_role and r.id != q_role.id)
+        ]
+        holds = db.data.setdefault("quarantine_holds", {}).setdefault(gid, {})
+        # Preserve original saved roles if re-quarantining after an unauthorized tamper attempt
+        if uid not in holds:
+            holds[uid] = {
+                "roles": [str(r.id) for r in removable],
+                "by": str(actor_id),
+                "at": time.time(),
+                "reason": str(reason)[:250],
+                "q_role_id": str(q_role.id),
+            }
+            db.save_data()
+
+        new_roles = list({r.id: r for r in (keep + [q_role])}.values())
+        try:
+            await member.edit(roles=new_roles, reason=f"Quarantine Hold: {reason[:200]}")
+            return True, ""
+        except discord.Forbidden:
+            return False, "Missing Manage Roles permission."
+        except Exception as e:
+            return False, str(e)
+
+    async def release_quarantine(self, guild: discord.Guild, member: discord.Member, reason: str = "Quarantine released") -> tuple[bool, int]:
+        """Releases a member from Quarantine Hold and restores their saved removable roles."""
+        gid = str(guild.id)
+        uid = str(member.id)
+        holds = db.data.get("quarantine_holds", {}).get(gid, {})
+        entry = holds.pop(uid, None)
+        if not entry:
+            return False, 0
+        db.save_data()
+
+        q_rid = entry.get("q_role_id") or db.data.get("quarantine_role_ids", {}).get(gid)
+        q_role = guild.get_role(int(q_rid)) if q_rid and str(q_rid).isdigit() else None
+        restore_roles = []
+        for r_id in entry.get("roles", []):
+            if str(r_id).isdigit():
+                ro = guild.get_role(int(r_id))
+                if ro and not ro.managed and (not guild.me or ro < guild.me.top_role):
+                    restore_roles.append(ro)
+        keep = [r for r in member.roles if r != q_role]
+        final_roles = list({r.id: r for r in (keep + restore_roles)}.values())
+        await member.edit(roles=final_roles, reason=f"Quarantine Released: {reason[:200]}")
+        return True, len(restore_roles)
+
+    @commands.command(name="quarantine")
+    async def prefix_quarantine(self, ctx: commands.Context, member: discord.Member, *, reason: str = "Quarantined by staff."):
+        """Admin/Owner prefix command to place a member in Quarantine Hold (saves & strips roles)."""
+        if not ctx.guild:
+            return
+        if ctx.author.id != ctx.guild.owner_id and not getattr(ctx.author.guild_permissions, "administrator", False):
+            return await ctx.reply("Only the **Server Owner** or **Administrators** can quarantine members.", mention_author=False)
+        if member.id == ctx.author.id or member.id == ctx.guild.owner_id:
+            return await ctx.reply("Invalid quarantine target.", mention_author=False)
+        ok, err = await self.quarantine_member(ctx.guild, member, ctx.author.id, reason)
+        if not ok:
+            return await ctx.reply(f"Quarantine failed: {err}", mention_author=False)
+        cid = 0
+        if case_store is not None:
+            try:
+                cid = await case_store.add_case_async(ctx.guild.id, "QUARANTINE", member.id, member.name, ctx.author.id, ctx.author.name, reason)
+            except Exception:
+                pass
+        case_bit = f" (Case `#{cid}`)" if cid else ""
+        await ctx.reply(f"Placed {member.mention} under **Quarantine Hold**{case_bit}. Their roles are saved and protected from unauthorized tampering.", mention_author=False)
+
+    @commands.command(name="unquarantine")
+    async def prefix_unquarantine(self, ctx: commands.Context, member: discord.Member, *, reason: str = "Released by staff."):
+        """Admin/Owner prefix command to release a member from Quarantine Hold and restore their saved roles."""
+        if not ctx.guild:
+            return
+        if ctx.author.id != ctx.guild.owner_id and not getattr(ctx.author.guild_permissions, "administrator", False):
+            return await ctx.reply("Only the **Server Owner** or **Administrators** can release quarantined members.", mention_author=False)
+        ok, restored_cnt = await self.release_quarantine(ctx.guild, member, reason)
+        if not ok:
+            return await ctx.reply(f"{member.mention} is not currently in Quarantine Hold.", mention_author=False)
+        await ctx.reply(f"Released {member.mention} from **Quarantine Hold** and restored **{restored_cnt}** saved role(s).", mention_author=False)
 
     async def auto_sync_security_channels(self, guild):
         """Automatically scan and link all Friday security log channels."""
@@ -1461,9 +1622,44 @@ class Security(commands.Cog):
                     last_err = e
                     break
             if new_role:
+                # 1. Restore original hierarchy position (clamped below Friday's top role)
+                orig_pos = int(getattr(role, "position", 0) or 0)
+                max_pos = max(1, (guild.me.top_role.position - 1) if guild.me else 1)
+                if orig_pos >= 1 and max_pos >= 1:
+                    try:
+                        await new_role.edit(position=min(orig_pos, max_pos), reason="Anti-Nuke Auto-Restore: Restoring role position")
+                    except Exception:
+                        pass
+
+                # 2. Restore member assignments from cached role.members OR latest backup snapshot (capped at 100, 429-safe)
+                gid = str(guild.id)
+                restore_mems = []
+                cached_mems = list(getattr(role, "members", []) or [])
+                if cached_mems:
+                    restore_mems = [m for m in cached_mems if not getattr(m, "bot", False)][:100]
+                else:
+                    backups = getattr(db, "server_backups", {}).get(gid, [])
+                    if backups:
+                        b_roles = backups[0].get("roles", [])
+                        match_b = next((br for br in b_roles if str(br.get("id")) == str(role.id) or br.get("name") == role.name), None)
+                        if match_b:
+                            for mid in (match_b.get("member_ids") or [])[:100]:
+                                if str(mid).isdigit():
+                                    mm = guild.get_member(int(mid))
+                                    if mm and not getattr(mm, "bot", False):
+                                        restore_mems.append(mm)
+                restored_members_cnt = 0
+                for rm in restore_mems:
+                    try:
+                        await rm.add_roles(new_role, reason="Anti-Nuke Auto-Restore: Restoring role assignment")
+                        restored_members_cnt += 1
+                    except Exception:
+                        pass
+
+                assign_note = f" (re-assigned to **{restored_members_cnt}** member(s))" if restored_members_cnt else ""
                 single_embed = discord.Embed(
                     title="♻️ Anti-Nuke Auto-Restore: Role Restored",
-                    description=f"Recreated {new_role.mention} (`@{new_role.name}`) with original color & permissions after unauthorized deletion by {culprit.mention}.",
+                    description=f"Recreated {new_role.mention} (`@{new_role.name}`) with original color, position & permissions{assign_note} after unauthorized deletion by {culprit.mention}.",
                     color=discord.Color.green(),
                     timestamp=discord.utils.utcnow()
                 )
@@ -2328,6 +2524,23 @@ class Security(commands.Cog):
             entry = await self.get_recent_audit_entry(guild, discord.AuditLogAction.member_role_update, target_id=after.id)
             culprit = entry.user if entry else None
 
+            # 1a. Quarantine Hold Bypass Protection (Wick-style):
+            # If a quarantined member loses the Quarantined role or gains a dangerous role from a non-whitelisted actor,
+            # re-quarantine the culprit AND quarantine the tampering actor immediately!
+            hold_info = db.data.get("quarantine_holds", {}).get(gid, {}).get(str(after.id))
+            if antinuke_on and hold_info:
+                q_rid = hold_info.get("q_role_id") or db.data.get("quarantine_role_ids", {}).get(gid)
+                q_removed = bool(q_rid and any(str(r.id) == str(q_rid) for r in removed_roles))
+                q_danger_added = any(self._is_dangerous_role(r) for r in added_roles)
+                if (q_removed or q_danger_added) and culprit and culprit.id != self.bot.user.id and culprit.id != guild.owner_id and not self.is_whitelisted(guild, culprit):
+                    await self.quarantine_member(guild, after, getattr(self.bot.user, "id", 0), "Quarantine Hold Bypass Re-applied")
+                    await self.execute_punishment(
+                        guild, culprit, "quarantine",
+                        f"Quarantine Hold Breach: Attempted to free/elevate quarantined user {after.name} ({after.id}).",
+                        log_channel="audit-antinuke"
+                    )
+                    return
+
             # Check if dangerous roles were added to the member (synced with _is_dangerous_role!)
             dangerous_added = [r for r in added_roles if self._is_dangerous_role(r)]
 
@@ -2546,8 +2759,34 @@ class Security(commands.Cog):
         embed.set_thumbnail(url=member.display_avatar.url)
         await self.log_security_event(guild, "audit-members", embed)
 
-        # 3. Anti-Raid Join Flood Protection (with real native Discord Lockdown + retroactive wave sweep!)
+        # 3. Lightweight Join-Gate (zero extra REST calls; active during raids or when explicitly opted in)
         antiraid = cfg.get("antiraid", {})
+        now_m_jg = time.monotonic()
+        in_raid_lockdown = now_m_jg < self._raid_lockdown_until.get(gid, 0.0)
+        if antinuke_on and (antiraid.get("join_gate_enabled", False) or in_raid_lockdown):
+            min_age_hrs = max(1.0, float(antiraid.get("min_account_age_hours", 24) or 24))
+            acct_age_hrs = (discord.utils.utcnow() - member.created_at).total_seconds() / 3600.0
+            is_default_avatar = getattr(member, "avatar", None) is None
+            suspicious_name = bool(re.search(r'(discord\.gg/|nitro|free\s*robux|\d{5,}$)', (member.name or "").lower()))
+            # Outside raid lockdown, only trigger when explicitly opted in; during lockdown require young + risk signal.
+            flagged = (acct_age_hrs < min_age_hrs) and (antiraid.get("join_gate_enabled", False) or is_default_avatar or suspicious_name)
+            if flagged and not self.is_whitelisted(guild, member):
+                try:
+                    await member.kick(reason=f"Join-Gate: New account ({acct_age_hrs:.1f}h old < {min_age_hrs:g}h).")
+                    if (now_m_jg - self._burst_alerted.get((gid, "joingate"), 0.0)) >= 10.0:
+                        self._burst_alerted[(gid, "joingate")] = now_m_jg
+                        jg_emb = discord.Embed(
+                            title="🚪 Join-Gate Blocked Account",
+                            description=f"**Account:** `{member.name}` (`{member.id}`)\n**Age:** `{acct_age_hrs:.1f}h` (min `{min_age_hrs:g}h`)\n**Default Avatar:** `{is_default_avatar}` • **Raid Lockdown:** `{in_raid_lockdown}`",
+                            color=discord.Color.orange(),
+                            timestamp=discord.utils.utcnow()
+                        )
+                        await self.log_security_event(guild, "audit-antiraid", jg_emb)
+                    return
+                except Exception:
+                    pass
+
+        # 4. Anti-Raid Join Flood Protection (with real native Discord Lockdown + retroactive wave sweep!)
         if antinuke_on and antiraid.get("enabled", True):
             now = time.time()
             window = float(antiraid.get("time_window", 10) or 10)
@@ -3176,6 +3415,60 @@ class Security(commands.Cog):
                     else:
                         await self.execute_punishment(guild, author, action, "Anti-Spam: Repeated identical message flood.", log_channel="audit-antispam", timeout_mins=tm)
                     self.message_tracker[gid][uid] = []
+                    return
+
+            # 6. Lightweight Decaying Heat Engine (catches slow-drip heavy spam + multi-user Panic Mode)
+            if antispam.get("heat_enabled", True) and not getattr(author, "bot", False):
+                now_h = time.monotonic()
+                if (now_h - self._last_heat_prune) > 120.0:
+                    self._last_heat_prune = now_h
+                    for h_gid in list(self._spam_heat.keys()):
+                        self._spam_heat[h_gid] = {u: v for u, v in self._spam_heat[h_gid].items() if (now_h - v[1]) < 60.0}
+                        if not self._spam_heat[h_gid]:
+                            del self._spam_heat[h_gid]
+
+                decay = max(0.3, float(antispam.get("heat_decay_per_sec", 1.2) or 1.2))
+                base_thr = max(5.0, float(antispam.get("heat_threshold", 10.0) or 10.0))
+                panic_active = now_h < self._heat_panic_until.get(gid, 0.0)
+                eff_thr = base_thr * (0.7 if panic_active else 1.0)
+
+                prev_heat, prev_ts = self._spam_heat.setdefault(gid, {}).get(uid, (0.0, now_h))
+                decayed = max(0.0, prev_heat - decay * max(0.0, now_h - prev_ts))
+
+                content_str = message.content or ""
+                msg_heat = 1.5
+                msg_heat += min(4.0, len(getattr(message, "mentions", []) or []) * 0.8)
+                msg_heat += min(3.0, max(0, content_str.count("\n") - 2) * 0.6)
+                msg_heat += min(2.1, len(getattr(message, "attachments", []) or []) * 0.7)
+                if len(entries_all) >= 2 and entries_all[-1][1] and entries_all[-1][1] == entries_all[-2][1]:
+                    msg_heat += 2.5
+
+                new_heat = decayed + msg_heat
+                self._spam_heat[gid][uid] = (new_heat, now_h)
+
+                if new_heat >= eff_thr:
+                    self._spam_heat[gid].pop(uid, None)
+                    trips = self._heat_panic_trips.setdefault(gid, deque(maxlen=20))
+                    trips.append((now_h, uid))
+                    recent_trip_users = {u for t, u in trips if (now_h - t) <= 20.0}
+                    if len(recent_trip_users) >= 3 and not panic_active:
+                        self._heat_panic_until[gid] = now_h + 60.0
+                        if (now_h - self._burst_alerted.get((gid, "heat_panic"), 0.0)) >= 60.0:
+                            self._burst_alerted[(gid, "heat_panic")] = now_h
+                            try:
+                                await self.log_security_event(guild, "audit-antispam", discord.Embed(
+                                    title="🔥 Anti-Spam Heat Panic Mode",
+                                    description=f"**{len(recent_trip_users)}** users tripped spam heat within 20s — tightening heat threshold by **30%** for **60s**.",
+                                    color=discord.Color.red(),
+                                    timestamp=discord.utils.utcnow()
+                                ))
+                            except Exception:
+                                pass
+                    await self.execute_punishment(
+                        guild, author, action,
+                        f"Anti-Spam Heat Engine: Score {new_heat:.1f}/{eff_thr:.1f}" + (" [PANIC]" if panic_active else ""),
+                        log_channel="audit-antispam", timeout_mins=tm
+                    )
                     return
 
     @commands.Cog.listener()
