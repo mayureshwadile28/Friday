@@ -2262,20 +2262,29 @@ class Music(commands.Cog):
             return
         route = discord.http.Route('PUT', '/channels/{channel_id}/voice-status', channel_id=channel.id)
         # Strip old leading unicode symbols so fr_headphone renders cleanly on the left
-        clean_status = status.lstrip("✦♪♫🎵🎧 ").strip()[:450]
-        # Prefer guild emoji named fr_headphone if present; otherwise Friday's Application Emoji
-        hp_id = "1586007307018440714"
-        hp_name = "fr_headphone"
-        hp_markup = "<a:fr_headphone:1586007307018440714>"
-        for payload in (
-            {'status': clean_status, 'emoji_id': hp_id, 'emoji_name': hp_name},
-            {'status': f"{hp_markup} {clean_status}"[:500], 'emoji_id': None, 'emoji_name': None},
-            {'status': f"🎧 {clean_status}"[:500], 'emoji_id': None, 'emoji_name': None},
+        clean_status = status.lstrip("✦♪♫🎵🎧 ").strip()[:440]
+        # Resolve fr_headphone dynamically: prefer guild emoji (always renders in VC status),
+        # then Friday's loaded Application Emoji, then the known animated fallback ID.
+        hp_emoji = discord.utils.get(getattr(channel.guild, "emojis", ()), name="fr_headphone")
+        if hp_emoji is None:
+            hp_emoji = self._app_emojis.get("fr_headphone")
+        if hp_emoji is not None:
+            hp_markup = str(hp_emoji)
+        else:
+            hp_markup = "<a:fr_headphone:1586007307018440714>"
+
+        # Discord's PUT /channels/{id}/voice-status only reads `status` (it silently ignores
+        # emoji_id/emoji_name with 204), so embed the custom emoji markup directly in `status`.
+        for label, payload in (
+            ("custom", {'status': f"{hp_markup} {clean_status}"[:500]}),
+            ("unicode", {'status': f"🎧 {clean_status}"[:500]}),
         ):
             try:
                 await self.bot.http.request(route, json=payload)
                 return
-            except Exception:
+            except Exception as e:
+                if label == "custom":
+                    print(f"[Music] VC status custom emoji rejected, falling back to 🎧: {e}")
                 continue
 
     async def clear_voice_channel_status(self, channel: Optional[discord.VoiceChannel]):
