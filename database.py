@@ -276,6 +276,9 @@ class Database:
             os.path.join(base_dir, "data", "economy.db"): [
                 "economy_users", "economy_inventory", "economy_transactions", "economy_active_games", "economy_coin_drops"
             ],
+            os.path.join(base_dir, "data", "cases.db"): [
+                "cases", "guild_counters"
+            ],
         }
         for db_path, tables in db_tables.items():
             if not os.path.exists(db_path):

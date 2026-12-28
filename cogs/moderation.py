@@ -3,12 +3,13 @@ import re
 import difflib
 import aiohttp
 import time
-from discord.ext import commands
+from discord.ext import commands, tasks
 from discord import app_commands
 import datetime
 from typing import Optional, List, Dict, Union, Tuple
 from database import db
-from response_utils import make_box_embed, reply_box
+from response_utils import make_box_embed, reply_box, FRIDAY_SKIN_COLOR
+import case_store
 
 
 class PrefixBanConfirmView(discord.ui.View):
@@ -88,9 +89,14 @@ class PrefixBanConfirmView(discord.ui.View):
 
         try:
             await target_member.ban(reason=f"[Staff: {self.author.name} ({self.author.id})] via prefix: {self.reason}")
+            cid = await case_store.add_case_async(
+                guild_id=guild.id, action="BAN",
+                target_id=target_member.id, target_name=target_member.name,
+                mod_id=self.author.id, mod_name=self.author.name, reason=self.reason
+            )
             embed = make_box_embed(
                 title="BAN EXECUTED",
-                description=f"Successfully banned {target_member.mention} (`{target_member.name}`).\n\n**Staff:** {self.author.mention}\n**Reason:** {self.reason}",
+                description=f"Successfully banned {target_member.mention} (`{target_member.name}`).\n\n**Case ID:** `#{cid}`\n**Staff:** {self.author.mention}\n**Reason:** {self.reason}",
                 status="danger"
             )
         except discord.Forbidden:
@@ -210,6 +216,42 @@ def parse_timeout_duration(raw_dur: str) -> Tuple[Optional[int], Optional[str], 
     return secs, disp, None
 
 
+def parse_ban_duration(raw_dur: str) -> Tuple[Optional[int], Optional[str], Optional[str]]:
+    """Parse tempban duration (e.g. 10m, 2h, 7d, 2w; min 1m, max 365d)."""
+    clean = (raw_dur or "").strip().lower()
+    if not clean:
+        return None, None, "Please specify a duration (e.g. `10m`, `2h`, `7d`, `2w`)."
+    if clean.isdigit():
+        mins = int(clean)
+        secs = mins * 60
+        disp = f"{mins} minute{'s' if mins != 1 else ''}"
+    else:
+        m = re.match(r'^(\d+)\s*([a-z]+)$', clean)
+        if not m:
+            return None, None, f"Invalid duration `{raw_dur}`. Use e.g. `30m`, `6h`, `7d`, `2w`."
+        val = int(m.group(1))
+        unit = m.group(2)
+        if unit in ('m', 'min', 'mins', 'minute', 'minutes'):
+            secs = val * 60
+            disp = f"{val} minute{'s' if val != 1 else ''}"
+        elif unit in ('h', 'hr', 'hrs', 'hour', 'hours'):
+            secs = val * 3600
+            disp = f"{val} hour{'s' if val != 1 else ''}"
+        elif unit in ('d', 'day', 'days'):
+            secs = val * 86400
+            disp = f"{val} day{'s' if val != 1 else ''}"
+        elif unit in ('w', 'wk', 'wks', 'week', 'weeks'):
+            secs = val * 604800
+            disp = f"{val} week{'s' if val != 1 else ''}"
+        else:
+            return None, None, f"Unrecognized unit in `{raw_dur}`. Use `m`, `h`, `d`, or `w`."
+    if secs < 60:
+        return None, None, "Minimum tempban duration is **1 minute**."
+    if secs > 365 * 86400:
+        return None, None, "Maximum tempban duration is **365 days**."
+    return secs, disp, None
+
+
 class PurgeConfirmView(discord.ui.View):
     """Confirmation prompt shown when a staff member requests purging more than 50 messages."""
     def __init__(self, author_id: int, channel: discord.TextChannel, count: int, target_user: discord.Member = None, gid: str = "", is_slash: bool = False):
@@ -312,6 +354,102 @@ class Moderation(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self._unlocking_channels = set()
+        self._unban_cache = {}   # gid -> (monotonic_ts, [(id, name, global_name, str_name)])
+        self._http_session: Optional[aiohttp.ClientSession] = None
+
+    async def cog_load(self):
+        if not self.tempban_expiry_loop.is_running():
+            self.tempban_expiry_loop.start()
+
+    async def cog_unload(self):
+        if self.tempban_expiry_loop.is_running():
+            self.tempban_expiry_loop.cancel()
+        if self._http_session and not self._http_session.closed:
+            try:
+                await self._http_session.close()
+            except Exception:
+                pass
+
+    async def _get_http_session(self) -> aiohttp.ClientSession:
+        if self._http_session is None or self._http_session.closed:
+            self._http_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10))
+        return self._http_session
+
+    async def _log_case(self, guild_id, action: str, target, mod, reason: str, expires_at: Optional[float] = None) -> int:
+        try:
+            return await case_store.add_case_async(
+                guild_id=guild_id,
+                action=action,
+                target_id=getattr(target, "id", target),
+                target_name=getattr(target, "name", str(getattr(target, "id", target))),
+                mod_id=getattr(mod, "id", mod),
+                mod_name=getattr(mod, "name", str(getattr(mod, "id", mod))),
+                reason=reason,
+                expires_at=expires_at,
+            )
+        except Exception as e:
+            print(f"⚠️ [CaseStore] Failed recording {action} case: {e}")
+            return 0
+
+    async def _maybe_escalate_warn(self, guild: discord.Guild, member: discord.Member, total_warns: int, mod) -> Optional[str]:
+        """Auto-escalate repeated warnings (3->10m timeout, 5->1h timeout, 7->kick) safely."""
+        if not member or member.bot or member.id == guild.owner_id:
+            return None
+        if getattr(member.guild_permissions, "administrator", False):
+            return None
+        bot_m = guild.me or guild.get_member(self.bot.user.id)
+        if bot_m and member.top_role >= bot_m.top_role:
+            return None
+
+        esc_reason = f"Auto-escalation: reached {total_warns} warnings."
+        try:
+            if total_warns == 3:
+                await member.timeout(datetime.timedelta(minutes=10), reason=esc_reason)
+                cid = await self._log_case(guild.id, "TIMEOUT", member, self.bot.user, esc_reason)
+                return f"Auto-escalated: **10m timeout** (Case `#{cid}`)"
+            elif total_warns == 5:
+                await member.timeout(datetime.timedelta(hours=1), reason=esc_reason)
+                cid = await self._log_case(guild.id, "TIMEOUT", member, self.bot.user, esc_reason)
+                return f"Auto-escalated: **1h timeout** (Case `#{cid}`)"
+            elif total_warns >= 7:
+                await member.kick(reason=esc_reason)
+                cid = await self._log_case(guild.id, "KICK", member, self.bot.user, esc_reason)
+                return f"Auto-escalated: **kicked** (Case `#{cid}`)"
+        except Exception:
+            return None
+        return None
+
+    @tasks.loop(seconds=60)
+    async def tempban_expiry_loop(self):
+        """Automatically unbans users whose /tempban duration has expired (survives VM restarts)."""
+        try:
+            expired = await case_store.get_expired_tempbans_async()
+        except Exception as e:
+            print(f"⚠️ [TempBan Loop] {e}")
+            return
+        for row in expired:
+            gid_s = str(row["guild_id"])
+            uid_s = str(row["target_id"])
+            case_id = int(row["case_id"])
+            if not gid_s.isdigit() or not uid_s.isdigit():
+                await case_store.mark_case_inactive_async(gid_s, case_id)
+                continue
+            guild = self.bot.get_guild(int(gid_s))
+            if not guild:
+                continue
+            try:
+                await guild.unban(discord.Object(id=int(uid_s)), reason=f"Tempban expired (Case #{case_id})")
+                await self._log_case(guild.id, "UNBAN", discord.Object(id=int(uid_s)), self.bot.user, f"Tempban expired (Case #{case_id})")
+            except discord.NotFound:
+                pass
+            except Exception as e:
+                print(f"⚠️ [TempBan Unban] Case #{case_id} in {gid_s}: {e}")
+                continue
+            await case_store.mark_case_inactive_async(gid_s, case_id)
+
+    @tempban_expiry_loop.before_loop
+    async def _before_tempban_loop(self):
+        await self.bot.wait_until_ready()
 
     def check_mod_permission(self, interaction: discord.Interaction, perm_name: str) -> bool:
         """Strict runtime check verifying Administrator, Server Owner, or the explicit moderation permission."""
@@ -338,48 +476,240 @@ class Moderation(commands.Cog):
         await reply_box(interaction, err_tpl, title="PERMISSION DENIED", status="danger", ephemeral=True)
         return False
 
-    @app_commands.command(name="ban", description="Ban a member from the server.")
+    @app_commands.command(name="ban", description="Ban a member or User ID (hackban works even if they already left).")
+    @app_commands.describe(
+        user="Member or User ID to ban",
+        delete_days="Days of messages to wipe (0-7)",
+        reason="Reason for the ban"
+    )
     @app_commands.default_permissions(ban_members=True)
-    async def ban(self, interaction: discord.Interaction, member: discord.Member, reason: str = "Rule violation."):
+    async def ban(
+        self,
+        interaction: discord.Interaction,
+        user: discord.User,
+        delete_days: app_commands.Range[int, 0, 7] = 0,
+        reason: str = "Rule violation."
+    ):
         if not await self.require_mod_permission(interaction, "ban_members", "Ban Members"):
             return
         gid = str(interaction.guild.id)
-        if member.id == interaction.user.id:
+        if user.id == interaction.user.id:
             await reply_box(interaction, "You cannot ban yourself.", title="INVALID TARGET", status="warning", ephemeral=True)
             return
-        if member.id == interaction.guild.owner_id:
+        if user.id == interaction.guild.owner_id:
             await reply_box(interaction, "You cannot ban the server owner.", title="INVALID TARGET", status="danger", ephemeral=True)
             return
+        member = interaction.guild.get_member(user.id)
+        if member:
+            if interaction.user.top_role <= member.top_role and interaction.user != interaction.guild.owner:
+                err_tpl = db.custom_responses.get(gid, {}).get("hierarchy_err", "You cannot moderate someone with a higher or equal role hierarchy.")
+                await reply_box(interaction, err_tpl.replace("{member}", member.mention), title="HIERARCHY CONFLICT", status="danger", ephemeral=True)
+                return
+            bot_member = interaction.guild.me or interaction.guild.get_member(self.bot.user.id)
+            if bot_member and member.top_role >= bot_member.top_role:
+                err_tpl = db.custom_responses.get(gid, {}).get("perm_err_ban", "Friday's role hierarchy is not high enough to ban this user.")
+                await reply_box(interaction, err_tpl.replace("{member}", member.mention), title="PERMISSION FAULT", status="danger", ephemeral=True)
+                return
+        try:
+            await interaction.guild.ban(
+                user,
+                reason=f"[Staff: {interaction.user.name} ({interaction.user.id})] {reason}",
+                delete_message_seconds=int(delete_days) * 86400
+            )
+            self._unban_cache.pop(gid, None)
+            case_id = await self._log_case(interaction.guild.id, "BAN", user, interaction.user, reason)
+            mode_lbl = "Hackban" if member is None else "Ban"
+            msg_fmt = db.custom_responses.get(gid, {}).get("ban_success", "Successfully banned {member}.\nReason: {reason}")
+            formatted = msg_fmt.replace("{member}", f"<@{user.id}> (`{user.id}`)").replace("{reason}", reason)
+            await reply_box(interaction, f"{formatted}\n**Case ID:** `#{case_id}` • **Type:** `{mode_lbl}`", title="BAN EXECUTED", status="danger")
+        except discord.Forbidden:
+            err_tpl = db.custom_responses.get(gid, {}).get("perm_err_ban", "Friday lacks permission or role hierarchy to ban this user.")
+            await reply_box(interaction, err_tpl.replace("{member}", f"<@{user.id}>"), title="PERMISSION FAULT", status="danger", ephemeral=True)
+
+    @app_commands.command(name="tempban", description="Temporarily ban a user and auto-unban them when the timer expires.")
+    @app_commands.describe(
+        user="Member or User ID to tempban",
+        duration="Duration e.g. 30m, 6h, 7d, 2w (max 365d)",
+        delete_days="Days of messages to wipe (0-7)",
+        reason="Reason for the tempban"
+    )
+    @app_commands.default_permissions(ban_members=True)
+    async def tempban(
+        self,
+        interaction: discord.Interaction,
+        user: discord.User,
+        duration: str,
+        delete_days: app_commands.Range[int, 0, 7] = 0,
+        reason: str = "Temporary ban."
+    ):
+        if not await self.require_mod_permission(interaction, "ban_members", "Ban Members"):
+            return
+        secs, disp, err = parse_ban_duration(duration)
+        if err:
+            await reply_box(interaction, err, title="INVALID DURATION", status="warning", ephemeral=True)
+            return
+        if user.id == interaction.user.id or user.id == interaction.guild.owner_id:
+            await reply_box(interaction, "You cannot tempban yourself or the server owner.", title="INVALID TARGET", status="warning", ephemeral=True)
+            return
+        member = interaction.guild.get_member(user.id)
+        if member:
+            if interaction.user.top_role <= member.top_role and interaction.user != interaction.guild.owner:
+                await reply_box(interaction, "You cannot moderate someone with a higher or equal role.", title="HIERARCHY CONFLICT", status="danger", ephemeral=True)
+                return
+            bot_member = interaction.guild.me or interaction.guild.get_member(self.bot.user.id)
+            if bot_member and member.top_role >= bot_member.top_role:
+                await reply_box(interaction, "Friday's role hierarchy is not high enough to ban this user.", title="PERMISSION FAULT", status="danger", ephemeral=True)
+                return
+        expires_at = time.time() + secs
+        try:
+            await interaction.guild.ban(
+                user,
+                reason=f"[Staff: {interaction.user.name} ({interaction.user.id})] Tempban ({disp}): {reason}",
+                delete_message_seconds=int(delete_days) * 86400
+            )
+            self._unban_cache.pop(str(interaction.guild.id), None)
+            case_id = await self._log_case(interaction.guild.id, "TEMPBAN", user, interaction.user, reason, expires_at=expires_at)
+            exp_ts = int(expires_at)
+            await reply_box(
+                interaction,
+                f"Temporarily banned <@{user.id}> (`{user.id}`) for **{disp}**.\n**Expires:** <t:{exp_ts}:R> (<t:{exp_ts}:f>)\n**Reason:** {reason}\n**Case ID:** `#{case_id}`",
+                title="TEMPBAN EXECUTED",
+                status="danger"
+            )
+        except discord.Forbidden:
+            await reply_box(interaction, "Friday lacks permission to ban this user.", title="PERMISSION FAULT", status="danger", ephemeral=True)
+
+    @app_commands.command(name="softban", description="Kick a member and wipe their recent messages (ban + instant unban).")
+    @app_commands.describe(
+        member="Member to softban",
+        delete_days="Days of messages to wipe (1-7)",
+        reason="Reason for the softban"
+    )
+    @app_commands.default_permissions(ban_members=True)
+    async def softban(
+        self,
+        interaction: discord.Interaction,
+        member: discord.Member,
+        delete_days: app_commands.Range[int, 1, 7] = 1,
+        reason: str = "Softban (kick + message wipe)."
+    ):
+        if not await self.require_mod_permission(interaction, "ban_members", "Ban Members"):
+            return
+        if member.id == interaction.user.id or member.id == interaction.guild.owner_id:
+            await reply_box(interaction, "You cannot softban yourself or the server owner.", title="INVALID TARGET", status="warning", ephemeral=True)
+            return
         if interaction.user.top_role <= member.top_role and interaction.user != interaction.guild.owner:
-            err_tpl = db.custom_responses.get(gid, {}).get("hierarchy_err", "You cannot moderate someone with a higher or equal role hierarchy.")
-            await reply_box(interaction, err_tpl.replace("{member}", member.mention), title="HIERARCHY CONFLICT", status="danger", ephemeral=True)
+            await reply_box(interaction, "You cannot moderate someone with a higher or equal role.", title="HIERARCHY CONFLICT", status="danger", ephemeral=True)
             return
         bot_member = interaction.guild.me or interaction.guild.get_member(self.bot.user.id)
         if bot_member and member.top_role >= bot_member.top_role:
-            err_tpl = db.custom_responses.get(gid, {}).get("perm_err_ban", "Friday's role hierarchy is not high enough to ban this user.")
-            await reply_box(interaction, err_tpl.replace("{member}", member.mention), title="PERMISSION FAULT", status="danger", ephemeral=True)
+            await reply_box(interaction, "Friday's role hierarchy is not high enough to softban this user.", title="PERMISSION FAULT", status="danger", ephemeral=True)
             return
         try:
-            await member.ban(reason=f"[Staff: {interaction.user.name} ({interaction.user.id})] {reason}")
-            msg_fmt = db.custom_responses.get(gid, {}).get("ban_success", "Successfully banned {member}.\nReason: {reason}")
-            formatted = msg_fmt.replace("{member}", member.mention).replace("{reason}", reason)
-            await reply_box(interaction, formatted, title="BAN EXECUTED", status="danger")
+            await interaction.guild.ban(
+                member,
+                reason=f"[Staff: {interaction.user.name} ({interaction.user.id})] Softban: {reason}",
+                delete_message_seconds=int(delete_days) * 86400
+            )
+            await interaction.guild.unban(
+                member,
+                reason=f"[Staff: {interaction.user.name} ({interaction.user.id})] Softban auto-unban"
+            )
+            case_id = await self._log_case(interaction.guild.id, "SOFTBAN", member, interaction.user, reason)
+            await reply_box(
+                interaction,
+                f"Softbanned {member.mention} (`{member.id}`) and wiped **{delete_days}d** of messages.\n**Reason:** {reason}\n**Case ID:** `#{case_id}`",
+                title="SOFTBAN EXECUTED",
+                status="warning"
+            )
         except discord.Forbidden:
-            err_tpl = db.custom_responses.get(gid, {}).get("perm_err_ban", "Friday lacks permission or role hierarchy to ban this user.")
-            await reply_box(interaction, err_tpl.replace("{member}", member.mention), title="PERMISSION FAULT", status="danger", ephemeral=True)
+            await reply_box(interaction, "Friday lacks permission to softban this user.", title="PERMISSION FAULT", status="danger", ephemeral=True)
+
+    case_group = app_commands.Group(
+        name="case",
+        description="Inspect moderation Case IDs, user history, and update case reasons",
+        default_permissions=discord.Permissions(moderate_members=True)
+    )
+
+    @case_group.command(name="view", description="Inspect a single moderation case by its #CaseID.")
+    async def case_view(self, interaction: discord.Interaction, case_id: int):
+        if not await self.require_mod_permission(interaction, "moderate_members", "Moderate Members"):
+            return
+        row = await case_store.get_case_async(interaction.guild.id, case_id)
+        if not row:
+            await reply_box(interaction, f"Case `#{case_id}` was not found in this server.", title="CASE NOT FOUND", status="warning", ephemeral=True)
+            return
+        created_ts = int(row["created_at"])
+        lines = [
+            f"**Action:** `{row['action']}`" + (" *(Expired/Closed)*" if not row.get("active", 1) else ""),
+            f"**Target:** <@{row['target_id']}> (`{row['target_name']}` • `{row['target_id']}`)",
+            f"**Moderator:** <@{row['mod_id']}> (`{row['mod_name']}`)",
+            f"**Reason:** {row['reason']}",
+            f"**Created:** <t:{created_ts}:f> (<t:{created_ts}:R>)",
+        ]
+        if row.get("expires_at"):
+            exp_ts = int(row["expires_at"])
+            lines.append(f"**Expires:** <t:{exp_ts}:f> (<t:{exp_ts}:R>)")
+        emb = discord.Embed(title=f"Moderation Case #{row['case_id']}", description="\n".join(lines), color=FRIDAY_SKIN_COLOR, timestamp=discord.utils.utcnow())
+        await interaction.response.send_message(embed=emb, allowed_mentions=discord.AllowedMentions.none())
+
+    @case_group.command(name="history", description="View the moderation case history for a user.")
+    async def case_history(self, interaction: discord.Interaction, user: discord.User):
+        if not await self.require_mod_permission(interaction, "moderate_members", "Moderate Members"):
+            return
+        rows, counts = await case_store.get_user_history_async(interaction.guild.id, user.id, limit=10)
+        if not rows:
+            await reply_box(interaction, f"<@{user.id}> has a clean record — no moderation cases found.", title="CLEAN RECORD", status="success", ephemeral=True)
+            return
+        summary = " • ".join(f"`{k}`: **{v}**" for k, v in sorted(counts.items()))
+        lines = []
+        for r in rows:
+            ts = int(r["created_at"])
+            lines.append(f"**`#{r['case_id']}`** `{r['action']}` — {r['reason'][:90]} *(by {r['mod_name']}, <t:{ts}:R>)*")
+        emb = discord.Embed(
+            title=f"Case History • {user.name}",
+            description=f"{summary}\n\n" + "\n".join(lines),
+            color=FRIDAY_SKIN_COLOR,
+            timestamp=discord.utils.utcnow()
+        )
+        emb.set_footer(text=f"User ID: {user.id} • Showing latest {len(rows)} case(s)")
+        await interaction.response.send_message(embed=emb, allowed_mentions=discord.AllowedMentions.none())
+
+    @case_group.command(name="reason", description="Update the reason for an existing moderation #CaseID.")
+    async def case_reason(self, interaction: discord.Interaction, case_id: int, new_reason: str):
+        if not await self.require_mod_permission(interaction, "moderate_members", "Moderate Members"):
+            return
+        updated = await case_store.update_reason_async(interaction.guild.id, case_id, new_reason)
+        if not updated:
+            await reply_box(interaction, f"Case `#{case_id}` was not found in this server.", title="CASE NOT FOUND", status="warning", ephemeral=True)
+            return
+        await reply_box(interaction, f"Updated **Case `#{case_id}`** (`{updated['action']}`) reason to:\n> {updated['reason']}", title="CASE UPDATED", status="success")
 
     async def unban_autocomplete(self, interaction: discord.Interaction, current: str):
         choices = []
-        try:
-            async for ban_entry in interaction.guild.bans(limit=50):
-                u = ban_entry.user
-                label = f"{u.name} ({u.id})"
-                if current.lower() in label.lower() or current.lower() in u.name.lower():
-                    choices.append(app_commands.Choice(name=label[:100], value=str(u.id)))
-                if len(choices) >= 25:
-                    break
-        except Exception:
-            pass
+        if not interaction.guild:
+            return choices
+        gid = str(interaction.guild.id)
+        now_m = time.monotonic()
+        cached = self._unban_cache.get(gid)
+        if cached and (now_m - cached[0]) <= 15.0:
+            entries = cached[1]
+        else:
+            entries = []
+            try:
+                async for ban_entry in interaction.guild.bans(limit=100):
+                    u = ban_entry.user
+                    entries.append((str(u.id), u.name))
+                self._unban_cache[gid] = (now_m, entries)
+            except Exception:
+                entries = []
+        q = (current or "").lower()
+        for uid_s, uname in entries:
+            label = f"{uname} ({uid_s})"
+            if not q or q in label.lower():
+                choices.append(app_commands.Choice(name=label[:100], value=uid_s))
+            if len(choices) >= 25:
+                break
         return choices
 
     @app_commands.command(name="unban", description="Unban a user by their username, tag, or User ID.")
@@ -422,10 +752,12 @@ class Moderation(commands.Cog):
 
         try:
             await guild.unban(target_user, reason=f"[Staff: {interaction.user.name} ({interaction.user.id})] {reason}")
+            self._unban_cache.pop(gid, None)
+            case_id = await self._log_case(guild.id, "UNBAN", target_user, interaction.user, reason)
             display_name = target_user.name if hasattr(target_user, 'name') else f"ID {user}"
             msg_fmt = db.custom_responses.get(gid, {}).get("unban_success", "Successfully pardoned and unbanned **{member}**.")
             formatted = msg_fmt.replace("{member}", display_name)
-            await reply_box(interaction, formatted, title="UNBAN EXECUTED", status="success")
+            await reply_box(interaction, f"{formatted}\n**Case ID:** `#{case_id}`", title="UNBAN EXECUTED", status="success")
 
             if not self.bot.get_cog("Security"):
                 log_id = db.server_logs.get(gid, {}).get("audit-banned")
@@ -479,9 +811,10 @@ class Moderation(commands.Cog):
             try:
                 duration = datetime.timedelta(minutes=minutes)
                 await member.timeout(duration, reason=f"[Staff: {interaction.user.name} ({interaction.user.id})] {reason}")
+                case_id = await self._log_case(interaction.guild.id, "TIMEOUT", member, interaction.user, f"({minutes}m) {reason}")
                 resp_tpl = db.custom_responses.get(gid, {}).get("timeout_success", "{member} timed out for **{minutes}** minutes.\nReason: {reason}")
                 formatted = resp_tpl.replace("{member}", member.mention).replace("{minutes}", str(minutes)).replace("{reason}", reason)
-                await reply_box(interaction, formatted, title="TIMEOUT APPLIED", status="warning")
+                await reply_box(interaction, f"{formatted}\n**Case ID:** `#{case_id}`", title="TIMEOUT APPLIED", status="warning")
 
                 if not self.bot.get_cog("Security"):
                     log_id = db.server_logs.get(gid, {}).get("audit-timeouts")
@@ -531,9 +864,10 @@ class Moderation(commands.Cog):
 
             try:
                 await member.timeout(None, reason=f"[Staff: {interaction.user.name} ({interaction.user.id})] {reason}")
+                case_id = await self._log_case(interaction.guild.id, "UNTIMEOUT", member, interaction.user, reason)
                 resp_tpl = db.custom_responses.get(gid, {}).get("untimeout_success", "Timeout lifted for {member}.\nReason: {reason}")
                 formatted = resp_tpl.replace("{member}", member.mention).replace("{reason}", reason)
-                await reply_box(interaction, formatted, title="TIMEOUT RESCINDED", status="success")
+                await reply_box(interaction, f"{formatted}\n**Case ID:** `#{case_id}`", title="TIMEOUT RESCINDED", status="success")
             except discord.Forbidden:
                 err_tpl = db.custom_responses.get(gid, {}).get("perm_err_timeout", "Friday lacks permission to modify this user's timeout status.")
                 await reply_box(interaction, err_tpl.replace("{member}", member.mention), title="PERMISSION FAULT", status="danger", ephemeral=True)
@@ -889,7 +1223,8 @@ class Moderation(commands.Cog):
                 pass
 
             await member.kick(reason=f"[Staff: {interaction.user.name} ({interaction.user.id})] {reason}")
-            await reply_box(interaction, f"👢 **{member}** has been kicked from the server.\n**Reason:** {reason}", title="MEMBER KICKED", status="error")
+            case_id = await self._log_case(interaction.guild.id, "KICK", member, interaction.user, reason)
+            await reply_box(interaction, f"👢 **{member}** has been kicked from the server.\n**Reason:** {reason}\n**Case ID:** `#{case_id}`", title="MEMBER KICKED", status="error")
         except discord.Forbidden:
             await reply_box(interaction, "Friday lacks permission to kick this member.", title="PERMISSION FAULT", status="error", ephemeral=True)
 
@@ -965,6 +1300,11 @@ class Moderation(commands.Cog):
         db.warnings[gid][uid].append(warn_entry)
         db.save_data()
         total_warns = len(db.warnings[gid][uid])
+        case_id = await self._log_case(interaction.guild.id, "WARN", member, interaction.user, reason)
+        esc_note = await self._maybe_escalate_warn(interaction.guild, member, total_warns, interaction.user)
+        if esc_note:
+            reason = f"{reason}\n⚡ {esc_note}"
+        reason = f"{reason} (Case `#{case_id}`)"
 
         dm_delivered = False
         if delivery in ("both", "dm"):
@@ -1701,10 +2041,10 @@ class Moderation(commands.Cog):
                     return
             else:
                 try:
-                    async with aiohttp.ClientSession() as session:
-                        async with session.get(f"https://cdn.discordapp.com/emojis/{emoji_id}.png") as resp:
-                            if resp.status == 200:
-                                icon_val = await resp.read()
+                    session = await self._get_http_session()
+                    async with session.get(f"https://cdn.discordapp.com/emojis/{emoji_id}.png") as resp:
+                        if resp.status == 200:
+                            icon_val = await resp.read()
                 except Exception:
                     pass
 
@@ -2424,9 +2764,10 @@ class Moderation(commands.Cog):
 
             try:
                 await target_member.timeout(duration, reason=f"[Staff: {author.name} ({author.id})] via prefix: {dur_reason}")
+                cid = await self._log_case(guild.id, "TIMEOUT", target_member, author, f"({disp}) {dur_reason}")
                 tm_embed = make_box_embed(
                     title="TIMEOUT APPLIED",
-                    description=f"⏳ Successfully timed out {target_member.mention}.\n\n**Duration:** `{disp}`\n**Staff:** {author.mention}\n**Reason:** {dur_reason}",
+                    description=f"⏳ Successfully timed out {target_member.mention}.\n\n**Case ID:** `#{cid}`\n**Duration:** `{disp}`\n**Staff:** {author.mention}\n**Reason:** {dur_reason}",
                     status="warning"
                 )
                 await channel.send(embed=tm_embed)
@@ -2486,9 +2827,10 @@ class Moderation(commands.Cog):
 
             try:
                 await target_member.timeout(None, reason=f"[Staff: {author.name} ({author.id})] via prefix: {untm_reason}")
+                cid = await self._log_case(guild.id, "UNTIMEOUT", target_member, author, untm_reason)
                 untm_embed = make_box_embed(
                     title="TIMEOUT RESCINDED",
-                    description=f"✅ Successfully removed timeout from {target_member.mention}.\n\n**Staff:** {author.mention}\n**Reason:** {untm_reason}",
+                    description=f"✅ Successfully removed timeout from {target_member.mention}.\n\n**Case ID:** `#{cid}`\n**Staff:** {author.mention}\n**Reason:** {untm_reason}",
                     status="success"
                 )
                 await channel.send(embed=untm_embed)
