@@ -378,6 +378,419 @@ class PurgeConfirmView(discord.ui.View):
         self.stop()
 
 
+ROLE_EMOJI_TOOLS = "<:fr_tools:1585991690592976958>"
+ROLE_EMOJI_OK = "<a:fr_check_ok:1585975987219341414>"
+ROLE_EMOJI_CROSS = "<a:fr_cross_x:1585976026973085799>"
+ROLE_EMOJI_WARN = "<a:fr_warn:1585976161035354253>"
+
+ROLE_COLOR_PRESETS = [
+    ("Default (None)", "default", None),
+    ("Friday Peach", "F2C9B2", 0xF2C9B2),
+    ("Crimson Red", "EF4444", 0xEF4444),
+    ("Coral Orange", "F97316", 0xF97316),
+    ("Warm Gold", "F59E0B", 0xF59E0B),
+    ("Emerald Green", "10B981", 0x10B981),
+    ("Teal Cyan", "14B8A6", 0x14B8A6),
+    ("Sky Blue", "38BDF8", 0x38BDF8),
+    ("Discord Blurple", "5865F2", 0x5865F2),
+    ("Royal Purple", "8B5CF6", 0x8B5CF6),
+    ("Rose Pink", "EC4899", 0xEC4899),
+    ("Slate Charcoal", "334155", 0x334155),
+    ("Soft White", "F8FAFC", 0xF8FAFC),
+]
+
+
+def _compute_role_create_ceiling(guild: discord.Guild, caller: discord.Member, bot_member: discord.Member) -> int:
+    """Highest legal role position for /role create (strictly below Friday, and below caller unless Server Owner)."""
+    bot_max = int(bot_member.top_role.position) - 1
+    if caller.id == guild.owner_id:
+        return bot_max
+    return min(bot_max, int(caller.top_role.position) - 1)
+
+
+def _compute_role_target_position(position_key: str, ceiling: int, guild: discord.Guild) -> int:
+    """Resolve dropdown anchor into a safe Discord position strictly <= ceiling and >= 1."""
+    if ceiling < 1:
+        return 0
+    if position_key == "top":
+        return ceiling
+    if position_key == "bottom":
+        return 1
+    if position_key.startswith("below:"):
+        rid_s = position_key.split(":", 1)[1]
+        if rid_s.isdigit():
+            anchor = guild.get_role(int(rid_s))
+            if anchor and not anchor.is_default():
+                # Moving a newly created role from 1 upward to (anchor.position - 1) puts it right BELOW anchor.
+                return max(1, min(ceiling, int(anchor.position) - 1 if int(anchor.position) > 1 else 1))
+    return ceiling
+
+
+def _parse_hex_color(raw: str) -> Optional[int]:
+    clean = (raw or "").strip().lstrip("#")
+    if len(clean) == 3 and all(c in "0123456789abcdefABCDEF" for c in clean):
+        clean = "".join(c * 2 for c in clean)
+    if len(clean) != 6 or not all(c in "0123456789abcdefABCDEF" for c in clean):
+        return None
+    return int(clean, 16)
+
+
+class RoleHexColorModal(discord.ui.Modal, title="Custom Role Hex Color"):
+    hex_input = discord.ui.TextInput(
+        label="Hex Color (e.g. #F2C9B2 or F2C9B2)",
+        placeholder="#F2C9B2 (leave empty for Default)",
+        required=False,
+        max_length=7,
+    )
+
+    def __init__(self, view: "RoleCreateView"):
+        super().__init__()
+        self.parent_view = view
+
+    async def on_submit(self, interaction: discord.Interaction):
+        raw = str(self.hex_input.value or "").strip()
+        if not raw:
+            self.parent_view.color_value = None
+            self.parent_view.color_label = "Default (None)"
+        else:
+            parsed = _parse_hex_color(raw)
+            if parsed is None:
+                await interaction.response.send_message(
+                    f"{ROLE_EMOJI_CROSS} Invalid hex color `{raw}`. Use format like `#F2C9B2` or `#FF69B4`.",
+                    ephemeral=True,
+                )
+                return
+            self.parent_view.color_value = parsed
+            self.parent_view.color_label = f"#{parsed:06X}"
+        await interaction.response.edit_message(embed=self.parent_view.build_embed(), view=self.parent_view)
+
+
+class RoleRenameModal(discord.ui.Modal, title="Rename Role"):
+    name_input = discord.ui.TextInput(
+        label="New Role Name",
+        placeholder="e.g. VIP Member",
+        required=True,
+        max_length=100,
+    )
+
+    def __init__(self, view: "RoleCreateView"):
+        super().__init__()
+        self.parent_view = view
+        self.name_input.default = view.role_name
+
+    async def on_submit(self, interaction: discord.Interaction):
+        cleaned = str(self.name_input.value or "").strip()[:100]
+        if not cleaned or cleaned.lower() == "@everyone":
+            await interaction.response.send_message(
+                f"{ROLE_EMOJI_CROSS} Please enter a valid role name (not empty or `@everyone`).",
+                ephemeral=True,
+            )
+            return
+        self.parent_view.role_name = cleaned
+        await interaction.response.edit_message(embed=self.parent_view.build_embed(), view=self.parent_view)
+
+
+class RoleCreateView(discord.ui.View):
+    """Interactive 3-minute panel for /role create with strict hierarchy enforcement."""
+
+    def __init__(self, cog: "Moderation", guild: discord.Guild, author: discord.Member, role_name: str, ceiling: int):
+        super().__init__(timeout=180.0)
+        self.cog = cog
+        self.guild = guild
+        self.author_id = author.id
+        self.role_name = role_name.strip()[:100]
+        self.ceiling = ceiling
+        self.position_key = "top"
+        self.position_label = self._describe_top_option()
+        self.color_value: Optional[int] = None
+        self.color_label = "Default (None)"
+        self.mentionable = False   # OFF by default per user spec
+        self.hoist = False         # Sidebar visibility OFF by default per user spec
+        self.resolved = False
+        self.message: Optional[discord.Message] = None
+
+        self._build_components()
+
+    def _describe_top_option(self) -> str:
+        # Highest role right above ceiling gives clear context in the UI
+        above = [r for r in self.guild.roles if not r.is_default() and r.position == self.ceiling + 1]
+        if above:
+            return f"Top Allowed (Below @{above[0].name})"[:100]
+        return f"Top Allowed (Position {self.ceiling})"
+
+    def _build_components(self):
+        self.clear_items()
+
+        # Row 0: Position selector (strictly roles <= ceiling)
+        pos_options = [
+            discord.SelectOption(
+                label=self._describe_top_option(),
+                value="top",
+                description="Highest position you and Friday can assign",
+                default=(self.position_key == "top"),
+            ),
+            discord.SelectOption(
+                label="Bottom (Above @everyone)",
+                value="bottom",
+                description="Places the new role at the very bottom",
+                default=(self.position_key == "bottom"),
+            ),
+        ]
+        eligible_roles = sorted(
+            [r for r in self.guild.roles if not r.is_default() and not r.managed and 1 <= r.position <= self.ceiling],
+            key=lambda r: r.position,
+            reverse=True,
+        )
+        for r in eligible_roles[:23]:
+            val = f"below:{r.id}"
+            pos_options.append(discord.SelectOption(
+                label=f"Below @{r.name}"[:100],
+                value=val,
+                description=f"Hierarchy position {r.position}",
+                default=(self.position_key == val),
+            ))
+        pos_select = discord.ui.Select(placeholder="Select role position...", options=pos_options, row=0)
+        pos_select.callback = self._on_position_select
+        self.add_item(pos_select)
+
+        # Row 1: Color preset selector
+        color_options = []
+        for lbl, key, val in ROLE_COLOR_PRESETS:
+            is_def = (val is None and self.color_value is None) or (val is not None and self.color_value == val)
+            desc = "Discord default role color" if val is None else f"#{val:06X}"
+            color_options.append(discord.SelectOption(label=lbl, value=key, description=desc, default=is_def))
+        color_select = discord.ui.Select(placeholder="Select role color...", options=color_options, row=1)
+        color_select.callback = self._on_color_select
+        self.add_item(color_select)
+
+        # Row 2: Toggles & utilities (mentionable/hoist OFF by default)
+        mention_btn = discord.ui.Button(
+            label=f"Mentionable: {'ON' if self.mentionable else 'OFF'}",
+            style=discord.ButtonStyle.success if self.mentionable else discord.ButtonStyle.secondary,
+            row=2,
+        )
+        mention_btn.callback = self._on_toggle_mention
+        self.add_item(mention_btn)
+
+        hoist_btn = discord.ui.Button(
+            label=f"Sidebar: {'ON' if self.hoist else 'OFF'}",
+            style=discord.ButtonStyle.success if self.hoist else discord.ButtonStyle.secondary,
+            row=2,
+        )
+        hoist_btn.callback = self._on_toggle_hoist
+        self.add_item(hoist_btn)
+
+        hex_btn = discord.ui.Button(label="Custom Hex", style=discord.ButtonStyle.secondary, row=2)
+        hex_btn.callback = self._on_custom_hex
+        self.add_item(hex_btn)
+
+        rename_btn = discord.ui.Button(label="Rename", style=discord.ButtonStyle.secondary, row=2)
+        rename_btn.callback = self._on_rename
+        self.add_item(rename_btn)
+
+        # Row 3: Confirm / Cancel with Friday's custom emojis
+        create_btn = discord.ui.Button(
+            label="Create Role",
+            style=discord.ButtonStyle.success,
+            emoji=discord.PartialEmoji.from_str(ROLE_EMOJI_OK),
+            row=3,
+        )
+        create_btn.callback = self._on_create
+        self.add_item(create_btn)
+
+        cancel_btn = discord.ui.Button(
+            label="Cancel",
+            style=discord.ButtonStyle.danger,
+            emoji=discord.PartialEmoji.from_str(ROLE_EMOJI_CROSS),
+            row=3,
+        )
+        cancel_btn.callback = self._on_cancel
+        self.add_item(cancel_btn)
+
+    def build_embed(self, status_note: Optional[str] = None, color_override: Optional[discord.Color] = None) -> discord.Embed:
+        emb_color = color_override or (discord.Color(self.color_value) if self.color_value is not None else FRIDAY_SKIN_COLOR)
+        dup_exists = any(r.name.lower() == self.role_name.lower() for r in self.guild.roles)
+        dup_line = f"\n\n{ROLE_EMOJI_WARN} *A role named `@{self.role_name}` already exists — creating will make a separate role.*" if dup_exists else ""
+        note_line = f"\n\n{status_note}" if status_note else ""
+        emb = discord.Embed(
+            title=f"{ROLE_EMOJI_TOOLS} Role Creation Studio",
+            description=(
+                f"**Name:** `@{self.role_name}`\n"
+                f"**Position:** `{self.position_label}`\n"
+                f"**Color:** `{self.color_label}`\n"
+                f"**Allow Everyone to Mention:** `{'ON' if self.mentionable else 'OFF'}`\n"
+                f"**Show in Sidebar (Hoist):** `{'ON' if self.hoist else 'OFF'}`"
+                f"{dup_line}{note_line}"
+            ),
+            color=emb_color,
+            timestamp=discord.utils.utcnow(),
+        )
+        emb.set_footer(text="Panel expires after 3 minutes of inactivity • Friday Role Studio")
+        return emb
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message(
+                f"{ROLE_EMOJI_CROSS} Only <@{self.author_id}> can use this role creation panel.",
+                ephemeral=True,
+            )
+            return False
+        if self.resolved:
+            await interaction.response.send_message(
+                f"{ROLE_EMOJI_WARN} This role creation panel is already closed.",
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    async def _on_position_select(self, interaction: discord.Interaction):
+        chosen = interaction.data["values"][0]
+        self.position_key = chosen
+        if chosen == "top":
+            self.position_label = self._describe_top_option()
+        elif chosen == "bottom":
+            self.position_label = "Bottom (Above @everyone)"
+        elif chosen.startswith("below:"):
+            rid_s = chosen.split(":", 1)[1]
+            r = self.guild.get_role(int(rid_s)) if rid_s.isdigit() else None
+            self.position_label = f"Below @{r.name}" if r else self._describe_top_option()
+        self._build_components()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    async def _on_color_select(self, interaction: discord.Interaction):
+        chosen = interaction.data["values"][0]
+        for lbl, key, val in ROLE_COLOR_PRESETS:
+            if key == chosen:
+                self.color_value = val
+                self.color_label = lbl if val is None else f"{lbl} (#{val:06X})"
+                break
+        self._build_components()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    async def _on_toggle_mention(self, interaction: discord.Interaction):
+        self.mentionable = not self.mentionable
+        self._build_components()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    async def _on_toggle_hoist(self, interaction: discord.Interaction):
+        self.hoist = not self.hoist
+        self._build_components()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    async def _on_custom_hex(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(RoleHexColorModal(self))
+
+    async def _on_rename(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(RoleRenameModal(self))
+
+    async def _on_create(self, interaction: discord.Interaction):
+        self.resolved = True
+        for child in self.children:
+            child.disabled = True
+        await interaction.response.defer()
+
+        guild = interaction.guild
+        bot_member = guild.me or guild.get_member(self.cog.bot.user.id)
+        if not bot_member or not bot_member.guild_permissions.manage_roles:
+            await interaction.edit_original_response(
+                embed=self.build_embed(status_note=f"{ROLE_EMOJI_CROSS} Friday lacks **Manage Roles** permission.", color_override=discord.Color.red()),
+                view=self,
+            )
+            self.stop()
+            return
+
+        # TOCTOU re-verify hierarchy ceiling right before creating
+        ceiling = _compute_role_create_ceiling(guild, interaction.user, bot_member)
+        if ceiling < 1:
+            await interaction.edit_original_response(
+                embed=self.build_embed(status_note=f"{ROLE_EMOJI_CROSS} No valid role position exists below your / Friday's top role.", color_override=discord.Color.red()),
+                view=self,
+            )
+            self.stop()
+            return
+
+        target_pos = _compute_role_target_position(self.position_key, ceiling, guild)
+        role_color = discord.Color(self.color_value) if self.color_value is not None else discord.Color.default()
+        try:
+            new_role = await guild.create_role(
+                name=self.role_name,
+                color=role_color,
+                hoist=self.hoist,
+                mentionable=self.mentionable,
+                reason=f"Created by {interaction.user} ({interaction.user.id}) via /role create",
+            )
+        except discord.Forbidden:
+            await interaction.edit_original_response(
+                embed=self.build_embed(status_note=f"{ROLE_EMOJI_CROSS} Friday lacks permission to create roles.", color_override=discord.Color.red()),
+                view=self,
+            )
+            self.stop()
+            return
+        except Exception as e:
+            await interaction.edit_original_response(
+                embed=self.build_embed(status_note=f"{ROLE_EMOJI_CROSS} Role creation failed: `{e}`", color_override=discord.Color.red()),
+                view=self,
+            )
+            self.stop()
+            return
+
+        pos_note = ""
+        if target_pos > 1:
+            try:
+                await new_role.edit(position=target_pos, reason=f"Positioned by {interaction.user} ({interaction.user.id}) via /role create")
+            except Exception as pe:
+                pos_note = f"\n{ROLE_EMOJI_WARN} *Role created, but moving to position `{target_pos}` failed: `{pe}`*"
+
+        done_emb = discord.Embed(
+            title=f"{ROLE_EMOJI_OK} Role Created Successfully",
+            description=(
+                f"**Role:** {new_role.mention} (`@{new_role.name}`)\n"
+                f"**Role ID:** `{new_role.id}`\n"
+                f"**Placed:** `{self.position_label}` *(pos `{new_role.position}`)*\n"
+                f"**Color:** `{self.color_label}`\n"
+                f"**Mentionable:** `{'ON' if new_role.mentionable else 'OFF'}`\n"
+                f"**Sidebar (Hoist):** `{'ON' if new_role.hoist else 'OFF'}`"
+                f"{pos_note}"
+            ),
+            color=new_role.color if new_role.color.value else FRIDAY_SKIN_COLOR,
+            timestamp=discord.utils.utcnow(),
+        )
+        done_emb.set_footer(text=f"Created by {interaction.user.display_name} • Friday Role Studio")
+        await interaction.edit_original_response(embed=done_emb, view=self, allowed_mentions=discord.AllowedMentions.none())
+        self.stop()
+
+    async def _on_cancel(self, interaction: discord.Interaction):
+        self.resolved = True
+        for child in self.children:
+            child.disabled = True
+        cancel_emb = discord.Embed(
+            title=f"{ROLE_EMOJI_CROSS} Role Creation Cancelled",
+            description=f"Cancelled by <@{interaction.user.id}>. No role was created.",
+            color=discord.Color.dark_grey(),
+            timestamp=discord.utils.utcnow(),
+        )
+        await interaction.response.edit_message(embed=cancel_emb, view=self)
+        self.stop()
+
+    async def on_timeout(self):
+        if self.resolved:
+            return
+        self.resolved = True
+        for child in self.children:
+            child.disabled = True
+        if self.message:
+            try:
+                tm_emb = discord.Embed(
+                    title=f"{ROLE_EMOJI_WARN} Role Creation Timed Out",
+                    description=f"This panel stayed inactive for **3 minutes** and has expired. Run `/role create` again to start over.",
+                    color=discord.Color.dark_grey(),
+                    timestamp=discord.utils.utcnow(),
+                )
+                await self.message.edit(embed=tm_emb, view=self)
+            except Exception:
+                pass
+
+
 class Moderation(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -2276,6 +2689,37 @@ class Moderation(commands.Cog):
                 await reply_box(interaction, f"Discord error while setting role emoji: {e}", title="DISCORD API ERROR", status="error", ephemeral=True)
         except Exception as e:
             await reply_box(interaction, f"Failed to set role emoji: {e}", title="EXECUTION ERROR", status="error", ephemeral=True)
+
+    @role_group.command(name="create", description="Open an interactive panel to create and position a new server role.")
+    @app_commands.describe(name="Name for the new role")
+    @app_commands.default_permissions(manage_roles=True)
+    async def role_create(self, interaction: discord.Interaction, name: str):
+        if not await self.require_mod_permission(interaction, "manage_roles", "Manage Roles"):
+            return
+        clean_name = (name or "").strip()[:100]
+        if not clean_name or clean_name.lower() == "@everyone":
+            await reply_box(interaction, "Please provide a valid role name (not empty or `@everyone`).", title="INVALID ROLE NAME", status="warning", ephemeral=True)
+            return
+        bot_member = interaction.guild.me or interaction.guild.get_member(self.bot.user.id)
+        if not bot_member or not bot_member.guild_permissions.manage_roles:
+            await reply_box(interaction, "Friday lacks the **Manage Roles** permission in this server.", title="PERMISSION FAULT", status="danger", ephemeral=True)
+            return
+        ceiling = _compute_role_create_ceiling(interaction.guild, interaction.user, bot_member)
+        if ceiling < 1:
+            await reply_box(
+                interaction,
+                "There is no valid role position available strictly below your highest role (or Friday's highest role).\nPlease drag Friday's role higher in **Server Settings → Roles**.",
+                title="HIERARCHY LIMIT",
+                status="warning",
+                ephemeral=True,
+            )
+            return
+        view = RoleCreateView(self, interaction.guild, interaction.user, clean_name, ceiling)
+        await interaction.response.send_message(embed=view.build_embed(), view=view)
+        try:
+            view.message = await interaction.original_response()
+        except Exception:
+            pass
 
     @commands.Cog.listener()
     async def on_guild_channel_update(self, before: discord.abc.GuildChannel, after: discord.abc.GuildChannel):
