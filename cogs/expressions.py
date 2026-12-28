@@ -270,6 +270,51 @@ def get_guild_expression_limits(guild: discord.Guild) -> dict:
         "sticker_used": stickers_used, "sticker_cap": sticker_cap, "sticker_free": max(0, sticker_cap - stickers_used),
     }
 
+class StealRenameModal(discord.ui.Modal, title="Rename Expression"):
+    new_name = discord.ui.TextInput(
+        label="New Name (2–32 characters)",
+        placeholder="e.g. cozy_cat",
+        min_length=2,
+        max_length=32,
+        required=True
+    )
+
+    def __init__(self, preview_view: "StealPreviewView"):
+        super().__init__()
+        self.preview_view = preview_view
+        current = str(preview_view.item.get("name") or "")[:32]
+        if len(current) >= 2:
+            self.new_name.default = current
+
+    async def on_submit(self, interaction: discord.Interaction):
+        raw_val = self.new_name.value.strip()
+        sanitized = sanitize_emoji_name(raw_val, str(self.preview_view.item.get("id", "0000")))
+        self.preview_view.item["name"] = sanitized
+        self.preview_view.item["display_name"] = raw_val[:30] if len(raw_val) >= 2 else sanitized
+
+        # Live-update the Name field inside the existing preview embed
+        orig_embed = None
+        if interaction.message and interaction.message.embeds:
+            orig_embed = interaction.message.embeds[0].copy()
+            display_val = (
+                f"`:{sanitized}:`"
+                if self.preview_view.kind == "emoji"
+                else f"`{self.preview_view.item['display_name']}`"
+            )
+            for idx, field in enumerate(orig_embed.fields):
+                if field.name == "Name":
+                    orig_embed.set_field_at(idx, name="Name", value=display_val, inline=True)
+                    break
+
+        if orig_embed:
+            await interaction.response.edit_message(embed=orig_embed, view=self.preview_view)
+        else:
+            await interaction.response.send_message(
+                f"{CHECK_ICON} Renamed to **`:{sanitized}:`** — click **Add as Emoji** or **Add as Sticker** to save.",
+                ephemeral=True
+            )
+
+
 class StealPreviewView(discord.ui.View):
     """Interactive preview allowing Admin/Owner to steal a single emoji or sticker as Emoji or Sticker."""
     def __init__(self, cog, author_id: int, guild: discord.Guild, item: dict, kind: str, limits: dict):
@@ -385,7 +430,10 @@ class StealPreviewView(discord.ui.View):
             except Exception:
                 pass
             stk_bytes, stk_fname = optimize_sticker_bytes(raw, is_animated=is_anim)
-            name = sanitize_emoji_name(self.item["name"], str(self.item.get("id", "0000"))).replace("_", " ")[:30]
+            raw_disp = self.item.get("display_name") or self.item["name"].replace("_", " ")
+            name = re.sub(r'[^\w\s-]', '', str(raw_disp)).strip()[:30]
+            if len(name) < 2:
+                name = sanitize_emoji_name(self.item["name"], str(self.item.get("id", "0000"))).replace("_", " ")[:30]
             if len(name) < 2:
                 name = "Sticker"
             new_s = await self.guild.create_sticker(
@@ -412,6 +460,12 @@ class StealPreviewView(discord.ui.View):
                 timestamp=discord.utils.utcnow()
             )
             await interaction.edit_original_response(embed=emb, view=self)
+
+    @discord.ui.button(label="Rename", style=discord.ButtonStyle.secondary, custom_id="steal_rename")
+    async def rename_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self.done:
+            return
+        await interaction.response.send_modal(StealRenameModal(self))
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary, custom_id="steal_cancel")
     async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
