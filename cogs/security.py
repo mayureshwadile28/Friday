@@ -77,7 +77,8 @@ DEFAULT_SECURITY_CONFIG = {
 }
 
 class AntiPurgeDecisionView(discord.ui.View):
-    """Owner decision buttons when a verified bot or non-whitelisted member purges >= 100 messages."""
+    """Persistent owner decision buttons when a verified bot or non-whitelisted member purges >= 100 messages.
+    Clicks are handled dynamically in Security.on_interaction so buttons survive VM restarts forever."""
     def __init__(self, cog, guild_id: int, culprit_id: int, culprit_name: str, count: int):
         super().__init__(timeout=None)
         self.cog = cog
@@ -85,7 +86,6 @@ class AntiPurgeDecisionView(discord.ui.View):
         self.culprit_id = int(culprit_id)
         self.culprit_name = culprit_name
         self.count = count
-        self.decided = False
         self.add_item(discord.ui.Button(
             label="Ban / Take Action", style=discord.ButtonStyle.danger, emoji="🔨",
             custom_id=f"apv:ban:{self.guild_id}:{self.culprit_id}:{self.count}"
@@ -98,17 +98,6 @@ class AntiPurgeDecisionView(discord.ui.View):
             label="Allow Future Purges", style=discord.ButtonStyle.success, emoji="🛡️",
             custom_id=f"apv:wl:{self.guild_id}:{self.culprit_id}:{self.count}"
         ))
-
-    def _is_owner(self, interaction: discord.Interaction, guild: discord.Guild) -> bool:
-        if guild and interaction.user.id == guild.owner_id:
-            return True
-        if getattr(self.cog.bot, "owner_id", None) and interaction.user.id == self.cog.bot.owner_id:
-            return True
-        return False
-
-    def _disable_all(self):
-        for item in self.children:
-            item.disabled = True
 
 class Security(commands.Cog):
     @staticmethod
@@ -128,7 +117,7 @@ class Security(commands.Cog):
         self._counted_event_keys = deque(maxlen=1500)
         self._counted_event_set = set()
         self._raid_lockdown_until = {}  # gid -> monotonic ts
-        self._raid_swept_ids = deque(maxlen=500)
+        self._raid_swept_map = {}       # gid -> {raider_id: monotonic_ts} (60s TTL)
         # Pro real-time Anti-Nuke state (Wick/Security-style zero-delay architecture)
         self._audit_locks = {}              # (gid, action) -> asyncio.Lock (coalesces REST calls during bursts)
         self._audit_cache = {}              # (gid, action) -> (monotonic_ts, [entries])
@@ -161,8 +150,12 @@ class Security(commands.Cog):
         self._purge_alerted = {}            # (gid, uid) -> last_alert_ts
         self._last_punish_prune = 0.0
         self.invite_regex = re.compile(r"(?:https?://)?(?:www\.)?(?:discord\.(?:gg|io|me|li)|discord(?:app)?\.com/invite|dsc\.gg)/[a-zA-Z0-9\-_]+", re.IGNORECASE)
+        # Match http(s)/www links, high-signal bare scam TLDs, OR generic TLDs only when a /path follows
+        # (prevents false positives on "backup.zip", "clip.mov", "my.work", "ok.top")
         self.link_regex = re.compile(
-            r"(?:https?://|www\.)[^\s]+|\b[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.(?:xyz|top|click|club|gift|gifts|ru|su|tk|ml|ga|cf|gq|zip|mov|loan|click|work|rest|site|online|shop|store|bio|cc|pw|ws)(?:/[^\s]*)?",
+            r"(?:https?://|www\.)[^\s]+|"
+            r"\b[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.(?:xyz|gift|gifts|ru|su|tk|ml|ga|cf|gq|loan|pw|ws|cc)(?:/[^\s]*)?\b|"
+            r"\b[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.(?:top|click|club|site|online|shop|store|bio|work|rest|zip|mov)/[^\s]+",
             re.IGNORECASE
         )
 
@@ -454,6 +447,12 @@ class Security(commands.Cog):
             await interaction.response.send_message("⛔ Only the Server Owner can decide this.", ephemeral=True)
             return
 
+        # Defer immediately so slow Discord API / 429 retries never trigger 404 Unknown Interaction!
+        try:
+            await interaction.response.defer()
+        except Exception:
+            pass
+
         culprit_id = int(uid_s)
         target = guild.get_member(culprit_id) or discord.Object(id=culprit_id)
         c_name = getattr(target, "name", str(culprit_id))
@@ -479,10 +478,12 @@ class Security(commands.Cog):
             msg = f"✅ Ignored this purge by `{c_name}` (will still notify next time)."
 
         try:
-            await interaction.response.edit_message(content=msg, view=disabled_view)
+            await interaction.edit_original_response(content=msg, view=disabled_view)
         except Exception:
-            if not interaction.response.is_done():
-                await interaction.response.send_message(msg, ephemeral=True)
+            try:
+                await interaction.followup.send(msg, ephemeral=True)
+            except Exception:
+                pass
 
     def format_actor(self, entry, fallback: str = "Unknown / External Integration") -> str:
         """Resolve who performed an action, attributing staff member when Friday executed a mod command."""
@@ -545,9 +546,9 @@ class Security(commands.Cog):
             cutoff_p = now_m - 60.0
             self._punished_recently = {k: v for k, v in self._punished_recently.items() if v >= cutoff_p}
 
-        # Deduplicate concurrent/repeat bans against the same nuker during a millisecond flood
-        # so Friday never wastes its 50 req/s REST budget banning the same bot 100 times!
-        is_severe = punishment_type in ("ban", "kick", "strip_roles")
+        # Deduplicate concurrent/repeat punishments (including Anti-Nuke timeout rules!)
+        # so Friday never wastes its 50 req/s REST budget punishing the same actor twice!
+        is_severe = punishment_type in ("ban", "kick", "strip_roles") or (log_channel == "audit-antinuke" and punishment_type == "timeout")
         recent_ts = self._punished_recently.get((gid, cid), 0.0)
         if is_severe and (now_m - recent_ts) < 15.0:
             return False
@@ -2184,19 +2185,9 @@ class Security(commands.Cog):
         gid = str(guild.id)
         antinuke_on = db.antinuke_active.get(gid, True)
         
-        # 1. Anti-Nuke: Check dangerous permissions added (including manage_channels, manage_webhooks, kick_members!)
-        had_dangerous = (
-            before.permissions.administrator or before.permissions.manage_guild or
-            before.permissions.ban_members or before.permissions.kick_members or
-            before.permissions.manage_roles or before.permissions.manage_channels or
-            before.permissions.manage_webhooks
-        )
-        has_dangerous = (
-            after.permissions.administrator or after.permissions.manage_guild or
-            after.permissions.ban_members or after.permissions.kick_members or
-            after.permissions.manage_roles or after.permissions.manage_channels or
-            after.permissions.manage_webhooks
-        )
+        # 1. Anti-Nuke: Check dangerous permissions added (synced with _is_dangerous_role!)
+        had_dangerous = self._is_dangerous_role(before)
+        has_dangerous = self._is_dangerous_role(after)
         
         if not had_dangerous and has_dangerous:
             entry = await self.get_recent_audit_entry(guild, discord.AuditLogAction.role_update, target_id=after.id)
@@ -2296,18 +2287,8 @@ class Security(commands.Cog):
             entry = await self.get_recent_audit_entry(guild, discord.AuditLogAction.member_role_update, target_id=after.id)
             culprit = entry.user if entry else None
 
-            # Check if dangerous roles were added to the member
-            dangerous_added = [
-                r for r in added_roles if (
-                    r.permissions.administrator or
-                    r.permissions.manage_guild or
-                    r.permissions.manage_roles or
-                    r.permissions.ban_members or
-                    r.permissions.kick_members or
-                    r.permissions.manage_channels or
-                    r.permissions.manage_webhooks
-                )
-            ]
+            # Check if dangerous roles were added to the member (synced with _is_dangerous_role!)
+            dangerous_added = [r for r in added_roles if self._is_dangerous_role(r)]
 
             if antinuke_on and dangerous_added and culprit and not self.is_whitelisted(guild, culprit, feature="dangerous_role_add"):
                 # Revert unauthorized dangerous role assignments
@@ -2541,8 +2522,9 @@ class Security(commands.Cog):
                 lockdown_applied = False
 
                 # Real native Discord lockdown: pauses invites & DMs server-wide for 30 min in 1 API call!
-                if action == "lockdown" and time.monotonic() >= self._raid_lockdown_until.get(gid, 0.0):
-                    self._raid_lockdown_until[gid] = time.monotonic() + 1800.0
+                # Only record cooldown AFTER guild.edit() succeeds so transient errors never lock out retries.
+                now_m = time.monotonic()
+                if action == "lockdown" and now_m >= self._raid_lockdown_until.get(gid, 0.0):
                     try:
                         until_dt = discord.utils.utcnow() + datetime.timedelta(minutes=30)
                         await guild.edit(
@@ -2550,16 +2532,34 @@ class Security(commands.Cog):
                             dms_disabled_until=until_dt,
                             reason="Anti-Raid: Automated 30m server lockdown (invites & DMs paused)."
                         )
+                        self._raid_lockdown_until[gid] = now_m + 1800.0
                         lockdown_applied = True
                     except Exception as e:
-                        print(f"⚠️ [Anti-Raid Lockdown] {guild.name}: {e}")
+                        # Non-Community servers reject invites_disabled_until; raise verification level as fallback
+                        try:
+                            cur_ver = getattr(guild, "verification_level", None)
+                            if cur_ver is not None and cur_ver < discord.VerificationLevel.high:
+                                await guild.edit(
+                                    verification_level=discord.VerificationLevel.high,
+                                    reason="Anti-Raid fallback lockdown: Raised verification level."
+                                )
+                                self._raid_lockdown_until[gid] = now_m + 1800.0
+                                lockdown_applied = True
+                        except Exception:
+                            print(f"⚠️ [Anti-Raid Lockdown] {guild.name}: {e}")
 
-                # Retroactively sweep ALL joiners in the raid wave (not just #5 onward!)
+                # Retroactively sweep ALL joiners in the raid wave (60s TTL map prevents stale permanent skips!)
+                swept_bucket = self._raid_swept_map.setdefault(gid, {})
+                if len(swept_bucket) > 200:
+                    swept_bucket = {k: v for k, v in swept_bucket.items() if (now_m - v) < 60.0}
+                    self._raid_swept_map[gid] = swept_bucket
+
                 swept_now = 0
                 for _, raider_id in list(wave):
-                    if raider_id in self._raid_swept_ids:
+                    last_sw = swept_bucket.get(raider_id, 0.0)
+                    if last_sw and (now_m - last_sw) < 60.0:
                         continue
-                    self._raid_swept_ids.append(raider_id)
+                    swept_bucket[raider_id] = now_m
                     raider = guild.get_member(raider_id)
                     if not raider or self.is_whitelisted(guild, raider):
                         continue
@@ -2574,29 +2574,32 @@ class Security(commands.Cog):
                     except Exception:
                         pass
 
-                embed = discord.Embed(
-                    title="🚨 ANTI-RAID TRIGGERED: MASS JOIN SURGE",
-                    description=(
-                        f"Detected **{len(wave)} joins** in {window:g} seconds!\n"
-                        f"**Action:** `{action.upper()}`"
-                        + (" (Native 30m invite & DM pause active!)" if lockdown_applied else "")
-                        + f"\n**Wave Members Swept:** `{swept_now}`\n"
-                        f"**Latest Raider:** {member.mention} (`{member.id}`)"
-                    ),
-                    color=discord.Color.red(),
-                    timestamp=discord.utils.utcnow()
-                )
-                await self.log_security_event(guild, "audit-antiraid", embed)
-                try:
-                    live_monitor.record_security(guild.id)
-                    live_monitor.log_event(
-                        guild.id, "antinuke",
-                        f"Anti-Raid wave stopped ({len(wave)} joins/{window:g}s)",
-                        f"action={action} swept={swept_now} lockdown={lockdown_applied}",
-                        level="danger", actor=str(member.id)
+                # Throttle raid embeds (1 per 10s) so a 50-bot raid never floods REST quota!
+                if (now_m - self._burst_alerted.get((gid, "antiraid"), 0.0)) >= 10.0:
+                    self._burst_alerted[(gid, "antiraid")] = now_m
+                    embed = discord.Embed(
+                        title="🚨 ANTI-RAID TRIGGERED: MASS JOIN SURGE",
+                        description=(
+                            f"Detected **{len(wave)} joins** in {window:g} seconds!\n"
+                            f"**Action:** `{action.upper()}`"
+                            + (" (Lockdown active!)" if lockdown_applied else "")
+                            + f"\n**Wave Members Swept:** `{swept_now}`\n"
+                            f"**Latest Raider:** {member.mention} (`{member.id}`)"
+                        ),
+                        color=discord.Color.red(),
+                        timestamp=discord.utils.utcnow()
                     )
-                except Exception:
-                    pass
+                    await self.log_security_event(guild, "audit-antiraid", embed)
+                    try:
+                        live_monitor.record_security(guild.id)
+                        live_monitor.log_event(
+                            guild.id, "antinuke",
+                            f"Anti-Raid wave stopped ({len(wave)} joins/{window:g}s)",
+                            f"action={action} swept={swept_now} lockdown={lockdown_applied}",
+                            level="danger", actor=str(member.id)
+                        )
+                    except Exception:
+                        pass
 
     async def _handle_webhook_spam(self, guild: discord.Guild, channel, webhook_id: int, reason: str, window: float = 4.0):
         """Purge messages from a spamming rogue webhook and delete the webhook itself (deduplicated)."""

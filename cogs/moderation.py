@@ -451,7 +451,6 @@ class Moderation(commands.Cog):
     async def timeout(self, interaction: discord.Interaction, member: discord.Member, minutes: int, reason: str = "Rule violation."):
         if not await self.require_mod_permission(interaction, "moderate_members", "Moderate Members (Timeout)"):
             return
-        await interaction.response.defer(ephemeral=False)
         try:
             gid = str(interaction.guild.id)
             if member.id == interaction.user.id:
@@ -473,6 +472,9 @@ class Moderation(commands.Cog):
             if bot_member and member.top_role >= bot_member.top_role:
                 err_tpl = db.custom_responses.get(gid, {}).get("perm_err_timeout", "Friday's role hierarchy is not high enough to timeout this user.")
                 return await reply_box(interaction, err_tpl.replace("{member}", member.mention), title="PERMISSION FAULT", status="danger", ephemeral=True)
+
+            # Defer publicly ONLY after all validation checks pass so errors stay cleanly ephemeral!
+            await interaction.response.defer(ephemeral=False)
 
             try:
                 duration = datetime.timedelta(minutes=minutes)
@@ -503,7 +505,6 @@ class Moderation(commands.Cog):
     async def untimeout(self, interaction: discord.Interaction, member: discord.Member, reason: str = "Timeout lifted."):
         if not await self.require_mod_permission(interaction, "moderate_members", "Moderate Members (Timeout)"):
             return
-        await interaction.response.defer(ephemeral=False)
         try:
             gid = str(interaction.guild.id)
             if member.id == interaction.guild.owner_id:
@@ -524,6 +525,9 @@ class Moderation(commands.Cog):
             if bot_member and member.top_role >= bot_member.top_role:
                 err_tpl = db.custom_responses.get(gid, {}).get("perm_err_timeout", "Friday's role hierarchy is not high enough to modify {member}'s timeout status.")
                 return await reply_box(interaction, err_tpl.replace("{member}", member.mention), title="PERMISSION FAULT", status="danger", ephemeral=True)
+
+            # Defer publicly ONLY after all validation checks pass so errors stay cleanly ephemeral!
+            await interaction.response.defer(ephemeral=False)
 
             try:
                 await member.timeout(None, reason=f"[Staff: {interaction.user.name} ({interaction.user.id})] {reason}")
