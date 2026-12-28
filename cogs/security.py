@@ -1658,12 +1658,16 @@ class Security(commands.Cog):
 
                 # 0. If the Quarantined role itself was deleted, re-point stored role ID & all active holds!
                 q_map = db.data.setdefault("quarantine_role_ids", {})
-                if str(q_map.get(gid, "")) == str(role.id):
+                is_q_role_deleted = (str(q_map.get(gid, "")) == str(role.id))
+                q_hold_member_ids = []
+                if is_q_role_deleted:
                     q_map[gid] = str(new_role.id)
                     holds_g = db.data.get("quarantine_holds", {}).get(gid, {})
-                    for h_entry in holds_g.values():
+                    for h_uid, h_entry in holds_g.items():
                         if isinstance(h_entry, dict):
                             h_entry["q_role_id"] = str(new_role.id)
+                        if str(h_uid).isdigit():
+                            q_hold_member_ids.append(str(h_uid))
                     db.save_data()
                     # Re-apply deny overwrites on channels in the background
                     async def _reapply_q_ows():
@@ -1688,10 +1692,20 @@ class Security(commands.Cog):
 
                 # 2. Schedule member re-assignment in a separate paced background task so recreating roles #2-#10 never stalls!
                 restore_mems = []
+                seen_mids = set()
+                if is_q_role_deleted and q_hold_member_ids:
+                    for mid in q_hold_member_ids:
+                        mm = guild.get_member(int(mid))
+                        if mm and mm.id not in seen_mids:
+                            seen_mids.add(mm.id)
+                            restore_mems.append(mm)
                 cached_mems = list(getattr(role, "members", []) or [])
                 if cached_mems:
-                    restore_mems = [m for m in cached_mems if not getattr(m, "bot", False)][:100]
-                else:
+                    for m in cached_mems:
+                        if not getattr(m, "bot", False) and m.id not in seen_mids and len(restore_mems) < 100:
+                            seen_mids.add(m.id)
+                            restore_mems.append(m)
+                elif not is_q_role_deleted:
                     backups = getattr(db, "server_backups", {}).get(gid, [])
                     if backups:
                         b_roles = backups[0].get("roles", [])
@@ -1700,7 +1714,8 @@ class Security(commands.Cog):
                             for mid in (match_b.get("member_ids") or [])[:100]:
                                 if str(mid).isdigit():
                                     mm = guild.get_member(int(mid))
-                                    if mm and not getattr(mm, "bot", False):
+                                    if mm and not getattr(mm, "bot", False) and mm.id not in seen_mids:
+                                        seen_mids.add(mm.id)
                                         restore_mems.append(mm)
                 if restore_mems:
                     async def _bg_reassign_members(mems_list, target_role):
@@ -2185,17 +2200,6 @@ class Security(commands.Cog):
                 ))
             return
 
-        # Keep Quarantine Hold deny overwrites synced onto newly created channels (skip during nuke bursts!)
-        if not is_burst:
-            q_rid = db.data.get("quarantine_role_ids", {}).get(gid)
-            if q_rid and str(q_rid).isdigit():
-                q_role = guild.get_role(int(q_rid))
-                if q_role:
-                    try:
-                        await channel.set_permissions(q_role, overwrite=self._quarantine_deny_overwrite(), reason="Quarantine Hold: auto-deny on new channel")
-                    except Exception:
-                        pass
-
         mod_str = self.format_actor(entry)
         embed = discord.Embed(
             title="📁 Channel Deleted",
@@ -2242,16 +2246,15 @@ class Security(commands.Cog):
                 ))
             return
 
-        # Keep Quarantine Hold deny overwrites synced onto newly created channels (skip during nuke bursts!)
-        if not is_burst:
-            q_rid = db.data.get("quarantine_role_ids", {}).get(gid)
-            if q_rid and str(q_rid).isdigit():
-                q_role = guild.get_role(int(q_rid))
-                if q_role:
-                    try:
-                        await channel.set_permissions(q_role, overwrite=self._quarantine_deny_overwrite(), reason="Quarantine Hold: auto-deny on new channel")
-                    except Exception:
-                        pass
+        # Keep Quarantine Hold deny overwrites synced onto newly created channels (bursts already returned above)
+        q_rid = db.data.get("quarantine_role_ids", {}).get(gid)
+        if q_rid and str(q_rid).isdigit():
+            q_role = guild.get_role(int(q_rid))
+            if q_role:
+                try:
+                    await channel.set_permissions(q_role, overwrite=self._quarantine_deny_overwrite(), reason="Quarantine Hold: auto-deny on new channel")
+                except Exception:
+                    pass
 
         mod_str = self.format_actor(entry)
         embed = discord.Embed(
@@ -2404,16 +2407,21 @@ class Security(commands.Cog):
         culprit = entry.user if entry else None
 
         # Ban / mitigate FIRST + queue guaranteed auto-restore!
-        if db.antinuke_active.get(gid, True) and culprit and not self.is_whitelisted(guild, culprit, feature="role_delete"):
+        # Deleting the active Quarantined role itself is always an instant Anti-Nuke trigger even if role_delete limit > 1.
+        is_q_role_del = (str(db.data.get("quarantine_role_ids", {}).get(gid, "")) == str(role.id))
+        if db.antinuke_active.get(gid, True) and culprit and (is_q_role_del or not self.is_whitelisted(guild, culprit, feature="role_delete")):
+            if is_q_role_del and (culprit.id == guild.owner_id or culprit.id == self.bot.user.id or self.is_whitelisted(guild, culprit)):
+                is_q_role_del = False
             ev_key = getattr(entry, "id", None) or f"role_delete:{role.id}"
             triggered = self.record_action_and_check(guild.id, culprit.id, 'role_delete', event_key=ev_key)
-            if triggered:
+            if triggered or is_q_role_del:
                 cfg = self.get_security_config(gid)
                 rule = cfg.get("limits", {}).get("role_delete", {})
                 punishment = rule.get("punishment", "ban")
                 tm = rule.get("timeout_mins", 10)
-                await self.execute_punishment(guild, culprit, punishment, "Anti-Nuke: Triggered role deletion limit.", log_channel="audit-antinuke", timeout_mins=tm, feature="role_delete")
-            if triggered or self._is_culprit_being_stopped(gid, culprit.id):
+                reason_txt = "Instant Punishment: Attempted to delete the active Quarantined role." if is_q_role_del else "Anti-Nuke: Triggered role deletion limit."
+                await self.execute_punishment(guild, culprit, punishment, reason_txt, log_channel="audit-antinuke", timeout_mins=tm, feature=None if is_q_role_del else "role_delete")
+            if triggered or is_q_role_del or self._is_culprit_being_stopped(gid, culprit.id):
                 self._enqueue_role_restore(guild, role, culprit)
 
         # Suppress noisy individual embeds during a burst so REST quota stays free for stopping the nuker
@@ -2428,17 +2436,6 @@ class Security(commands.Cog):
                     timestamp=discord.utils.utcnow()
                 ))
             return
-
-        # Keep Quarantine Hold deny overwrites synced onto newly created channels (skip during nuke bursts!)
-        if not is_burst:
-            q_rid = db.data.get("quarantine_role_ids", {}).get(gid)
-            if q_rid and str(q_rid).isdigit():
-                q_role = guild.get_role(int(q_rid))
-                if q_role:
-                    try:
-                        await channel.set_permissions(q_role, overwrite=self._quarantine_deny_overwrite(), reason="Quarantine Hold: auto-deny on new channel")
-                    except Exception:
-                        pass
 
         mod_str = self.format_actor(entry)
         embed = discord.Embed(
@@ -2501,17 +2498,6 @@ class Security(commands.Cog):
                     timestamp=discord.utils.utcnow()
                 ))
             return
-
-        # Keep Quarantine Hold deny overwrites synced onto newly created channels (skip during nuke bursts!)
-        if not is_burst:
-            q_rid = db.data.get("quarantine_role_ids", {}).get(gid)
-            if q_rid and str(q_rid).isdigit():
-                q_role = guild.get_role(int(q_rid))
-                if q_role:
-                    try:
-                        await channel.set_permissions(q_role, overwrite=self._quarantine_deny_overwrite(), reason="Quarantine Hold: auto-deny on new channel")
-                    except Exception:
-                        pass
 
         mod_str = self.format_actor(entry)
         embed = discord.Embed(
@@ -3464,6 +3450,7 @@ class Security(commands.Cog):
                         await warn_msg.delete(delay=5)
                     except Exception:
                         pass
+                    await self._record_heat_panic_trip(guild, gid, uid, time.monotonic())
                     await self.execute_punishment(
                         guild,
                         author,

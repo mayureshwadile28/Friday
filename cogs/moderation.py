@@ -2390,8 +2390,8 @@ class Moderation(commands.Cog):
         """Unified message processor handling:
         1. Nickname Changes via Bot Mention: @Friday @User [New Nickname] or @Friday nick @User [New Nickname]
         2. Prefix Commands:
-           - Staff Moderation: purge, lock, unlock, ban, tm, untm, untimeout, nick
-           - Member Features (Channel-Restricted): rank, level, lvl, lb, m, stats
+           - Staff Moderation: purge, lock, unlock, ban, tm, untm, untimeout, nick, role
+           (Member commands like rank, lb, stats, invites, vc live in cogs/prefix_router.py)
         """
         if not message.guild or message.author.bot:
             return
