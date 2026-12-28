@@ -1438,7 +1438,7 @@ class MusicControlView(discord.ui.View):
                     gid,
                     new_filter=new_eq,
                     message=(interaction.message or state.get("np_message")),
-                    view=self
+                    view=MusicControlView(cog, gid)
                 )
                 if ok:
                     mins, secs = divmod(actual_seek, 60)
@@ -1843,6 +1843,42 @@ class Music(commands.Cog):
             state["_card_cache"] = None
         self.reset_track_timer(state)
 
+    async def _resolve_safe_stream_url(self, stream_url: str) -> str:
+        """Validate URL asynchronously and pre-resolve redirects for untrusted direct-audio hosts."""
+        ok, reason = await is_safe_public_url_async(stream_url)
+        if not ok:
+            raise ValueError(f"Blocked unsafe stream URL: {reason}")
+        try:
+            host = (urllib.parse.urlparse(stream_url).hostname or "").strip().lower()
+        except Exception:
+            host = ""
+        trusted_suffixes = (".googlevideo.com", ".saavncdn.com", ".sndcdn.com", ".jiosaavn.com", ".soundcloud.com", ".cloudfront.net", ".youtube.com")
+        if any(host == s.lstrip(".") or host.endswith(s) for s in trusted_suffixes):
+            return stream_url
+        cur_url = stream_url
+        try:
+            session = self._get_http_session()
+            for _hop in range(4):
+                ok_hop, reason_hop = await is_safe_public_url_async(cur_url)
+                if not ok_hop:
+                    raise ValueError(f"Blocked unsafe redirect target: {reason_hop}")
+                async with session.get(cur_url, timeout=aiohttp.ClientTimeout(total=4), allow_redirects=False) as resp:
+                    if resp.status in (301, 302, 303, 307, 308):
+                        loc = resp.headers.get("Location")
+                        if not loc:
+                            break
+                        cur_url = urllib.parse.urljoin(cur_url, loc)
+                        continue
+                    break
+        except ValueError:
+            raise
+        except Exception:
+            pass
+        ok_final, reason_final = await is_safe_public_url_async(cur_url)
+        if not ok_final:
+            raise ValueError(f"Blocked unsafe stream URL: {reason_final}")
+        return cur_url
+
     def _create_audio_source(
         self,
         guild_id: int,
@@ -1852,11 +1888,13 @@ class Music(commands.Cog):
         volume: Optional[float] = None,
         stream_url: Optional[str] = None,
         force_pcm: bool = False,
+        url_verified: bool = False,
     ) -> discord.AudioSource:
         target_url = stream_url or song.url
-        ok, reason = is_safe_public_url(target_url)
-        if not ok:
-            raise ValueError(f"Blocked unsafe stream URL: {reason}")
+        if not url_verified:
+            ok, reason = is_safe_public_url(target_url)
+            if not ok:
+                raise ValueError(f"Blocked unsafe stream URL: {reason}")
         state = self.get_state(guild_id)
         f_key = filter_key if filter_key is not None else state.get("filter", "studio")
         user_vol = max(0.01, min(2.0, float((volume if volume is not None else state.get("volume", 1.0)) or 1.0)))
@@ -1904,6 +1942,10 @@ class Music(commands.Cog):
         timeout: float = 8.0,
     ) -> tuple[Optional[_PrimedAudioSource], str]:
         """Start FFmpeg and confirm the first audio packet arrives before tearing down active audio."""
+        try:
+            verified_url = await self._resolve_safe_stream_url(stream_url)
+        except Exception as e:
+            return None, str(e)
         for force_pcm in (False, True):
             src = None
             try:
@@ -1913,8 +1955,9 @@ class Music(commands.Cog):
                     seek_seconds=seek_seconds,
                     filter_key=filter_key,
                     volume=volume,
-                    stream_url=stream_url,
+                    stream_url=verified_url,
                     force_pcm=force_pcm,
+                    url_verified=True,
                 )
                 was_opus = src.is_opus()
                 first_chunk = await asyncio.wait_for(asyncio.to_thread(src.read), timeout=timeout)
@@ -1998,7 +2041,7 @@ class Music(commands.Cog):
                 guild_id, current, ss_pos, target_filter, target_volume, used_url
             )
 
-            # Fallback 1: refresh potentially expired stream URL and retry at the same seek offset
+            # Fallback 1: evict stale dead URL, refresh stream URL, and retry at the same seek offset
             if primed is None:
                 print(f"[Music Switch] Priming failed for '{current.title}' (filter={target_filter}, ss={ss_pos}): {last_err}")
                 ref_target = (
@@ -2006,6 +2049,7 @@ class Music(commands.Cog):
                     if getattr(current, "webpage_url", None) and current.webpage_url.startswith(("http://", "https://"))
                     else current.title
                 )
+                self._evict_dead_url(ref_target, bad_url=used_url)
                 try:
                     info = await self.extract_audio_info(ref_target, title_hint=current.title)
                     if info and info.get("url"):
@@ -2859,6 +2903,9 @@ class Music(commands.Cog):
         if q_key:
             self._track_cache.pop(q_key, None)
             _YT_STREAM_CACHE.pop(q_key, None)
+            vid = _extract_yt_vid_id(query_or_url)
+            if vid:
+                _YT_STREAM_CACHE.pop(vid, None)
         if bad_url:
             for k in [k for k, v in self._track_cache.items() if isinstance(v[1], dict) and v[1].get("url") == bad_url]:
                 self._track_cache.pop(k, None)
@@ -4672,7 +4719,7 @@ class Music(commands.Cog):
             vc.pause()
             state = self.get_state(interaction.guild.id)
             self.mark_paused(state)
-            await self.refresh_now_playing_card(interaction.guild.id, view=MusicControlView(self, interaction.guild.id))
+            asyncio.create_task(self.refresh_now_playing_card(interaction.guild.id, view=MusicControlView(self, interaction.guild.id)))
             msg = self.get_resp(interaction.guild_id, "music_paused", "Music playback paused.")
             await reply_box(interaction, msg, title="PLAYBACK PAUSED", status="info")
         else:
@@ -4688,7 +4735,7 @@ class Music(commands.Cog):
             vc.resume()
             state = self.get_state(interaction.guild.id)
             self.mark_resumed(state)
-            await self.refresh_now_playing_card(interaction.guild.id, view=MusicControlView(self, interaction.guild.id))
+            asyncio.create_task(self.refresh_now_playing_card(interaction.guild.id, view=MusicControlView(self, interaction.guild.id)))
             msg = self.get_resp(interaction.guild_id, "music_resumed", "Music playback resumed.")
             await reply_box(interaction, msg, title="PLAYBACK RESUMED", status="success")
         else:
@@ -4870,7 +4917,7 @@ class Music(commands.Cog):
         else:
             state["queue"] = [s for s in state.get("queue", []) if not getattr(s, "is_autoplay", False)]
             desc = "Autoplay disabled. Playback will stop once the current queue finishes."
-        await self.refresh_now_playing_card(interaction.guild_id, view=MusicControlView(self, interaction.guild_id))
+        asyncio.create_task(self.refresh_now_playing_card(interaction.guild_id, view=MusicControlView(self, interaction.guild_id)))
         await reply_box(
             interaction,
             desc,
