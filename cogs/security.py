@@ -10,6 +10,10 @@ import difflib
 from collections import deque
 from database import db
 import live_monitor
+try:
+    import case_store
+except Exception:
+    case_store = None
 
 CHANNELS_TO_CHECK = [
     "audit-deleted",
@@ -703,6 +707,27 @@ class Security(commands.Cog):
             )
         except Exception:
             pass
+        # Record automated punishments in the unified case ledger strictly post-action (zero hot-path latency).
+        if success and case_store is not None and punishment_type in ("ban", "kick", "timeout", "strip_roles"):
+            try:
+                bot_user = getattr(self.bot, "user", None)
+                mod_id = bot_user.id if bot_user else 0
+                mod_name = f"{bot_user.name} (Auto)" if bot_user else "Friday (Auto)"
+                case_action = "BAN" if action_name.startswith("BAN") else punishment_type.upper()
+                case_reason = f"({timeout_mins}m) {reason}" if case_action == "TIMEOUT" else reason
+                if case_action == "BAN":
+                    await case_store.deactivate_active_tempbans_async(guild.id, culprit.id)
+                await case_store.add_case_async(
+                    guild_id=guild.id,
+                    action=case_action,
+                    target_id=culprit.id,
+                    target_name=getattr(culprit, "name", str(culprit.id)),
+                    mod_id=mod_id,
+                    mod_name=mod_name,
+                    reason=case_reason,
+                )
+            except Exception:
+                pass
         return success
 
     async def handle_nuker_punishment(self, guild, culprit, reason):
@@ -2565,6 +2590,7 @@ class Security(commands.Cog):
                     self._raid_swept_map[gid] = swept_bucket
 
                 swept_now = 0
+                swept_records = []
                 for _, raider_id in list(wave):
                     last_sw = swept_bucket.get(raider_id, 0.0)
                     if last_sw and (now_m - last_sw) < 60.0:
@@ -2576,11 +2602,38 @@ class Security(commands.Cog):
                     try:
                         if action == "ban":
                             await raider.ban(reason="Anti-Raid: Mass join velocity surge.", delete_message_seconds=3600)
+                            swept_records.append((raider, "BAN", "Anti-Raid: Mass join velocity surge."))
                         elif action == "timeout":
                             await raider.timeout(datetime.timedelta(minutes=tm), reason="Anti-Raid: Mass join velocity surge.")
+                            swept_records.append((raider, "TIMEOUT", f"({tm}m) Anti-Raid: Mass join velocity surge."))
                         else:
                             await raider.kick(reason="Anti-Raid: Mass join velocity surge (wave swept).")
+                            swept_records.append((raider, "KICK", "Anti-Raid: Mass join velocity surge (wave swept)."))
                         swept_now += 1
+                    except Exception:
+                        pass
+
+                # Log swept raiders post-action so /case history includes Anti-Raid actions without slowing wave sweeps.
+                if swept_records and case_store is not None:
+                    try:
+                        bot_user = getattr(self.bot, "user", None)
+                        mod_id = bot_user.id if bot_user else 0
+                        mod_name = f"{bot_user.name} (Auto)" if bot_user else "Friday (Auto)"
+                        for r_member, r_act, r_reason in swept_records:
+                            try:
+                                if r_act == "BAN":
+                                    await case_store.deactivate_active_tempbans_async(guild.id, r_member.id)
+                                await case_store.add_case_async(
+                                    guild_id=guild.id,
+                                    action=r_act,
+                                    target_id=r_member.id,
+                                    target_name=getattr(r_member, "name", str(r_member.id)),
+                                    mod_id=mod_id,
+                                    mod_name=mod_name,
+                                    reason=r_reason,
+                                )
+                            except Exception:
+                                pass
                     except Exception:
                         pass
 
@@ -3156,16 +3209,19 @@ class Security(commands.Cog):
                 edit_author = after.author
                 if not isinstance(edit_author, discord.Member) and after.guild:
                     edit_author = after.guild.get_member(after.author.id) or after.author
+                media_channels = [str(x) for x in getattr(db, "media_channels", {}).get(str(after.guild.id), [])]
+                is_media_channel = str(after.channel.id) in media_channels
                 is_immune = (edit_author.id == after.guild.owner_id or edit_author.id == self.bot.user.id or self.is_whitelisted(after.guild, edit_author, feature="anti_gif"))
+                is_link_whitelisted = self.is_whitelisted(after.guild, edit_author, feature="anti_link")
                 has_embed_perm = self.member_has_embed_permission(edit_author, after.channel)
-                # If Anti-GIF is ON: block everyone except immune
+                # If Anti-GIF is ON: block everyone except immune / designated media channels
                 if anti_gif_cfg.get("enabled", False):
-                    if not is_immune:
+                    if not is_media_channel and not is_immune:
                         await self.safe_delete_violating_message(after, violation_label="GIF Content")
-                # If Anti-Link is ON (and Anti-GIF is OFF): honor allow_gifs + embed_links consistently
+                # If Anti-Link is ON (and Anti-GIF is OFF): honor allow_gifs, embed_links, media channels, and anti_link whitelist
                 elif anti_link_cfg.get("enabled", True):
                     allow_gifs_in_link = bool(anti_link_cfg.get("allow_gifs", True))
-                    if not is_immune and not (allow_gifs_in_link and has_embed_perm):
+                    if not is_media_channel and not is_immune and not is_link_whitelisted and not (allow_gifs_in_link and has_embed_perm):
                         await self.safe_delete_violating_message(after, violation_label="GIF Content")
 
     @commands.Cog.listener()

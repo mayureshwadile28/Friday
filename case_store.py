@@ -62,6 +62,10 @@ def _ensure_init():
         con.execute(
             "CREATE INDEX IF NOT EXISTS idx_cases_tempban ON cases (action, active, expires_at)"
         )
+        # Safe additive schema migration for existing data/cases.db files
+        cols = [r["name"] for r in con.execute("PRAGMA table_info(cases)").fetchall()]
+        if "updated_by" not in cols:
+            con.execute("ALTER TABLE cases ADD COLUMN updated_by TEXT NOT NULL DEFAULT ''")
         con.commit()
     _initialized = True
 
@@ -132,15 +136,17 @@ def get_case(guild_id, case_id: int) -> Optional[dict]:
             return dict(row) if row else None
 
 
-def get_user_history(guild_id, target_id, limit: int = 10) -> tuple[list[dict], dict]:
+def get_user_history(guild_id, target_id, limit: int = 10, offset: int = 0) -> tuple[list[dict], dict]:
     gid = str(guild_id)
     tid = str(target_id)
+    lim = max(1, min(int(limit), 25))
+    off = max(0, int(offset))
     with _db_lock:
         _ensure_init()
         with _connect() as con:
             rows = con.execute(
-                "SELECT * FROM cases WHERE guild_id = ? AND target_id = ? ORDER BY case_id DESC LIMIT ?",
-                (gid, tid, max(1, min(limit, 25))),
+                "SELECT * FROM cases WHERE guild_id = ? AND target_id = ? ORDER BY case_id DESC LIMIT ? OFFSET ?",
+                (gid, tid, lim, off),
             ).fetchall()
             counts_rows = con.execute(
                 "SELECT action, COUNT(*) AS cnt FROM cases WHERE guild_id = ? AND target_id = ? GROUP BY action",
@@ -150,15 +156,16 @@ def get_user_history(guild_id, target_id, limit: int = 10) -> tuple[list[dict], 
             return [dict(r) for r in rows], counts
 
 
-def update_reason(guild_id, case_id: int, new_reason: str) -> Optional[dict]:
+def update_reason(guild_id, case_id: int, new_reason: str, updated_by: str = "") -> Optional[dict]:
     gid = str(guild_id)
     clean_reason = (str(new_reason or "")).strip()[:500]
+    clean_by = (str(updated_by or "")).strip()[:100]
     with _db_lock:
         _ensure_init()
         with _connect() as con:
             cur = con.execute(
-                "UPDATE cases SET reason = ? WHERE guild_id = ? AND case_id = ?",
-                (clean_reason, gid, int(case_id)),
+                "UPDATE cases SET reason = ?, updated_by = ? WHERE guild_id = ? AND case_id = ?",
+                (clean_reason, clean_by, gid, int(case_id)),
             )
             con.commit()
             if (cur.rowcount or 0) == 0:
@@ -194,6 +201,21 @@ def mark_case_inactive(guild_id, case_id: int):
             con.commit()
 
 
+def deactivate_active_tempbans(guild_id, target_id) -> int:
+    """Marks any active TEMPBAN cases for (guild_id, target_id) inactive so stale timers never lift manual bans."""
+    gid = str(guild_id)
+    tid = str(target_id)
+    with _db_lock:
+        _ensure_init()
+        with _connect() as con:
+            cur = con.execute(
+                "UPDATE cases SET active = 0 WHERE guild_id = ? AND target_id = ? AND action = 'TEMPBAN' AND active = 1",
+                (gid, tid),
+            )
+            con.commit()
+            return int(cur.rowcount or 0)
+
+
 def delete_guild_cases(guild_id) -> int:
     gid = str(guild_id)
     with _db_lock:
@@ -216,12 +238,12 @@ async def get_case_async(guild_id, case_id: int) -> Optional[dict]:
     return await asyncio.to_thread(get_case, guild_id, case_id)
 
 
-async def get_user_history_async(guild_id, target_id, limit: int = 10) -> tuple[list[dict], dict]:
-    return await asyncio.to_thread(get_user_history, guild_id, target_id, limit)
+async def get_user_history_async(guild_id, target_id, limit: int = 10, offset: int = 0) -> tuple[list[dict], dict]:
+    return await asyncio.to_thread(get_user_history, guild_id, target_id, limit, offset)
 
 
-async def update_reason_async(guild_id, case_id: int, new_reason: str) -> Optional[dict]:
-    return await asyncio.to_thread(update_reason, guild_id, case_id, new_reason)
+async def update_reason_async(guild_id, case_id: int, new_reason: str, updated_by: str = "") -> Optional[dict]:
+    return await asyncio.to_thread(update_reason, guild_id, case_id, new_reason, updated_by)
 
 
 async def get_expired_tempbans_async(now_ts: Optional[float] = None) -> list[dict]:
@@ -230,3 +252,7 @@ async def get_expired_tempbans_async(now_ts: Optional[float] = None) -> list[dic
 
 async def mark_case_inactive_async(guild_id, case_id: int):
     return await asyncio.to_thread(mark_case_inactive, guild_id, case_id)
+
+
+async def deactivate_active_tempbans_async(guild_id, target_id) -> int:
+    return await asyncio.to_thread(deactivate_active_tempbans, guild_id, target_id)
