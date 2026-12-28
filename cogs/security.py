@@ -100,14 +100,23 @@ class AntiPurgeDecisionView(discord.ui.View):
         ))
 
 class Security(commands.Cog):
-    @staticmethod
-    def _is_dangerous_role(r) -> bool:
+    DANGEROUS_PERM_NAMES = (
+        "administrator", "manage_guild", "ban_members", "kick_members",
+        "manage_roles", "manage_channels", "manage_webhooks",
+        "moderate_members", "mention_everyone",
+    )
+
+    @classmethod
+    def _is_dangerous_role(cls, r) -> bool:
         p = r.permissions
-        return bool(
-            p.administrator or p.manage_guild or p.ban_members or p.kick_members
-            or p.manage_roles or p.manage_channels or p.manage_webhooks
-            or p.moderate_members or p.mention_everyone
-        )
+        return any(bool(getattr(p, name, False)) for name in cls.DANGEROUS_PERM_NAMES)
+
+    @classmethod
+    def _newly_added_dangerous_perms(cls, before_perms, after_perms) -> list[str]:
+        return [
+            name for name in cls.DANGEROUS_PERM_NAMES
+            if getattr(after_perms, name, False) and not getattr(before_perms, name, False)
+        ]
 
     def __init__(self, bot):
         self.bot = bot
@@ -154,8 +163,8 @@ class Security(commands.Cog):
         # (prevents false positives on "backup.zip", "clip.mov", "my.work", "ok.top")
         self.link_regex = re.compile(
             r"(?:https?://|www\.)[^\s]+|"
-            r"\b[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.(?:xyz|gift|gifts|ru|su|tk|ml|ga|cf|gq|loan|pw|ws|cc)(?:/[^\s]*)?\b|"
-            r"\b[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.(?:top|click|club|site|online|shop|store|bio|work|rest|zip|mov)/[^\s]+",
+            r"\b[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.(?:xyz|gift|gifts|ru|su|tk|ml|ga|cf|gq|loan|pw|ws)(?:/[^\s]*)?\b|"
+            r"\b[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.(?:top|click|club|site|online|shop|store|bio|work|rest|zip|mov|cc)/[^\s]+",
             re.IGNORECASE
         )
 
@@ -2185,11 +2194,11 @@ class Security(commands.Cog):
         gid = str(guild.id)
         antinuke_on = db.antinuke_active.get(gid, True)
         
-        # 1. Anti-Nuke: Check dangerous permissions added (synced with _is_dangerous_role!)
-        had_dangerous = self._is_dangerous_role(before)
-        has_dangerous = self._is_dangerous_role(after)
-        
-        if not had_dangerous and has_dangerous:
+        # 1. Anti-Nuke: Check ANY newly added dangerous permission (closes bypass on roles
+        # that already held mention_everyone / moderate_members!)
+        newly_added_dangerous = self._newly_added_dangerous_perms(before.permissions, after.permissions)
+
+        if newly_added_dangerous:
             entry = await self.get_recent_audit_entry(guild, discord.AuditLogAction.role_update, target_id=after.id)
             culprit = entry.user if entry else None
             is_immune = bool(culprit and self.is_whitelisted(guild, culprit, feature="dangerous_perms"))
@@ -2202,10 +2211,11 @@ class Security(commands.Cog):
                 except Exception:
                     pass
 
+            added_label = ", ".join(f"`{p.replace('_', ' ').title()}`" for p in newly_added_dangerous)
             mod_str = self.format_actor(entry, "Unknown / Unverified")
             embed = discord.Embed(
                 title="⚠️ Dangerous Role Permission Escalation" if not is_immune else "🛡️ Role Permissions Modified",
-                description=f"**Role:** {after.mention}\n**Updated By:** {mod_str}\n**Added:** Administrator/Management Permissions{' (Reverted)' if reverted else ''}",
+                description=f"**Role:** {after.mention}\n**Updated By:** {mod_str}\n**Added:** {added_label}{' (Reverted)' if reverted else ''}",
                 color=discord.Color.red() if (antinuke_on and not is_immune) else discord.Color.blue(),
                 timestamp=discord.utils.utcnow()
             )
@@ -2216,7 +2226,7 @@ class Security(commands.Cog):
                 rule = cfg.get("instant", {}).get("dangerous_perms", {})
                 if rule.get("enabled", True):
                     tm = rule.get("timeout_mins", 10)
-                    await self.execute_punishment(guild, culprit, rule.get("punishment", "strip_roles"), "Instant Punishment: Dangerous role permission update.", log_channel="audit-antinuke", timeout_mins=tm, feature="dangerous_perms")
+                    await self.execute_punishment(guild, culprit, rule.get("punishment", "strip_roles"), f"Instant Punishment: Dangerous role permission escalation ({', '.join(newly_added_dangerous)}).", log_channel="audit-antinuke", timeout_mins=tm, feature="dangerous_perms")
             return
 
         # 2. General Role Permission Updates Log
@@ -2893,8 +2903,9 @@ class Security(commands.Cog):
                         # If the message contains ONLY GIF links:
                         # Members with embed_links permission (or anti_gif whitelisted) are ALLOWED to send GIFs!
                         # Members WITHOUT embed_links permission are DELETED and WARNED!
-                        if is_only_gif and (has_embed_perm or is_gif_whitelisted):
-                            pass  # GIF authorized by role's Embed Links permission
+                        allow_gifs_in_link = bool(anti_link_cfg.get("allow_gifs", True))
+                        if is_only_gif and ((allow_gifs_in_link and has_embed_perm) or is_gif_whitelisted):
+                            pass  # GIF authorized by allow_gifs + role's Embed Links permission
                         else:
                             deleted = await self.safe_delete_violating_message(message, violation_label="External Link" if non_gif_links else "GIF Link")
                             try:

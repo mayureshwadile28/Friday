@@ -388,7 +388,7 @@ class Moderation(commands.Cog):
     async def unban(self, interaction: discord.Interaction, user: str, reason: str = "Pardoned."):
         if not await self.require_mod_permission(interaction, "ban_members", "Ban Members"):
             return
-        await interaction.response.defer(ephemeral=False)
+        await interaction.response.defer(ephemeral=True)
         guild = interaction.guild
         gid = str(interaction.guild.id)
         target_user = None
