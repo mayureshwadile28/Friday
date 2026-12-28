@@ -2910,7 +2910,11 @@ class Security(commands.Cog):
                             deleted = await self.safe_delete_violating_message(message, violation_label="External Link" if non_gif_links else "GIF Link")
                             try:
                                 if is_only_gif:
-                                    resp_tpl = "🎞️ {member}, you need the **Embed Links** permission to send GIFs in this server."
+                                    resp_tpl = (
+                                        "🎞️ {member}, GIF links are not allowed in this server."
+                                        if not allow_gifs_in_link
+                                        else "🎞️ {member}, you need the **Embed Links** permission to send GIFs in this server."
+                                    )
                                 else:
                                     resp_tpl = db.custom_responses.get(gid, {}).get("security_link_warn", "🔗 {member}, external links are not allowed in this server.")
                                 warn_text = resp_tpl.replace("{member}", author.mention)
@@ -3158,9 +3162,10 @@ class Security(commands.Cog):
                 if anti_gif_cfg.get("enabled", False):
                     if not is_immune:
                         await self.safe_delete_violating_message(after, violation_label="GIF Content")
-                # If Anti-Link is ON (and Anti-GIF is OFF): block members who lack embed_links
+                # If Anti-Link is ON (and Anti-GIF is OFF): honor allow_gifs + embed_links consistently
                 elif anti_link_cfg.get("enabled", True):
-                    if not is_immune and not has_embed_perm:
+                    allow_gifs_in_link = bool(anti_link_cfg.get("allow_gifs", True))
+                    if not is_immune and not (allow_gifs_in_link and has_embed_perm):
                         await self.safe_delete_violating_message(after, violation_label="GIF Content")
 
     @commands.Cog.listener()
