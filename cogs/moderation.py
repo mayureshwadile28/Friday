@@ -1481,12 +1481,11 @@ class Moderation(commands.Cog):
             "timestamp": now_ts
         }
         db.warnings[gid][uid].append(warn_entry)
-        db.save_data()
         total_warns = len(db.warnings[gid][uid])
         case_id = await self._log_case(interaction.guild.id, "WARN", member, interaction.user, reason)
         if case_id:
             warn_entry["case_id"] = case_id
-            db.save_data()
+        db.save_data()
         case_line = f"\n• **Case ID:** `#{case_id}`" if case_id else ""
 
         # Send DM BEFORE escalating (at 7 warns a kick removes the mutual guild, which would block DMs!)
