@@ -184,9 +184,181 @@ async def setup_hook():
 bot.setup_hook = setup_hook
 
 
+import asyncio
+import json
+import signal
+import time
+
+RESTART_NOTICE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "restart_notice.json")
+_RESTART_WARN_EMOJI = "<a:fr_warn:1585976161035354253>"
+_RESTART_TOOLS_EMOJI = "<:fr_tools:1585991690592976958>"
+_RESTART_OK_EMOJI = "<a:fr_check_ok:1585975987219341414>"
+_RESTART_COLOR = discord.Color(0xF2C9B2)
+
+
+def _group_guilds_by_owner(bot_ref):
+    grouped = {}
+    for g in list(getattr(bot_ref, "guilds", []) or []):
+        oid = getattr(g, "owner_id", None)
+        if not oid:
+            continue
+        bucket = grouped.setdefault(int(oid), {"owner": getattr(g, "owner", None), "guilds": []})
+        if bucket["owner"] is None and getattr(g, "owner", None) is not None:
+            bucket["owner"] = g.owner
+        bucket["guilds"].append(g.name)
+    return grouped
+
+
+async def _notify_owners_restarting(bot_ref):
+    """DMs every unique server owner (once per owner) when Friday shuts down for restart."""
+    if getattr(bot_ref, "_restart_notified", False):
+        return
+    bot_ref._restart_notified = True
+    grouped = _group_guilds_by_owner(bot_ref)
+    if not grouped:
+        return
+
+    now_ts = time.time()
+    sent_records = []
+
+    async def _send_one(oid: int, info: dict):
+        owner = info["owner"] or bot_ref.get_user(oid)
+        if owner is None:
+            try:
+                owner = await bot_ref.fetch_user(oid)
+            except Exception:
+                return
+        names_list = ", ".join(f"**{n}**" for n in info["guilds"][:8])
+        if len(info["guilds"]) > 8:
+            names_list += f" (+{len(info['guilds']) - 8} more)"
+        emb = discord.Embed(
+            title=f"{_RESTART_WARN_EMOJI} Friday Is Restarting",
+            description=(
+                f"{_RESTART_TOOLS_EMOJI} Friday is restarting for a quick update or maintenance.\n\n"
+                f"• **Affected Server(s):** {names_list}\n"
+                f"• **Status:** Temporarily offline — please watch your server until she reconnects!"
+            ),
+            color=_RESTART_COLOR,
+            timestamp=discord.utils.utcnow(),
+        )
+        emb.set_footer(text="Friday • Restart Notification (auto-updates when back online)")
+        try:
+            msg = await owner.send(embed=emb)
+            sent_records.append({
+                "owner_id": oid,
+                "channel_id": msg.channel.id,
+                "message_id": msg.id,
+                "guilds": info["guilds"][:8],
+                "total_guilds": len(info["guilds"]),
+                "ts": now_ts,
+            })
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(*(_send_one(oid, info) for oid, info in grouped.items()), return_exceptions=True),
+            timeout=6.0,
+        )
+    except asyncio.TimeoutError:
+        pass
+
+    if sent_records:
+        try:
+            os.makedirs(os.path.dirname(RESTART_NOTICE_PATH), exist_ok=True)
+            with open(RESTART_NOTICE_PATH, "w", encoding="utf-8") as f:
+                json.dump(sent_records, f)
+            print(f"📢 [Restart Notice] Notified {len(sent_records)} unique server owner(s) before shutdown.")
+        except Exception as e:
+            print(f"⚠️ [Restart Notice] Could not save state: {e}")
+
+
+async def _mark_restart_complete(bot_ref):
+    """Edits the restart DM in-place to confirm Friday is back online (zero double-DM spam)."""
+    if not os.path.exists(RESTART_NOTICE_PATH):
+        return
+    try:
+        with open(RESTART_NOTICE_PATH, "r", encoding="utf-8") as f:
+            records = json.load(f)
+    except Exception:
+        records = []
+    try:
+        os.remove(RESTART_NOTICE_PATH)
+    except Exception:
+        pass
+
+    now_ts = time.time()
+    async def _edit_one(rec: dict):
+        if now_ts - float(rec.get("ts", 0)) > 600:
+            return
+        ch_id = rec.get("channel_id")
+        msg_id = rec.get("message_id")
+        if not ch_id or not msg_id:
+            return
+        downtime = max(1, int(now_ts - float(rec.get("ts", now_ts))))
+        guilds_list = rec.get("guilds") or []
+        names_list = ", ".join(f"**{n}**" for n in guilds_list) or "your server"
+        total = int(rec.get("total_guilds", len(guilds_list)))
+        if total > len(guilds_list):
+            names_list += f" (+{total - len(guilds_list)} more)"
+        emb = discord.Embed(
+            title=f"{_RESTART_OK_EMOJI} Friday Is Back Online",
+            description=(
+                f"All security protections and commands are active again!\n\n"
+                f"• **Server(s):** {names_list}\n"
+                f"• **Downtime:** `~{downtime}s`"
+            ),
+            color=discord.Color.from_rgb(16, 185, 129),
+            timestamp=discord.utils.utcnow(),
+        )
+        emb.set_footer(text="Friday • Online & Protecting")
+        try:
+            ch = bot_ref.get_channel(int(ch_id)) or await bot_ref.fetch_channel(int(ch_id))
+            msg = await ch.fetch_message(int(msg_id))
+            await msg.edit(embed=emb)
+        except Exception:
+            pass
+
+    if records:
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*(_edit_one(r) for r in records), return_exceptions=True),
+                timeout=8.0,
+            )
+            print(f"✅ [Restart Notice] Updated {len(records)} owner DM(s) to Back Online.")
+        except Exception:
+            pass
+
+
+def _install_restart_signal_handlers(bot_ref):
+    """Installs SIGTERM/SIGINT handlers (Linux systemd) to notify owners before bot.close()."""
+    if getattr(bot_ref, "_restart_hooks_installed", False):
+        return
+    bot_ref._restart_hooks_installed = True
+    loop = asyncio.get_running_loop()
+
+    async def _graceful_shutdown(sig_name: str):
+        print(f"🛑 Received {sig_name} — notifying server owners before restart...")
+        try:
+            await _notify_owners_restarting(bot_ref)
+        except Exception as e:
+            print(f"⚠️ [Restart Notice] Shutdown notify error: {e}")
+        await bot_ref.close()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, lambda s=sig: asyncio.create_task(_graceful_shutdown(s.name)))
+        except (NotImplementedError, RuntimeError):
+            pass
+
+
 @bot.event
 async def on_ready():
     print(f'System online: {bot.user.name} is connected to Discord!')
+
+    # Install systemd SIGTERM/SIGINT restart DM hooks and update any previous restart DMs to Online
+    _install_restart_signal_handlers(bot)
+    asyncio.create_task(_mark_restart_complete(bot))
 
     # Clean online presence (removes streaming card from profile)
     try:
