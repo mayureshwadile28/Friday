@@ -2409,9 +2409,9 @@ class Security(commands.Cog):
         # Ban / mitigate FIRST + queue guaranteed auto-restore!
         # Deleting the active Quarantined role itself is always an instant Anti-Nuke trigger even if role_delete limit > 1.
         is_q_role_del = (str(db.data.get("quarantine_role_ids", {}).get(gid, "")) == str(role.id))
+        if is_q_role_del and culprit and (culprit.id == guild.owner_id or culprit.id == self.bot.user.id or self.is_whitelisted(guild, culprit)):
+            is_q_role_del = False
         if db.antinuke_active.get(gid, True) and culprit and (is_q_role_del or not self.is_whitelisted(guild, culprit, feature="role_delete")):
-            if is_q_role_del and (culprit.id == guild.owner_id or culprit.id == self.bot.user.id or self.is_whitelisted(guild, culprit)):
-                is_q_role_del = False
             ev_key = getattr(entry, "id", None) or f"role_delete:{role.id}"
             triggered = self.record_action_and_check(guild.id, culprit.id, 'role_delete', event_key=ev_key)
             if triggered or is_q_role_del:
@@ -2549,11 +2549,25 @@ class Security(commands.Cog):
                     await self.execute_punishment(guild, culprit, rule.get("punishment", "strip_roles"), f"Instant Punishment: Dangerous role permission escalation ({', '.join(newly_added_dangerous)}).", log_channel="audit-antinuke", timeout_mins=tm, feature="dangerous_perms")
             return
 
-        # 2. General Role Permission Updates Log
+        # 2. General Role Permission Updates Log (+ Quarantine role zero-perm lock!)
         if before.permissions.value != after.permissions.value:
             entry = await self.get_recent_audit_entry(guild, discord.AuditLogAction.role_update, target_id=after.id)
             culprit = entry.user if entry else None
             mod_str = culprit.mention if culprit else "Unknown / Unverified"
+
+            is_q_role_upd = (str(db.data.get("quarantine_role_ids", {}).get(gid, "")) == str(after.id))
+            if antinuke_on and is_q_role_upd and after.permissions.value != 0 and culprit and culprit.id != guild.owner_id and culprit.id != self.bot.user.id and not self.is_whitelisted(guild, culprit):
+                try:
+                    await after.edit(permissions=discord.Permissions.none(), reason="Anti-Nuke: Quarantined role must have zero permissions.")
+                except Exception:
+                    pass
+                await self.log_security_event(guild, "audit-antinuke", discord.Embed(
+                    title="🔒 Quarantined Role Permissions Reverted",
+                    description=f"**Role:** {after.mention}\n**Updated By:** {mod_str}\nNon-empty permission bits added to the Quarantined role were reverted to `0`.",
+                    color=discord.Color.orange(),
+                    timestamp=discord.utils.utcnow()
+                ))
+                return
 
             added_perms = [p.replace('_', ' ').title() for p, val in after.permissions if val and not getattr(before.permissions, p)]
             revoked_perms = [p.replace('_', ' ').title() for p, val in before.permissions if val and not getattr(after.permissions, p)]
