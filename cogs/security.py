@@ -12,7 +12,8 @@ from database import db
 import live_monitor
 try:
     import case_store
-except Exception:
+except Exception as _cs_err:
+    print(f"⚠️ [Security] case_store unavailable; automated cases won't be logged: {_cs_err}")
     case_store = None
 
 CHANNELS_TO_CHECK = [
@@ -589,6 +590,7 @@ class Security(commands.Cog):
 
         del_secs = max(0, min(604800, int(delete_message_seconds or 0)))
         error_detail = None
+        no_op_strip = False
         try:
             for _attempt in range(2):
                 try:
@@ -608,8 +610,11 @@ class Security(commands.Cog):
                             dangerous_roles = [r for r in culprit.roles if not r.is_default() and self._is_dangerous_role(r) and r < guild.me.top_role]
                             if dangerous_roles:
                                 await culprit.remove_roles(*dangerous_roles, reason=reason)
+                            else:
+                                no_op_strip = True
                             success = True
                         else:
+                            no_op_strip = True
                             success = True
                     elif punishment_type == "timeout":
                         if isinstance(culprit, discord.Member):
@@ -708,7 +713,8 @@ class Security(commands.Cog):
         except Exception:
             pass
         # Record automated punishments in the unified case ledger strictly post-action (zero hot-path latency).
-        if success and case_store is not None and punishment_type in ("ban", "kick", "timeout", "strip_roles"):
+        # Skip no-op strip_roles when zero dangerous roles were actually removed.
+        if success and not no_op_strip and case_store is not None and punishment_type in ("ban", "kick", "timeout", "strip_roles"):
             try:
                 bot_user = getattr(self.bot, "user", None)
                 mod_id = bot_user.id if bot_user else 0

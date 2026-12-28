@@ -54,13 +54,16 @@ class PrefixBanConfirmView(discord.ui.View):
                 view=self
             )
 
+        # Defer immediately so slow member fetches, ban calls, or DB writes never hit Discord's 3s timeout.
+        await interaction.response.defer()
+
         # Re-verify hierarchy & presence in case anything changed during the 60s window
         target_member = guild.get_member(self.target.id)
         if target_member is None:
             try:
                 target_member = await guild.fetch_member(self.target.id)
             except discord.NotFound:
-                return await interaction.response.edit_message(
+                await interaction.edit_original_response(
                     embed=make_box_embed(
                         title="BAN CANCELLED",
                         description=f"{self.target.mention} (`{self.target.name}`) is no longer in the server.",
@@ -68,24 +71,32 @@ class PrefixBanConfirmView(discord.ui.View):
                     ),
                     view=self
                 )
+                self.stop()
+                return
             except Exception:
                 target_member = self.target
 
         if target_member.id == guild.owner_id:
-            return await interaction.response.edit_message(
+            await interaction.edit_original_response(
                 embed=make_box_embed(title="BAN BLOCKED", description="You cannot ban the server owner.", status="warning"),
                 view=self
             )
+            self.stop()
+            return
         if not self.is_owner and interaction.user.top_role <= target_member.top_role:
-            return await interaction.response.edit_message(
+            await interaction.edit_original_response(
                 embed=make_box_embed(title="BAN BLOCKED", description="You cannot ban someone with a higher or equal role hierarchy.", status="warning"),
                 view=self
             )
+            self.stop()
+            return
         if target_member.top_role >= guild.me.top_role:
-            return await interaction.response.edit_message(
+            await interaction.edit_original_response(
                 embed=make_box_embed(title="BAN BLOCKED", description="Friday's role hierarchy is not high enough to ban this user.", status="warning"),
                 view=self
             )
+            self.stop()
+            return
 
         try:
             await target_member.ban(reason=f"[Staff: {self.author.name} ({self.author.id})] via prefix: {self.reason}")
@@ -95,7 +106,7 @@ class PrefixBanConfirmView(discord.ui.View):
                 description="Failed to ban: Friday lacks **Ban Members** permission.",
                 status="warning"
             )
-            await interaction.response.edit_message(embed=embed, view=self)
+            await interaction.edit_original_response(embed=embed, view=self)
             self.stop()
             return
         except Exception as e:
@@ -104,7 +115,7 @@ class PrefixBanConfirmView(discord.ui.View):
                 description=f"Error banning member: `{e}`",
                 status="warning"
             )
-            await interaction.response.edit_message(embed=embed, view=self)
+            await interaction.edit_original_response(embed=embed, view=self)
             self.stop()
             return
 
@@ -128,7 +139,7 @@ class PrefixBanConfirmView(discord.ui.View):
             description=f"Successfully banned {target_member.mention} (`{target_member.name}`).\n\n{case_line}**Staff:** {self.author.mention}\n**Reason:** {self.reason}",
             status="danger"
         )
-        await interaction.response.edit_message(embed=embed, view=self)
+        await interaction.edit_original_response(embed=embed, view=self)
         self.stop()
 
     @discord.ui.button(label="No, Cancel", style=discord.ButtonStyle.secondary, custom_id="prefix_ban_no")
@@ -546,6 +557,10 @@ class Moderation(commands.Cog):
                 err_tpl = db.custom_responses.get(gid, {}).get("perm_err_ban", "Friday's role hierarchy is not high enough to ban this user.")
                 await reply_box(interaction, err_tpl.replace("{member}", member.mention), title="PERMISSION FAULT", status="danger", ephemeral=True)
                 return
+        bot_member = interaction.guild.me or interaction.guild.get_member(self.bot.user.id)
+        if bot_member and not bot_member.guild_permissions.ban_members:
+            await reply_box(interaction, "Friday lacks the **Ban Members** permission in this server.", title="PERMISSION FAULT", status="danger", ephemeral=True)
+            return
         await interaction.response.defer(ephemeral=False)
         try:
             await interaction.guild.ban(
@@ -599,6 +614,10 @@ class Moderation(commands.Cog):
             if bot_member and member.top_role >= bot_member.top_role:
                 await reply_box(interaction, "Friday's role hierarchy is not high enough to ban this user.", title="PERMISSION FAULT", status="danger", ephemeral=True)
                 return
+        bot_member = interaction.guild.me or interaction.guild.get_member(self.bot.user.id)
+        if bot_member and not bot_member.guild_permissions.ban_members:
+            await reply_box(interaction, "Friday lacks the **Ban Members** permission in this server.", title="PERMISSION FAULT", status="danger", ephemeral=True)
+            return
         await interaction.response.defer(ephemeral=False)
         expires_at = time.time() + secs
         try:
@@ -644,6 +663,9 @@ class Moderation(commands.Cog):
             await reply_box(interaction, "You cannot moderate someone with a higher or equal role.", title="HIERARCHY CONFLICT", status="danger", ephemeral=True)
             return
         bot_member = interaction.guild.me or interaction.guild.get_member(self.bot.user.id)
+        if bot_member and not bot_member.guild_permissions.ban_members:
+            await reply_box(interaction, "Friday lacks the **Ban Members** permission in this server.", title="PERMISSION FAULT", status="danger", ephemeral=True)
+            return
         if bot_member and member.top_role >= bot_member.top_role:
             await reply_box(interaction, "Friday's role hierarchy is not high enough to softban this user.", title="PERMISSION FAULT", status="danger", ephemeral=True)
             return
@@ -763,9 +785,27 @@ class Moderation(commands.Cog):
         )
         if not is_owner_or_admin:
             orig_mod_s = str(existing.get("mod_id", ""))
-            if orig_mod_s.isdigit():
-                orig_mod = interaction.guild.get_member(int(orig_mod_s))
-                if orig_mod and orig_mod.id != interaction.user.id and orig_mod.top_role >= interaction.user.top_role:
+            if orig_mod_s == str(interaction.guild.owner_id):
+                await reply_box(
+                    interaction,
+                    f"You cannot edit Case `#{case_id}` because it was issued by the **Server Owner**.",
+                    title="HIERARCHY CONFLICT",
+                    status="danger",
+                    ephemeral=True,
+                )
+                return
+            if orig_mod_s != str(interaction.user.id):
+                orig_mod = interaction.guild.get_member(int(orig_mod_s)) if orig_mod_s.isdigit() else None
+                if orig_mod is None:
+                    await reply_box(
+                        interaction,
+                        f"You cannot edit Case `#{case_id}` because the original moderator is no longer in this server (or it was created automatically). Ask an **Administrator** or the **Server Owner**.",
+                        title="HIERARCHY CONFLICT",
+                        status="danger",
+                        ephemeral=True,
+                    )
+                    return
+                if orig_mod.top_role >= interaction.user.top_role:
                     await reply_box(
                         interaction,
                         f"You cannot edit Case `#{case_id}` because it was issued by a moderator with an equal or higher role ({orig_mod.mention}).",
@@ -774,12 +814,44 @@ class Moderation(commands.Cog):
                         ephemeral=True,
                     )
                     return
+        old_reason = str(existing.get("reason", ""))
         updated_by = f"{interaction.user.name} ({interaction.user.id})"
         updated = await case_store.update_reason_async(interaction.guild.id, case_id, clean_reason, updated_by=updated_by)
         if not updated:
             await reply_box(interaction, f"Case `#{case_id}` was not found in this server.", title="CASE NOT FOUND", status="warning", ephemeral=True)
             return
         await reply_box(interaction, f"Updated **Case `#{case_id}`** (`{updated['action']}`) reason to:\n> {updated['reason']}", title="CASE UPDATED", status="success")
+
+        # Log old -> new reason diff to the relevant audit channel
+        try:
+            gid = str(interaction.guild.id)
+            logs_map = db.server_logs.get(gid, {})
+            act = str(updated.get("action", "")).upper()
+            if act in ("BAN", "TEMPBAN", "SOFTBAN", "UNBAN"):
+                ch_id = logs_map.get("audit-banned") or logs_map.get("audit-abuse")
+            elif act in ("TIMEOUT", "UNTIMEOUT"):
+                ch_id = logs_map.get("audit-timeouts") or logs_map.get("audit-abuse")
+            elif act == "STRIP_ROLES":
+                ch_id = logs_map.get("audit-antinuke") or logs_map.get("audit-abuse")
+            else:
+                ch_id = logs_map.get("audit-warns") or logs_map.get("audit-abuse")
+            if ch_id and str(ch_id).isdigit():
+                log_ch = self.bot.get_channel(int(ch_id))
+                if log_ch:
+                    diff_emb = make_box_embed(
+                        title=f"AUDIT: CASE #{case_id} REASON EDITED",
+                        description=(
+                            f"• **Action:** `{act}`\n"
+                            f"• **Target:** <@{updated['target_id']}> (`{updated['target_id']}`)\n"
+                            f"• **Edited By:** {interaction.user.mention} (`{updated_by}`)\n"
+                            f"• **Old Reason:** {old_reason[:400] or '*None*'}\n"
+                            f"• **New Reason:** {updated['reason'][:400]}"
+                        ),
+                        status="info",
+                    )
+                    await log_ch.send(embed=diff_emb, allowed_mentions=discord.AllowedMentions.none())
+        except Exception:
+            pass
 
     async def unban_autocomplete(self, interaction: discord.Interaction, current: str):
         choices = []
@@ -899,6 +971,8 @@ class Moderation(commands.Cog):
                 err_tpl = db.custom_responses.get(gid, {}).get("admin_timeout_err", "Cannot apply timeout to a server Administrator.")
                 return await reply_box(interaction, err_tpl.replace("{member}", member.mention), title="IMMUNITY RESTRICTION", status="warning", ephemeral=True)
             bot_member = interaction.guild.me or interaction.guild.get_member(self.bot.user.id)
+            if bot_member and not bot_member.guild_permissions.moderate_members:
+                return await reply_box(interaction, "Friday lacks the **Moderate Members** permission in this server.", title="PERMISSION FAULT", status="danger", ephemeral=True)
             if bot_member and member.top_role >= bot_member.top_role:
                 err_tpl = db.custom_responses.get(gid, {}).get("perm_err_timeout", "Friday's role hierarchy is not high enough to timeout this user.")
                 return await reply_box(interaction, err_tpl.replace("{member}", member.mention), title="PERMISSION FAULT", status="danger", ephemeral=True)
@@ -954,6 +1028,8 @@ class Moderation(commands.Cog):
                 return await reply_box(interaction, err_tpl.replace("{member}", member.mention), title="IMMUNITY RESTRICTION", status="warning", ephemeral=True)
 
             bot_member = interaction.guild.me or interaction.guild.get_member(self.bot.user.id)
+            if bot_member and not bot_member.guild_permissions.moderate_members:
+                return await reply_box(interaction, "Friday lacks the **Moderate Members** permission in this server.", title="PERMISSION FAULT", status="danger", ephemeral=True)
             if bot_member and member.top_role >= bot_member.top_role:
                 err_tpl = db.custom_responses.get(gid, {}).get("perm_err_timeout", "Friday's role hierarchy is not high enough to modify {member}'s timeout status.")
                 return await reply_box(interaction, err_tpl.replace("{member}", member.mention), title="PERMISSION FAULT", status="danger", ephemeral=True)
@@ -1307,6 +1383,9 @@ class Moderation(commands.Cog):
             return
 
         bot_member = interaction.guild.me or interaction.guild.get_member(self.bot.user.id)
+        if bot_member and not bot_member.guild_permissions.kick_members:
+            await reply_box(interaction, "Friday lacks the **Kick Members** permission in this server.", title="PERMISSION FAULT", status="danger", ephemeral=True)
+            return
         if bot_member and member.top_role >= bot_member.top_role:
             await reply_box(interaction, f"Friday cannot kick {member.mention} because their highest role is higher than Friday's top role.", title="HIERARCHY ERROR", status="error", ephemeral=True)
             return
@@ -1405,6 +1484,9 @@ class Moderation(commands.Cog):
         db.save_data()
         total_warns = len(db.warnings[gid][uid])
         case_id = await self._log_case(interaction.guild.id, "WARN", member, interaction.user, reason)
+        if case_id:
+            warn_entry["case_id"] = case_id
+            db.save_data()
         case_line = f"\n• **Case ID:** `#{case_id}`" if case_id else ""
 
         # Send DM BEFORE escalating (at 7 warns a kick removes the mutual guild, which would block DMs!)
@@ -1525,17 +1607,29 @@ class Moderation(commands.Cog):
 
         if warn_id is not None:
             initial_count = len(warn_list)
+            removed = [w for w in warn_list if w.get("warn_id") == warn_id]
             warn_list = [w for w in warn_list if w.get("warn_id") != warn_id]
             if len(warn_list) == initial_count:
                 await reply_box(interaction, f"Warning ID `#{warn_id}` was not found for {member.mention}.", title="WARNING NOT FOUND", status="warning", ephemeral=True)
                 return
             db.warnings[gid][uid] = warn_list
             db.save_data()
+            for r_warn in removed:
+                r_cid = r_warn.get("case_id")
+                if r_cid:
+                    try:
+                        await case_store.mark_case_inactive_async(gid, int(r_cid))
+                    except Exception:
+                        pass
             await reply_box(interaction, f"Successfully removed warning `#{warn_id}` from {member.mention}. Remaining warnings: `{len(warn_list)}`.", title="WARNING REMOVED", status="success")
         else:
             count = len(warn_list)
             db.warnings[gid][uid] = []
             db.save_data()
+            try:
+                await case_store.mark_user_warns_inactive_async(gid, uid)
+            except Exception:
+                pass
             await reply_box(interaction, f"Successfully cleared all **{count}** warning(s) for {member.mention}.", title="WARNINGS CLEARED", status="success")
 
     # ───────────────────── Voice Move Commands ─────────────────────

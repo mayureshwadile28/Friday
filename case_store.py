@@ -216,6 +216,21 @@ def deactivate_active_tempbans(guild_id, target_id) -> int:
             return int(cur.rowcount or 0)
 
 
+def mark_user_warns_inactive(guild_id, target_id) -> int:
+    """Marks all active WARN cases for (guild_id, target_id) inactive when warnings are cleared."""
+    gid = str(guild_id)
+    tid = str(target_id)
+    with _db_lock:
+        _ensure_init()
+        with _connect() as con:
+            cur = con.execute(
+                "UPDATE cases SET active = 0 WHERE guild_id = ? AND target_id = ? AND action = 'WARN' AND active = 1",
+                (gid, tid),
+            )
+            con.commit()
+            return int(cur.rowcount or 0)
+
+
 def delete_guild_cases(guild_id) -> int:
     gid = str(guild_id)
     with _db_lock:
@@ -256,3 +271,7 @@ async def mark_case_inactive_async(guild_id, case_id: int):
 
 async def deactivate_active_tempbans_async(guild_id, target_id) -> int:
     return await asyncio.to_thread(deactivate_active_tempbans, guild_id, target_id)
+
+
+async def mark_user_warns_inactive_async(guild_id, target_id) -> int:
+    return await asyncio.to_thread(mark_user_warns_inactive, guild_id, target_id)
