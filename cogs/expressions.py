@@ -70,11 +70,12 @@ def extract_emojis_from_string(text: str):
             })
 
     # 2. Match Discord CDN URLs: https://cdn.discordapp.com/emojis/<id>.<ext> or media.discordapp.net
-    cdn_matches = re.finditer(r'https?://(?:cdn|media)\.discordapp\.(?:com|net)/emojis/([0-9]+)\.(gif|png|webp|jpg|jpeg)(?:\?[^\s]*)?', text, re.IGNORECASE)
+    cdn_matches = re.finditer(r'https?://(?:cdn|media)\.discordapp\.(?:com|net)/emojis/([0-9]+)\.(gif|png|webp|jpg|jpeg)(\?[^\s]*)?', text, re.IGNORECASE)
     for m in cdn_matches:
         emoji_id = m.group(1)
         ext = m.group(2).lower()
-        is_animated = (ext == "gif")
+        query = (m.group(3) or "").lower()
+        is_animated = (ext == "gif") or ("animated=true" in query)
         if emoji_id not in seen:
             seen.add(emoji_id)
             name = f"emoji_{str(emoji_id)[-6:]}"
@@ -87,54 +88,79 @@ def extract_emojis_from_string(text: str):
 
     return results
 
+def _extract_rgba_frames(img_bytes: bytes, max_frames: int = 80):
+    """Extract RGBA frames + durations from GIF, APNG, or animated WebP bytes."""
+    frames = []
+    durations = []
+    with Image.open(io.BytesIO(img_bytes)) as im:
+        n_frames = int(getattr(im, "n_frames", 1) or 1)
+        step = max(1, (n_frames + max_frames - 1) // max_frames)
+        for idx in range(0, n_frames, step):
+            im.seek(idx)
+            f = im.copy().convert("RGBA")
+            dur = int(im.info.get("duration", 80) or 80)
+            durations.append(max(20, dur * step))
+            frames.append(f)
+    return frames, durations
+
 def optimize_emoji_bytes(img_bytes: bytes, is_animated: bool = False, max_bytes: int = 256 * 1024) -> bytes:
-    if len(img_bytes) <= max_bytes:
+    """Optimize static PNG or animated GIF/APNG/WebP emoji bytes (<= 256 KB) while preserving animation."""
+    try:
+        with Image.open(io.BytesIO(img_bytes)) as probe:
+            src_fmt = (probe.format or "").upper()
+            n_frames = int(getattr(probe, "n_frames", 1) or 1)
+            actually_anim = is_animated or n_frames > 1
+    except Exception:
         return img_bytes
 
-    if is_animated:
-        try:
-            with Image.open(io.BytesIO(img_bytes)) as im:
-                frames = []
-                durations = []
-                for frame_idx in range(getattr(im, "n_frames", 1)):
-                    im.seek(frame_idx)
-                    new_frame = im.copy().convert("RGBA")
-                    w, h = new_frame.size
-                    new_size = (max(32, int(w * 0.8)), max(32, int(h * 0.8)))
-                    new_frame = new_frame.resize(new_size, Image.Resampling.LANCZOS)
-                    frames.append(new_frame)
-                    durations.append(im.info.get("duration", 100))
+    # Already valid GIF emoji under 256 KB -> pass through untouched!
+    if actually_anim and src_fmt == "GIF" and len(img_bytes) <= max_bytes:
+        return img_bytes
+    if not actually_anim and len(img_bytes) <= max_bytes:
+        return img_bytes
 
+    if actually_anim:
+        try:
+            frames, durations = _extract_rgba_frames(img_bytes, max_frames=60)
+            if not frames:
+                return img_bytes
+            # Progressively shrink dimensions and/or skip frames (keeping real playback speed!)
+            for frame_step, max_dim in ((1, 128), (1, 108), (1, 96), (2, 96), (2, 80), (3, 72)):
+                sub_f = frames[::frame_step]
+                sub_d = [sum(durations[i:i + frame_step]) for i in range(0, len(durations), frame_step)]
+                resized = []
+                for fr in sub_f:
+                    rf = fr.copy()
+                    rf.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+                    resized.append(rf)
                 out_buf = io.BytesIO()
-                frames[0].save(
+                resized[0].save(
                     out_buf,
                     format="GIF",
                     save_all=True,
-                    append_images=frames[1:],
-                    duration=durations,
+                    append_images=resized[1:],
+                    duration=sub_d,
                     loop=0,
-                    optimize=True
+                    disposal=2,
+                    optimize=True,
                 )
                 optimized = out_buf.getvalue()
-                if len(optimized) < len(img_bytes):
+                if len(optimized) <= max_bytes:
                     return optimized
+            return img_bytes
         except Exception:
             return img_bytes
-        return img_bytes
 
     try:
         with Image.open(io.BytesIO(img_bytes)) as im:
             im = im.convert("RGBA")
-            w, h = im.size
-            if max(w, h) > 128:
+            if max(im.size) > 128:
                 im.thumbnail((128, 128), Image.Resampling.LANCZOS)
-
             out_buf = io.BytesIO()
             im.save(out_buf, format="PNG", optimize=True)
             optimized = out_buf.getvalue()
             if len(optimized) <= max_bytes:
                 return optimized
-
             im.thumbnail((96, 96), Image.Resampling.LANCZOS)
             out_buf = io.BytesIO()
             im.save(out_buf, format="PNG", optimize=True)
@@ -144,31 +170,62 @@ def optimize_emoji_bytes(img_bytes: bytes, is_animated: bool = False, max_bytes:
 
 
 def optimize_sticker_bytes(img_bytes: bytes, max_bytes: int = 512 * 1024, is_animated: bool = False) -> tuple[bytes, str]:
-    """Convert/resize image bytes into a Discord-valid 320x320 sticker (<= 512 KB). Returns (bytes, filename)."""
-    if is_animated:
+    """
+    Convert/resize image bytes into a Discord-valid 320x320 sticker (<= 512 KB).
+    Animated inputs (GIF/APNG/WebP) are encoded as TRUE APNG (`sticker.png`) so Discord ALWAYS animates them!
+    """
+    try:
+        with Image.open(io.BytesIO(img_bytes)) as probe:
+            n_frames = int(getattr(probe, "n_frames", 1) or 1)
+            actually_anim = is_animated or n_frames > 1
+    except Exception:
+        actually_anim = is_animated
+
+    if actually_anim:
         try:
-            with Image.open(io.BytesIO(img_bytes)) as im:
-                if getattr(im, "n_frames", 1) > 1:
-                    frames = []
-                    durations = []
-                    for idx in range(min(getattr(im, "n_frames", 1), 60)):
-                        im.seek(idx)
-                        f = im.copy().convert("RGBA")
-                        f.thumbnail((320, 320), Image.Resampling.LANCZOS)
+            frames, durations = _extract_rgba_frames(img_bytes, max_frames=50)
+            if len(frames) > 1:
+                # 1. Encode as Discord-native 320x320 APNG (progressive size reduction keeps animation!)
+                for frame_step, inner_dim, colors in (
+                    (1, 320, 0),
+                    (1, 240, 0),
+                    (2, 240, 0),
+                    (2, 180, 0),
+                    (2, 180, 128),
+                    (3, 160, 96),
+                    (3, 128, 64),
+                ):
+                    sub_f = frames[::frame_step]
+                    sub_d = [sum(durations[i:i + frame_step]) for i in range(0, len(durations), frame_step)]
+                    if len(sub_f) < 2:
+                        continue
+                    canvases = []
+                    for fr in sub_f:
+                        rf = fr.copy()
+                        rf.thumbnail((inner_dim, inner_dim), Image.Resampling.LANCZOS)
                         canvas = Image.new("RGBA", (320, 320), (0, 0, 0, 0))
-                        canvas.paste(f, ((320 - f.width) // 2, (320 - f.height) // 2), f)
-                        frames.append(canvas)
-                        durations.append(im.info.get("duration", 80))
+                        canvas.paste(rf, ((320 - rf.width) // 2, (320 - rf.height) // 2), rf)
+                        if colors > 0:
+                            canvas = canvas.convert("P", palette=Image.Palette.ADAPTIVE, colors=colors).convert("RGBA")
+                        canvases.append(canvas)
                     buf = io.BytesIO()
-                    frames[0].save(
-                        buf, format="GIF", save_all=True, append_images=frames[1:],
-                        duration=durations, loop=0, optimize=True
+                    canvases[0].save(
+                        buf,
+                        format="PNG",
+                        save_all=True,
+                        append_images=canvases[1:],
+                        duration=sub_d,
+                        loop=0,
+                        disposal=1,
+                        blend=0,
+                        optimize=True,
                     )
                     data = buf.getvalue()
                     if len(data) <= max_bytes:
-                        return data, "sticker.gif"
+                        return data, "sticker.png"
         except Exception:
             pass
+
     try:
         with Image.open(io.BytesIO(img_bytes)) as im:
             im = im.convert("RGBA")
@@ -271,6 +328,14 @@ class StealPreviewView(discord.ui.View):
         await interaction.response.defer()
         try:
             raw = await self._fetch_bytes()
+            is_anim = bool(self.item.get("animated", False))
+            # Auto-detect real animation from image bytes (covers APNG/GIF/WebP regardless of URL extension!)
+            try:
+                with Image.open(io.BytesIO(raw)) as _p:
+                    if int(getattr(_p, "n_frames", 1) or 1) > 1:
+                        is_anim = True
+            except Exception:
+                pass
             img_bytes = optimize_emoji_bytes(raw, is_animated=is_anim)
             name = sanitize_emoji_name(self.item["name"], str(self.item.get("id", "0000")))
             new_e = await self.guild.create_custom_emoji(
@@ -278,7 +343,7 @@ class StealPreviewView(discord.ui.View):
                 reason=f"Stolen via .steal by {interaction.user}"
             )
             self.cog.emoji_rate_tracker.setdefault(self.guild.id, []).append(time.time())
-            fmt = f"<{'a' if is_anim else ''}:{new_e.name}:{new_e.id}>"
+            fmt = f"<{'a' if getattr(new_e, 'animated', is_anim) else ''}:{new_e.name}:{new_e.id}>"
             emb = discord.Embed(
                 title=f"{CHECK_ICON}  Emoji Added",
                 description=f"Added {fmt} as **`:{new_e.name}:`**",
@@ -313,31 +378,23 @@ class StealPreviewView(discord.ui.View):
         try:
             raw = await self._fetch_bytes()
             is_anim = bool(self.item.get("animated", False))
+            try:
+                with Image.open(io.BytesIO(raw)) as _p:
+                    if int(getattr(_p, "n_frames", 1) or 1) > 1:
+                        is_anim = True
+            except Exception:
+                pass
             stk_bytes, stk_fname = optimize_sticker_bytes(raw, is_animated=is_anim)
             name = sanitize_emoji_name(self.item["name"], str(self.item.get("id", "0000"))).replace("_", " ")[:30]
             if len(name) < 2:
                 name = "Sticker"
-            try:
-                new_s = await self.guild.create_sticker(
-                    name=name,
-                    description=f"Added via Friday by {interaction.user.name}"[:100],
-                    emoji="🙂",
-                    file=discord.File(io.BytesIO(stk_bytes), filename=stk_fname),
-                    reason=f"Stolen via .steal by {interaction.user}"
-                )
-            except discord.HTTPException:
-                # If Discord rejected GIF sticker, retry as clean 320x320 static PNG
-                if stk_fname.endswith(".gif"):
-                    png_bytes, png_fname = optimize_sticker_bytes(raw, is_animated=False)
-                    new_s = await self.guild.create_sticker(
-                        name=name,
-                        description=f"Added via Friday by {interaction.user.name}"[:100],
-                        emoji="🙂",
-                        file=discord.File(io.BytesIO(png_bytes), filename=png_fname),
-                        reason=f"Stolen via .steal by {interaction.user}"
-                    )
-                else:
-                    raise
+            new_s = await self.guild.create_sticker(
+                name=name,
+                description=f"Added via Friday by {interaction.user.name}"[:100],
+                emoji="🙂",
+                file=discord.File(io.BytesIO(stk_bytes), filename=stk_fname),
+                reason=f"Stolen via .steal by {interaction.user}"
+            )
             emb = discord.Embed(
                 title=f"{CHECK_ICON}  Sticker Added",
                 description=f"Added sticker **{new_s.name}** (`{new_s.id}`)",
