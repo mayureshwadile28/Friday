@@ -382,19 +382,52 @@ YDL_OPTIONS = {
     'http_headers': DEFAULT_HEADERS,
 }
 
+def is_spotify_url(raw_url: str) -> bool:
+    """Strict hostname-based Spotify URL check (blocks attacker.com/?spotify.link=1 SSRF bypass)."""
+    if not raw_url or not isinstance(raw_url, str):
+        return False
+    u = raw_url.strip()
+    if not u.startswith(("http://", "https://")):
+        u = f"https://{u}"
+    try:
+        host = (urllib.parse.urlparse(u).hostname or "").strip().lower()
+    except Exception:
+        return False
+    return host in ("open.spotify.com", "play.spotify.com", "spotify.com", "spotify.link", "spoti.fi") or host.endswith(".spotify.com")
+
+
+async def is_safe_public_url_async(raw_url: str) -> Tuple[bool, str]:
+    """Non-blocking SSRF check (runs socket.getaddrinfo in a worker thread)."""
+    return await asyncio.to_thread(is_safe_public_url, raw_url)
+
+
 def resolve_spotify_url(url: str) -> Optional[dict]:
     """Robust zero-dependency Spotify resolver for tracks, albums, playlists, and shortlinks."""
     clean_url = url.strip()
     if not clean_url.startswith(("http://", "https://")):
         clean_url = f"https://{clean_url}"
+    if not is_spotify_url(clean_url):
+        return None
+    ok_u, _ = is_safe_public_url(clean_url)
+    if not ok_u:
+        return None
 
-    if "spotify.link" in clean_url or "spoti.fi" in clean_url:
+    try:
+        short_host = (urllib.parse.urlparse(clean_url).hostname or "").strip().lower()
+    except Exception:
+        short_host = ""
+    if short_host in ("spotify.link", "spoti.fi"):
         try:
             req = urllib.request.Request(clean_url, headers=DEFAULT_HEADERS)
             with urllib.request.urlopen(req, timeout=5) as resp:
-                clean_url = resp.geturl()
+                expanded = resp.geturl()
+            if is_spotify_url(expanded) and is_safe_public_url(expanded)[0]:
+                clean_url = expanded
+            else:
+                return None
         except Exception as e:
             print(f"[Music] Spotify shortlink expansion error: {e}")
+            return None
 
     m = re.search(r'spotify\.com/(?:intl-[a-z]+/)?(track|playlist|album)/([a-zA-Z0-9]+)', clean_url)
     if not m:
@@ -1021,24 +1054,18 @@ class MusicControlView(discord.ui.View):
                 vc.resume()
                 if cog and state:
                     cog.mark_resumed(state)
-                app_em = cog.get_ui_emoji("m_pause") if cog else None
-                button.emoji = app_em
-                button.label = "Pause" if app_em else "❚❚ Pause"
-                button.style = discord.ButtonStyle.secondary
             else:
                 vc.pause()
                 if cog and state:
                     cog.mark_paused(state)
-                app_em = cog.get_ui_emoji("m_play") if cog else None
-                button.emoji = app_em
-                button.label = "Resume" if app_em else "► Resume"
-                button.style = discord.ButtonStyle.success
 
+            # Build a FRESH view so we never mutate the globally registered singleton persistent view!
+            fresh_view = MusicControlView(cog, gid) if cog else None
             if cog:
-                await cog.refresh_now_playing_card(gid, message=interaction.message, view=self)
-            else:
+                await cog.refresh_now_playing_card(gid, message=interaction.message, view=fresh_view)
+            elif fresh_view:
                 try:
-                    await interaction.message.edit(view=self)
+                    await interaction.message.edit(view=fresh_view)
                 except Exception:
                     pass
         except Exception as e:
@@ -1088,10 +1115,8 @@ class MusicControlView(discord.ui.View):
             state = cog.get_state(gid)
             is_loop = not state.get("loop", False)
             state["loop"] = is_loop
-            has_em = button.emoji is not None
-            button.label = ("Looping" if has_em else "↻ Looping") if is_loop else ("Loop" if has_em else "↻ Loop")
-            button.style = discord.ButtonStyle.primary if is_loop else discord.ButtonStyle.secondary
-            await cog.refresh_now_playing_card(gid, message=interaction.message, view=self)
+            fresh_view = MusicControlView(cog, gid)
+            await cog.refresh_now_playing_card(gid, message=interaction.message, view=fresh_view)
         except Exception as e:
             print(f"[Music Button Error: loop] {e}")
 
@@ -1108,12 +1133,18 @@ class MusicControlView(discord.ui.View):
                 cog._next_play_token(state)
                 state["_stopping"] = True
                 cog._reset_guild_playback_state(state, clear_queue=True, clear_session=True)
+                cog._cancel_idle_timer(gid)
 
-            for child in self.children:
+            if vc and vc.channel and cog:
+                asyncio.create_task(cog.clear_voice_channel_status(vc.channel))
+
+            # Build a FRESH disabled view so we NEVER corrupt the singleton persistent view across guilds!
+            disabled_view = MusicControlView(cog, gid)
+            for child in disabled_view.children:
                 child.disabled = True
 
             try:
-                await interaction.message.edit(view=self)
+                await interaction.message.edit(view=disabled_view)
             except Exception:
                 pass
 
@@ -1145,7 +1176,7 @@ class MusicControlView(discord.ui.View):
             state = cog.get_state(gid)
             current_vol = state.get("volume", 1.0)
             new_vol = max(0.2, round(current_vol - 0.15, 2))
-            await cog.apply_volume(gid, new_vol, message=interaction.message, view=self)
+            await cog.apply_volume(gid, new_vol, message=interaction.message, view=MusicControlView(cog, gid))
             try:
                 await interaction.followup.send(embed=make_box_embed(title="Volume Lowered", description=f"Master volume adjusted to **{int(new_vol * 100)}%**.", status="audio"), ephemeral=True)
             except Exception:
@@ -1168,7 +1199,7 @@ class MusicControlView(discord.ui.View):
             state = cog.get_state(gid)
             current_vol = state.get("volume", 1.0)
             new_vol = min(2.0, round(current_vol + 0.15, 2))
-            await cog.apply_volume(gid, new_vol, message=interaction.message, view=self)
+            await cog.apply_volume(gid, new_vol, message=interaction.message, view=MusicControlView(cog, gid))
             try:
                 await interaction.followup.send(embed=make_box_embed(title="Volume Raised", description=f"Master volume adjusted to **{int(new_vol * 100)}%**.", status="audio"), ephemeral=True)
             except Exception:
@@ -1292,11 +1323,8 @@ class MusicControlView(discord.ui.View):
             new_auto = not state.get("autoplay", False)
             state["autoplay"] = new_auto
 
-            has_em = button.emoji is not None
-            button.label = ("Auto: ON" if has_em else "∞ Auto: ON") if new_auto else ("Autoplay" if has_em else "∞ Auto")
-            button.style = discord.ButtonStyle.primary if new_auto else discord.ButtonStyle.secondary
-
-            await cog.refresh_now_playing_card(gid, message=interaction.message, view=self)
+            fresh_view = MusicControlView(cog, gid)
+            await cog.refresh_now_playing_card(gid, message=interaction.message, view=fresh_view)
 
             if new_auto:
                 cur = state.get("current")
@@ -1500,11 +1528,12 @@ class QueueItemView(discord.ui.View):
                 state["queue"].remove(self.song)
 
             state["queue"].insert(0, self.song)
+            state["loop"] = False
             state["_intentional_skip"] = True
             state["_rapid_fail_count"] = 0
 
             if vc.is_playing() or vc.is_paused():
-                asyncio.get_event_loop().run_in_executor(None, vc.stop)
+                vc.stop()
 
             for child in self.children:
                 child.disabled = True
@@ -1643,7 +1672,7 @@ class Music(commands.Cog):
             self.music_card_updater.start()
         asyncio.create_task(self.load_app_emojis())
 
-    def cog_unload(self):
+    async def cog_unload(self):
         if self.music_card_updater.is_running():
             self.music_card_updater.cancel()
         for t in self._idle_tasks.values():
@@ -1651,7 +1680,10 @@ class Music(commands.Cog):
                 t.cancel()
         self._idle_tasks.clear()
         if self._http_session and not self._http_session.closed:
-            asyncio.create_task(self._http_session.close())
+            try:
+                await self._http_session.close()
+            except Exception:
+                pass
 
     def _get_http_session(self) -> aiohttp.ClientSession:
         if self._http_session is None or self._http_session.closed:
@@ -2128,7 +2160,7 @@ class Music(commands.Cog):
             state["session_requester_id"] = req.id
 
     def can_control_member(self, guild_id: int, guild: Optional[discord.Guild], user: discord.abc.User, extra_owner_id: Optional[int] = None) -> tuple[bool, str]:
-        """Allow only the track/session requester, Server Administrators, or the Server Owner."""
+        """Allow Server Owner, Administrators, or requester in VC (unlocks controls if requester left VC)."""
         if guild and guild.owner_id == user.id:
             return True, ""
         perms = getattr(user, "guild_permissions", None)
@@ -2137,6 +2169,13 @@ class Music(commands.Cog):
 
         state = self.get_state(guild_id)
         vc = guild.voice_client if guild else None
+        bot_vc = getattr(vc, "channel", None) if (vc and vc.is_connected()) else None
+        user_vc = getattr(getattr(user, "voice", None), "channel", None)
+
+        # Prevent remote hijacking: non-admin callers must be inside Friday's voice channel.
+        if bot_vc and (not user_vc or user_vc.id != bot_vc.id):
+            return False, f"You must be in {bot_vc.mention} to use these music controls."
+
         is_active = bool(
             state.get("current")
             or state.get("_starting_playback")
@@ -2156,10 +2195,15 @@ class Music(commands.Cog):
             if not owner_id:
                 owner_id = state.get("session_requester_id")
 
-        if not owner_id:
+        if not owner_id or owner_id == user.id:
             return True, ""
-        if owner_id == user.id:
-            return True, ""
+
+        # If the original requester left VC, don't trap everyone else listening in the channel!
+        if bot_vc and guild:
+            req_member = guild.get_member(owner_id)
+            req_vc = getattr(getattr(req_member, "voice", None), "channel", None) if req_member else None
+            if not req_vc or req_vc.id != bot_vc.id:
+                return True, ""
 
         owner_mention = f"<@{owner_id}>"
         return False, f"Only {owner_mention}, a **Server Administrator**, or the **Server Owner** can use these music controls."
@@ -2809,6 +2853,18 @@ class Music(commands.Cog):
         except Exception:
             return []
 
+    def _evict_dead_url(self, query_or_url: str = "", bad_url: str = ""):
+        """Remove expired/403 CDN entries from both track and YT stream caches so retries re-resolve."""
+        q_key = (query_or_url or "").strip().lower()
+        if q_key:
+            self._track_cache.pop(q_key, None)
+            _YT_STREAM_CACHE.pop(q_key, None)
+        if bad_url:
+            for k in [k for k, v in self._track_cache.items() if isinstance(v[1], dict) and v[1].get("url") == bad_url]:
+                self._track_cache.pop(k, None)
+            for k in [k for k, v in _YT_STREAM_CACHE.items() if isinstance(v[1], dict) and v[1].get("url") == bad_url]:
+                _YT_STREAM_CACHE.pop(k, None)
+
     async def extract_audio_info(self, query: str, title_hint: Optional[str] = None, required_artist: Optional[str] = None):
         """Extract high-fidelity stream URL prioritizing original studio tracks with fast source routing."""
         cache_key = (query or "").strip().lower()
@@ -3225,7 +3281,7 @@ class Music(commands.Cog):
 
             eff_required_artist = (required_artist or "").strip() or None
             search_title = query
-            is_spotify = is_url and any(s in query.lower() for s in ("spotify.com", "spotify.link", "spoti.fi"))
+            is_spotify = is_url and is_spotify_url(query)
             if is_spotify:
                 sp_data = resolve_spotify_url(query)
                 if sp_data and sp_data.get("search_query"):
@@ -3270,6 +3326,8 @@ class Music(commands.Cog):
 
             yt_attempted = False
             yt_succeeded = False
+            yt_saw_rate_limit = False
+            _RL_MARKERS = ("not a bot", "429", "too many requests", "sign in to confirm")
             if not yt_in_cooldown:
                 yt_attempted = True
                 if active_cookie_path:
@@ -3280,6 +3338,8 @@ class Music(commands.Cog):
                             print(f"[Music] Resolved via YouTube (authenticated): {res_cookie.get('title')}")
                             return res_cookie
                     except Exception as e_cook:
+                        if any(mk in str(e_cook).lower() for mk in _RL_MARKERS):
+                            yt_saw_rate_limit = True
                         print(f"[Music] YouTube cookie extraction note: {e_cook}")
 
                 try:
@@ -3289,6 +3349,8 @@ class Music(commands.Cog):
                         print(f"[Music] Resolved via YouTube: {yt_res.get('title')}")
                         return yt_res
                 except Exception as e1:
+                    if any(mk in str(e1).lower() for mk in _RL_MARKERS):
+                        yt_saw_rate_limit = True
                     print(f"[Music] YouTube extraction note: {e1}")
 
                 # Single fast cookie-less Android client fallback over IPv4
@@ -3304,12 +3366,15 @@ class Music(commands.Cog):
                         print(f"[Music] Resolved via YouTube (android client): {yt_alt.get('title')}")
                         return yt_alt
                 except Exception as e_alt:
+                    if any(mk in str(e_alt).lower() for mk in _RL_MARKERS):
+                        yt_saw_rate_limit = True
                     print(f"[Music] YouTube alt client note: {e_alt}")
 
-                if yt_attempted and not yt_succeeded:
-                    # Cooldown YouTube for 5 min so subsequent tracks start instantly via JioSaavn/SoundCloud
+                if yt_attempted and not yt_succeeded and yt_saw_rate_limit:
+                    # Only trip the global 5-min YouTube cooldown on actual rate-limit / bot-check errors,
+                    # NOT when a single user pastes a deleted, private, or geo-blocked link.
                     self._yt_cooldown_until = time.time() + 300.0
-                    print("[Music] YouTube unavailable — routing directly to JioSaavn/SoundCloud for 5 minutes.")
+                    print("[Music] YouTube rate-limited — routing directly to JioSaavn/SoundCloud for 5 minutes.")
 
             # CRITICAL: Never pass raw YouTube URLs into SoundCloud / JioSaavn keyword search
             fallback_text = title_hint.strip() if title_hint else search_title
@@ -3431,27 +3496,44 @@ class Music(commands.Cog):
             pass
         return fallback
 
+    @staticmethod
+    def _process_thumbnail_bytes(data: bytes, size: int) -> Image.Image:
+        raw = Image.open(io.BytesIO(data)).convert("RGBA")
+        w, h = raw.size
+        side = min(w, h)
+        left = (w - side) // 2
+        top = (h - side) // 2
+        cropped = raw.crop((left, top, left + side, top + side))
+        resized = cropped.resize((size, size), Image.Resampling.LANCZOS)
+        mask = Image.new("L", (size, size), 0)
+        ImageDraw.Draw(mask).rounded_rectangle((0, 0, size - 1, size - 1), radius=20, fill=255)
+        out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        out.paste(resized, (0, 0), mask)
+        return out
+
     async def _fetch_song_thumbnail(self, thumb_url: Optional[str], size: int = 204) -> Image.Image:
-        """Fetch, center-crop, and round-mask the track thumbnail; fallback to vinyl emblem."""
-        if thumb_url and isinstance(thumb_url, str) and thumb_url.startswith(("http://", "https://")) and is_safe_public_url(thumb_url)[0]:
+        """Fetch (redirect-checked + 5 MB capped), center-crop, and round-mask thumbnail off the event loop."""
+        MAX_THUMB_BYTES = 5 * 1024 * 1024
+        if thumb_url and isinstance(thumb_url, str) and thumb_url.startswith(("http://", "https://")):
+            cur_url = thumb_url
             try:
                 session = self._get_http_session()
-                async with session.get(thumb_url, timeout=aiohttp.ClientTimeout(total=5)) as resp:
-                    if resp.status == 200:
-                        data = await resp.read()
-                        raw = Image.open(io.BytesIO(data)).convert("RGBA")
-                        # Center-crop square (removes YouTube 16:9 black letterbox bars nicely)
-                        w, h = raw.size
-                        side = min(w, h)
-                        left = (w - side) // 2
-                        top = (h - side) // 2
-                        cropped = raw.crop((left, top, left + side, top + side))
-                        resized = cropped.resize((size, size), Image.Resampling.LANCZOS)
-                        mask = Image.new("L", (size, size), 0)
-                        ImageDraw.Draw(mask).rounded_rectangle((0, 0, size - 1, size - 1), radius=20, fill=255)
-                        out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-                        out.paste(resized, (0, 0), mask)
-                        return out
+                for _hop in range(4):
+                    safe_ok, _ = await is_safe_public_url_async(cur_url)
+                    if not safe_ok:
+                        break
+                    async with session.get(cur_url, timeout=aiohttp.ClientTimeout(total=5), allow_redirects=False) as resp:
+                        if resp.status in (301, 302, 303, 307, 308):
+                            loc = resp.headers.get("Location")
+                            if not loc:
+                                break
+                            cur_url = urllib.parse.urljoin(cur_url, loc)
+                            continue
+                        if resp.status == 200:
+                            data = await resp.content.read(MAX_THUMB_BYTES + 1)
+                            if len(data) <= MAX_THUMB_BYTES and data:
+                                return await asyncio.to_thread(self._process_thumbnail_bytes, data, size)
+                        break
             except Exception:
                 pass
 
@@ -3463,32 +3545,7 @@ class Music(commands.Cog):
         fd.ellipse((size // 2 - 7, size // 2 - 7, size // 2 + 7, size // 2 + 7), fill=(18, 20, 28, 255))
         return fallback
 
-    async def _get_music_card_base(self, song: Song, guild_id: Optional[int]) -> Tuple[Image.Image, Tuple[int, int, int], Tuple[int, int, int], float, float, float, bool]:
-        """Build or reuse cached blurred/dimmed background + album art so 10s ticks stay <10ms."""
-        W, H = 860, 260
-        gid_str = str(guild_id) if guild_id else ""
-        bg_raw_path = getattr(db, "music_card_backgrounds", {}).get(gid_str) if gid_str else None
-        bg_path = resolve_music_card_background(bg_raw_path)
-        bg_mtime = os.path.getmtime(bg_path) if bg_path and os.path.exists(bg_path) else 0
-        thumb_url = getattr(song, "thumbnail", None) or ""
-        cache_key = (gid_str, bg_path or "", bg_mtime, thumb_url)
-
-        state = self.get_state(guild_id) if guild_id else None
-        cached = state.get("_card_cache") if state else None
-        if cached and cached.get("key") == cache_key:
-            return (
-                cached["base_img"],
-                cached["accent_rgb"],
-                cached["text_rgb"],
-                cached["h"],
-                cached["s"],
-                cached["v"],
-                cached["has_custom_bg"],
-            )
-
-        thumb_size = 204
-        thumb_img = await self._fetch_song_thumbnail(thumb_url, size=thumb_size)
-
+    def _build_card_base_sync(self, thumb_img: Image.Image, bg_path: Optional[str], W: int, H: int, thumb_size: int):
         raw_bg = None
         bg_img = None
         container_alpha = 160
@@ -3501,8 +3558,6 @@ class Music(commands.Cog):
                 cx, cy = (nw - W) // 2, (nh - H) // 2
                 raw_bg = resized.crop((cx, cy, cx + W, cy + H))
                 blurred = raw_bg.filter(ImageFilter.GaussianBlur(radius=4))
-
-                # Auto-dim bright backgrounds so text & progress bar always stay legible
                 mean_lum = ImageStat.Stat(raw_bg.convert("L")).mean[0]
                 if mean_lum > 140:
                     dim_factor = max(0.55, 0.85 - ((mean_lum - 140) / 180.0))
@@ -3530,7 +3585,6 @@ class Music(commands.Cog):
             d_bg.ellipse((-70, -70, 260, 260), fill=(ar, ag, ab, 45))
             d_bg.ellipse((W - 220, H - 200, W + 90, H + 90), fill=(ar // 2, ag // 2, ab, 35))
 
-        # Frosted glass outer frame
         overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         od = ImageDraw.Draw(overlay)
         container_fill = (10, 12, 18, container_alpha) if has_custom_bg else (20, 22, 30, 215)
@@ -3543,7 +3597,6 @@ class Music(commands.Cog):
         )
         base_img = Image.alpha_composite(bg_img, overlay)
 
-        # Album art glow ring + paste on left
         ax, ay = 28, 28
         glow_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         gd = ImageDraw.Draw(glow_layer)
@@ -3553,6 +3606,36 @@ class Music(commands.Cog):
         base_img.paste(thumb_img, (ax, ay), thumb_img)
         bd = ImageDraw.Draw(base_img)
         bd.rounded_rectangle((ax, ay, ax + thumb_size - 1, ay + thumb_size - 1), radius=20, outline=(text_rgb[0], text_rgb[1], text_rgb[2], 220), width=2)
+        return base_img, accent_rgb, text_rgb, h_a, s_a, v_a, has_custom_bg
+
+    async def _get_music_card_base(self, song: Song, guild_id: Optional[int]) -> Tuple[Image.Image, Tuple[int, int, int], Tuple[int, int, int], float, float, float, bool]:
+        """Build or reuse cached blurred/dimmed background + album art off the event loop."""
+        W, H = 860, 260
+        gid_str = str(guild_id) if guild_id else ""
+        bg_raw_path = getattr(db, "music_card_backgrounds", {}).get(gid_str) if gid_str else None
+        bg_path = resolve_music_card_background(bg_raw_path)
+        bg_mtime = os.path.getmtime(bg_path) if bg_path and os.path.exists(bg_path) else 0
+        thumb_url = getattr(song, "thumbnail", None) or ""
+        cache_key = (gid_str, bg_path or "", bg_mtime, thumb_url)
+
+        state = self.get_state(guild_id) if guild_id else None
+        cached = state.get("_card_cache") if state else None
+        if cached and cached.get("key") == cache_key:
+            return (
+                cached["base_img"],
+                cached["accent_rgb"],
+                cached["text_rgb"],
+                cached["h"],
+                cached["s"],
+                cached["v"],
+                cached["has_custom_bg"],
+            )
+
+        thumb_size = 204
+        thumb_img = await self._fetch_song_thumbnail(thumb_url, size=thumb_size)
+        base_img, accent_rgb, text_rgb, h_a, s_a, v_a, has_custom_bg = await asyncio.to_thread(
+            self._build_card_base_sync, thumb_img, bg_path, W, H, thumb_size
+        )
 
         if state is not None:
             state["_card_cache"] = {
@@ -3982,12 +4065,15 @@ class Music(commands.Cog):
                     )
             except Exception as e:
                 print(f"[Music] Playback error on '{next_song.title}': {e}. Attempting stream refresh...")
-                if not getattr(next_song, "_refreshed", False):
-                    next_song._refreshed = True
+                self._evict_dead_url(next_song.webpage_url or next_song.title, bad_url=getattr(next_song, "url", ""))
+                last_ref = float(getattr(next_song, "_refreshed_at", 0.0) or 0.0)
+                if (time.monotonic() - last_ref) > 60.0:
+                    next_song._refreshed_at = time.monotonic()
                     try:
                         fresh_info = await self.extract_audio_info(next_song.webpage_url or next_song.title)
                         next_song.url = fresh_info['url']
-                        state["queue"].insert(0, next_song)
+                        if not state.get("loop") and next_song not in state["queue"]:
+                            state["queue"].insert(0, next_song)
                     except Exception as ref_err:
                         print(f"[Music] Stream refresh failed for '{next_song.title}': {ref_err}")
                 self.play_next(guild_id, expected_token=new_token, rapid_fail=True)
@@ -4179,7 +4265,7 @@ class Music(commands.Cog):
                 )
             )
         if music.startswith(("http://", "https://")):
-            ok_u, err_u = is_safe_public_url(music)
+            ok_u, err_u = await is_safe_public_url_async(music)
             if not ok_u:
                 return await send_fn(embed=make_box_embed(title="BLOCKED URL", description=err_u, status="danger"))
 
@@ -4208,7 +4294,7 @@ class Music(commands.Cog):
             state["loop"] = False
 
         spotify_batch = None
-        if any(s in music.lower() for s in ("spotify.com", "spotify.link", "spoti.fi")):
+        if is_spotify_url(music):
             sp_res = await asyncio.to_thread(resolve_spotify_url, music)
             if sp_res:
                 if sp_res.get("type") in ("playlist", "album") and sp_res.get("tracks"):
@@ -4243,24 +4329,14 @@ class Music(commands.Cog):
             uploader=song_info.get('uploader', '')
         )
 
-        if vc.is_playing() or vc.is_paused():
-            try:
-                pos = self.enqueue_user_song(state, song)
-            except ValueError as q_err:
-                return await send_fn(embed=make_box_embed(title="QUEUE FULL", description=str(q_err), status="warning"))
-            mins, secs = divmod(song.duration or 0, 60)
-            embed = discord.Embed(
-                title="◈  ADDED TO QUEUE",
-                description=f"• **[{song.title}]({song.webpage_url})**\n• ◈ **Position:** `#{pos}`  •  ◷ **Duration:** `{mins:02d}m {secs:02d}s`\n• ◈ **Requested by:** {member.mention}",
-                color=discord.Color.from_rgb(139, 92, 246)
-            )
-            if song.thumbnail:
-                embed.set_thumbnail(url=song.thumbnail)
-            embed.set_footer(text=f"Queue length: {pos} tracks • Friday High-Fidelity Audio")
-            view = QueueItemView(self, guild.id, song)
-            await send_fn(embed=embed, view=view)
-        else:
-            async with self._get_play_lock(guild.id):
+        queued_pos = None
+        async with self._get_play_lock(guild.id):
+            if vc.is_playing() or vc.is_paused() or state.get("_starting_playback"):
+                try:
+                    queued_pos = self.enqueue_user_song(state, song)
+                except ValueError as q_err:
+                    return await send_fn(embed=make_box_embed(title="QUEUE FULL", description=str(q_err), status="warning"))
+            else:
                 state["current"] = song
                 self._record_requester(state, song)
                 state["_rapid_fail_count"] = 0
@@ -4272,12 +4348,11 @@ class Music(commands.Cog):
                 try:
                     vol = state.get("volume", 1.0)
                     f_key = state.get("filter", "studio")
-                    # Pre-buffer packet #1 BEFORE vc.play() so AudioPlayer's wall-clock timer doesn't
-                    # fall behind during HTTPS connect and burst the first 1-3s at 2x speed!
                     source, prime_err = await self._prime_audio_source(
                         guild.id, song, 0, f_key, vol, song.url
                     )
                     if source is None:
+                        self._evict_dead_url(song.webpage_url or music, bad_url=song.url)
                         raise RuntimeError(prime_err or "Failed to initialize audio stream")
                     state["transformer"] = source
 
@@ -4286,7 +4361,6 @@ class Music(commands.Cog):
                     self.reset_track_timer(state)
                     state["_playback_started_at"] = time.time()
                     state["last_played"] = song
-                    # Start audio FIRST immediately; render panel in background!
                     vc.play(source, after=after_play)
                     if state.get("autoplay") and not state.get("queue") and not int(getattr(song, "duration", 0) or 0):
                         asyncio.create_task(self.ensure_autoplay_queued(guild.id))
@@ -4303,6 +4377,19 @@ class Music(commands.Cog):
                     self.play_next(guild.id, expected_token=new_token, rapid_fail=True)
                 finally:
                     state["_starting_playback"] = False
+
+        if queued_pos is not None:
+            mins, secs = divmod(song.duration or 0, 60)
+            embed = discord.Embed(
+                title="◈  ADDED TO QUEUE",
+                description=f"• **[{song.title}]({song.webpage_url})**\n• ◈ **Position:** `#{queued_pos}`  •  ◷ **Duration:** `{mins:02d}m {secs:02d}s`\n• ◈ **Requested by:** {member.mention}",
+                color=discord.Color.from_rgb(139, 92, 246)
+            )
+            if song.thumbnail:
+                embed.set_thumbnail(url=song.thumbnail)
+            embed.set_footer(text=f"Queue length: {queued_pos} tracks • Friday High-Fidelity Audio")
+            view = QueueItemView(self, guild.id, song)
+            await send_fn(embed=embed, view=view)
 
         if spotify_batch:
             asyncio.create_task(self._enqueue_spotify_batch(guild.id, spotify_batch, member))
@@ -4326,7 +4413,7 @@ class Music(commands.Cog):
             )
             return
         if music_clean.startswith(("http://", "https://")):
-            ok_u, err_u = is_safe_public_url(music_clean)
+            ok_u, err_u = await is_safe_public_url_async(music_clean)
             if not ok_u:
                 await reply_box(interaction, err_u, title="BLOCKED URL", status="danger", ephemeral=True)
                 return
@@ -4451,7 +4538,7 @@ class Music(commands.Cog):
             state["loop"] = False
             state["_intentional_skip"] = True
             state["_rapid_fail_count"] = 0
-            asyncio.get_event_loop().run_in_executor(None, vc.stop)
+            vc.stop()
             await _send_prefix(embed=make_box_embed(title="TRACK SKIPPED", description="Skipped current track.", status="info"))
         elif cmd_name == "stop":
             self._next_play_token(state)
@@ -4461,7 +4548,7 @@ class Music(commands.Cog):
             if vc and (vc.is_playing() or vc.is_paused()):
                 if vc.channel:
                     await self.clear_voice_channel_status(vc.channel)
-                asyncio.get_event_loop().run_in_executor(None, vc.stop)
+                vc.stop()
             await _send_prefix(embed=make_box_embed(title="PLAYBACK STOPPED", description="Playback stopped and queue cleared.", status="danger"))
         elif cmd_name == "pause":
             if vc and vc.is_playing():
@@ -4560,7 +4647,7 @@ class Music(commands.Cog):
         state["loop"] = False
         state["_intentional_skip"] = True
         state["_rapid_fail_count"] = 0
-        asyncio.get_event_loop().run_in_executor(None, vc.stop)
+        vc.stop()
         msg = self.get_resp(interaction.guild_id, "music_skipped", "Skipped current track to the next song in queue.")
         await reply_box(interaction, msg, title="TRACK SKIPPED", status="info")
 
@@ -4707,7 +4794,7 @@ class Music(commands.Cog):
         if vc and (vc.is_playing() or vc.is_paused()):
             if vc.channel:
                 await self.clear_voice_channel_status(vc.channel)
-            asyncio.get_event_loop().run_in_executor(None, vc.stop)
+            vc.stop()
             msg = self.get_resp(interaction.guild_id, "music_stopped", "Playback stopped and queue cleared.")
             await reply_box(interaction, msg, title="PLAYBACK STOPPED", status="danger")
         else:
@@ -4783,6 +4870,7 @@ class Music(commands.Cog):
         else:
             state["queue"] = [s for s in state.get("queue", []) if not getattr(s, "is_autoplay", False)]
             desc = "Autoplay disabled. Playback will stop once the current queue finishes."
+        await self.refresh_now_playing_card(interaction.guild_id, view=MusicControlView(self, interaction.guild_id))
         await reply_box(
             interaction,
             desc,
