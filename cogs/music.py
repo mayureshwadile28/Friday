@@ -1852,10 +1852,11 @@ class Music(commands.Cog):
             host = (urllib.parse.urlparse(stream_url).hostname or "").strip().lower()
         except Exception:
             host = ""
-        trusted_suffixes = (".googlevideo.com", ".saavncdn.com", ".sndcdn.com", ".jiosaavn.com", ".soundcloud.com", ".cloudfront.net", ".youtube.com")
+        trusted_suffixes = (".googlevideo.com", ".saavncdn.com", ".sndcdn.com", ".jiosaavn.com", ".soundcloud.com", ".youtube.com")
         if any(host == s.lstrip(".") or host.endswith(s) for s in trusted_suffixes):
             return stream_url
         cur_url = stream_url
+        resolved_non_redirect = False
         try:
             session = self._get_http_session()
             for _hop in range(4):
@@ -1866,14 +1867,19 @@ class Music(commands.Cog):
                     if resp.status in (301, 302, 303, 307, 308):
                         loc = resp.headers.get("Location")
                         if not loc:
-                            break
+                            raise ValueError("Blocked incomplete redirect response from stream URL.")
                         cur_url = urllib.parse.urljoin(cur_url, loc)
                         continue
+                    resolved_non_redirect = True
                     break
         except ValueError:
             raise
-        except Exception:
-            pass
+        except asyncio.TimeoutError:
+            raise ValueError("Stream URL redirect check timed out.")
+        except Exception as probe_err:
+            raise ValueError(f"Stream URL redirect check failed: {probe_err}")
+        if not resolved_non_redirect:
+            raise ValueError("Blocked stream URL: exceeded maximum redirect hops.")
         ok_final, reason_final = await is_safe_public_url_async(cur_url)
         if not ok_final:
             raise ValueError(f"Blocked unsafe stream URL: {reason_final}")
@@ -4750,6 +4756,8 @@ class Music(commands.Cog):
             await reply_box(interaction, "Please specify a volume percentage between 1% and 200%.", title="INVALID VOLUME", status="warning", ephemeral=True)
             return
 
+        # Defer before apply_volume because crossing 100% or leaving Opus copy restarts/primes FFmpeg.
+        await interaction.response.defer(ephemeral=False)
         new_vol = round(percent / 100.0, 2)
         await self.apply_volume(interaction.guild.id, new_vol)
 
