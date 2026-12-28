@@ -2351,21 +2351,20 @@ class Music(commands.Cog):
             elapsed = min(float(duration), elapsed)
         return elapsed
 
+    def _get_headphone_markup(self, guild: Optional[discord.Guild]) -> str:
+        """Resolve Friday's animated fr_headphone emoji (guild emoji -> App Emoji -> fallback ID)."""
+        hp_emoji = discord.utils.get(getattr(guild, "emojis", ()), name="fr_headphone") if guild else None
+        if hp_emoji is None:
+            hp_emoji = self._app_emojis.get("fr_headphone")
+        return str(hp_emoji) if hp_emoji is not None else "<a:fr_headphone:1586007307018440714>"
+
     async def set_voice_channel_status(self, channel: Optional[discord.VoiceChannel], status: str):
         if not channel or not isinstance(channel, discord.VoiceChannel):
             return
         route = discord.http.Route('PUT', '/channels/{channel_id}/voice-status', channel_id=channel.id)
         # Strip old leading unicode symbols so fr_headphone renders cleanly on the left
         clean_status = status.lstrip("✦♪♫🎵🎧 ").strip()[:440]
-        # Resolve fr_headphone dynamically: prefer guild emoji (always renders in VC status),
-        # then Friday's loaded Application Emoji, then the known animated fallback ID.
-        hp_emoji = discord.utils.get(getattr(channel.guild, "emojis", ()), name="fr_headphone")
-        if hp_emoji is None:
-            hp_emoji = self._app_emojis.get("fr_headphone")
-        if hp_emoji is not None:
-            hp_markup = str(hp_emoji)
-        else:
-            hp_markup = "<a:fr_headphone:1586007307018440714>"
+        hp_markup = self._get_headphone_markup(channel.guild)
 
         # Discord's PUT /channels/{id}/voice-status only reads `status` (it silently ignores
         # emoji_id/emoji_name with 204), so embed the custom emoji markup directly in `status`.
@@ -4402,6 +4401,21 @@ class Music(commands.Cog):
         if not vc.is_playing() and not vc.is_paused() and not state.get("queue"):
             state["loop"] = False
 
+        # Instant feedback so users never think Friday ignored the command during the ~4-8s lookup.
+        fetching_msg = None
+        try:
+            hp_markup = self._get_headphone_markup(guild)
+            fetching_msg = await send_fn(content=f"{hp_markup} Friday is fetching your music, please hold on…")
+        except Exception:
+            fetching_msg = None
+
+        async def _clear_fetching_msg():
+            if fetching_msg is not None:
+                try:
+                    await fetching_msg.delete()
+                except Exception:
+                    pass
+
         spotify_batch = None
         if is_spotify_url(music):
             sp_res = await asyncio.to_thread(resolve_spotify_url, music)
@@ -4420,6 +4434,7 @@ class Music(commands.Cog):
         try:
             song_info = await self.extract_audio_info(music)
         except Exception as e:
+            await _clear_fetching_msg()
             return await send_fn(
                 embed=make_box_embed(
                     title="AUDIO RETRIEVAL FAILED",
@@ -4444,6 +4459,7 @@ class Music(commands.Cog):
                 try:
                     queued_pos = self.enqueue_user_song(state, song)
                 except ValueError as q_err:
+                    await _clear_fetching_msg()
                     return await send_fn(embed=make_box_embed(title="QUEUE FULL", description=str(q_err), status="warning"))
             else:
                 state["current"] = song
@@ -4478,8 +4494,10 @@ class Music(commands.Cog):
                         status_title = f"{song.title}"[:48]
                         asyncio.create_task(self.set_voice_channel_status(vc.channel, status_title))
 
+                    await _clear_fetching_msg()
                     asyncio.create_task(self._send_now_playing_panel(guild.id, song, vol, send_fn, new_token))
                 except Exception as e:
+                    await _clear_fetching_msg()
                     await send_fn(
                         embed=make_box_embed(title="STREAM ERROR", description=f"Error initializing audio stream: {e}", status="danger")
                     )
@@ -4488,6 +4506,7 @@ class Music(commands.Cog):
                     state["_starting_playback"] = False
 
         if queued_pos is not None:
+            await _clear_fetching_msg()
             mins, secs = divmod(song.duration or 0, 60)
             embed = discord.Embed(
                 title="◈  ADDED TO QUEUE",
