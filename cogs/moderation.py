@@ -542,21 +542,65 @@ def _compute_role_target_position(position_key: str, ceiling: int, guild: discor
     return ceiling
 
 
+ROLE_NAMED_COLORS = {
+    "red": 0xEF4444, "crimson": 0xDC2626, "darkred": 0x991B1B, "lightred": 0xFCA5A5, "maroon": 0x800000,
+    "pink": 0xEC4899, "hotpink": 0xFF69B4, "babypink": 0xF9A8D4, "lightpink": 0xFBCFE8, "darkpink": 0xBE185D,
+    "rose": 0xF43F5E, "magenta": 0xD946EF, "fuchsia": 0xE879F9,
+    "brown": 0x964B00, "darkbrown": 0x5C3317, "lightbrown": 0xB5651D, "chocolate": 0x7B3F00,
+    "coffee": 0x6F4E37, "tan": 0xD2B48C, "beige": 0xF5F5DC, "peach": 0xF2C9B2, "fridaypeach": 0xF2C9B2,
+    "orange": 0xF97316, "darkorange": 0xC2410C, "lightorange": 0xFDBA74, "coral": 0xFF7F50, "amber": 0xF59E0B,
+    "gold": 0xEAB308, "yellow": 0xFACC15, "lightyellow": 0xFEF08A, "lemon": 0xFFF44F, "cream": 0xFFFDD0,
+    "lime": 0x84CC16, "green": 0x22C55E, "emerald": 0x10B981, "mint": 0x6EE7B7, "lightgreen": 0x86EFAC,
+    "darkgreen": 0x166534, "forest": 0x228B22, "olive": 0x808000, "sage": 0x9CAF88,
+    "teal": 0x14B8A6, "cyan": 0x06B6D4, "aqua": 0x00FFFF, "turquoise": 0x40E0D0,
+    "sky": 0x38BDF8, "skyblue": 0x38BDF8, "babyblue": 0x93C5FD, "lightblue": 0x60A5FA,
+    "blue": 0x3B82F6, "royalblue": 0x4169E1, "darkblue": 0x1E3A8A, "navy": 0x000080, "blurple": 0x5865F2,
+    "indigo": 0x6366F1, "purple": 0x8B5CF6, "violet": 0x7C3AED, "darkpurple": 0x581C87,
+    "lavender": 0xC4B5FD, "lilac": 0xC8A2C8, "plum": 0x8E4585,
+    "white": 0xF8FAFC, "silver": 0xCBD5E1, "grey": 0x64748B, "gray": 0x64748B,
+    "lightgrey": 0x94A3B8, "lightgray": 0x94A3B8, "darkgrey": 0x334155, "darkgray": 0x334155,
+    "slate": 0x475569, "charcoal": 0x1F2937, "black": 0x0F172A,
+}
+
+
 def _parse_hex_color(raw: str) -> Optional[int]:
-    clean = (raw or "").strip().lstrip("#")
-    if len(clean) == 3 and all(c in "0123456789abcdefABCDEF" for c in clean):
-        clean = "".join(c * 2 for c in clean)
-    if len(clean) != 6 or not all(c in "0123456789abcdefABCDEF" for c in clean):
+    """Parse hex codes (#F2C9B2, fff) OR human color names (red, brown, pink) OR swatch numbers (1-12)."""
+    parsed = _parse_role_color(raw)
+    return parsed[0] if parsed is not None else None
+
+
+def _parse_role_color(raw: str) -> Optional[Tuple[int, str]]:
+    clean = (raw or "").strip()
+    if not clean:
         return None
-    return int(clean, 16)
+    # 1. Swatch number 1..12 matching the visual palette
+    if clean.isdigit():
+        idx = int(clean)
+        swatches = [p for p in ROLE_COLOR_PRESETS if p[2] is not None]
+        if 1 <= idx <= len(swatches):
+            lbl, _k, val = swatches[idx - 1]
+            return val, f"{lbl} (#{val:06X})"
+    # 2. Named color (case-insensitive, ignores spaces/hyphens/underscores)
+    norm_name = re.sub(r'[\s_\-]+', '', clean.lower())
+    if norm_name in ROLE_NAMED_COLORS:
+        val = ROLE_NAMED_COLORS[norm_name]
+        return val, f"{clean.title()} (#{val:06X})"
+    # 3. Hex code (#RRGGBB or #RGB)
+    hex_clean = clean.lstrip("#")
+    if len(hex_clean) == 3 and all(c in "0123456789abcdefABCDEF" for c in hex_clean):
+        hex_clean = "".join(c * 2 for c in hex_clean)
+    if len(hex_clean) == 6 and all(c in "0123456789abcdefABCDEF" for c in hex_clean):
+        val = int(hex_clean, 16)
+        return val, f"#{val:06X}"
+    return None
 
 
-class RoleHexColorModal(discord.ui.Modal, title="Custom Role Hex Color"):
+class RoleHexColorModal(discord.ui.Modal, title="Pick Role Color (Name or Hex)"):
     hex_input = discord.ui.TextInput(
-        label="Hex Color (e.g. #F2C9B2 or F2C9B2)",
-        placeholder="#F2C9B2 (leave empty for Default)",
+        label="Color Name, Number (1-12), or Hex",
+        placeholder="e.g. red, brown, pink, sky blue, 3, or #F2C9B2",
         required=False,
-        max_length=7,
+        max_length=24,
     )
 
     def __init__(self, view: "RoleCreateView"):
@@ -565,19 +609,18 @@ class RoleHexColorModal(discord.ui.Modal, title="Custom Role Hex Color"):
 
     async def on_submit(self, interaction: discord.Interaction):
         raw = str(self.hex_input.value or "").strip()
-        if not raw:
+        if not raw or raw.lower() in ("default", "none", "reset", "clear"):
             self.parent_view.color_value = None
             self.parent_view.color_label = "Default (None)"
         else:
-            parsed = _parse_hex_color(raw)
+            parsed = _parse_role_color(raw)
             if parsed is None:
                 await interaction.response.send_message(
-                    f"{ROLE_EMOJI_CROSS} Invalid hex color `{raw}`. Use format like `#F2C9B2` or `#FF69B4`.",
+                    f"{ROLE_EMOJI_CROSS} Couldn't understand color `{raw}`.\nTry a name like `red`, `brown`, `pink`, `dark green`, `navy`, a number `1`–`12`, or a hex code like `#F2C9B2`.",
                     ephemeral=True,
                 )
                 return
-            self.parent_view.color_value = parsed
-            self.parent_view.color_label = f"#{parsed:06X}"
+            self.parent_view.color_value, self.parent_view.color_label = parsed
         self.parent_view._build_components()
         pf = await self.parent_view.build_palette_file()
         kwargs = {"embed": self.parent_view.build_embed(has_palette=pf is not None), "view": self.parent_view}
@@ -705,7 +748,7 @@ class RoleCreateView(discord.ui.View):
         hoist_btn.callback = self._on_toggle_hoist
         self.add_item(hoist_btn)
 
-        hex_btn = discord.ui.Button(label="Custom Hex", style=discord.ButtonStyle.secondary, row=2)
+        hex_btn = discord.ui.Button(label="Type Color", style=discord.ButtonStyle.secondary, row=2)
         hex_btn.callback = self._on_custom_hex
         self.add_item(hex_btn)
 
@@ -740,7 +783,7 @@ class RoleCreateView(discord.ui.View):
             print(f"[RoleCreate] Palette render warning: {e}")
             return None
 
-    def build_embed(self, status_note: Optional[str] = None, color_override: Optional[discord.Color] = None, has_palette: bool = False) -> discord.Embed:
+    def build_embed(self, status_note: Optional[str] = None, color_override: Optional[discord.Color] = None, has_palette: bool = True) -> discord.Embed:
         emb_color = color_override or (discord.Color(self.color_value) if self.color_value is not None else FRIDAY_SKIN_COLOR)
         dup_exists = any(r.name.lower() == self.role_name.lower() for r in self.guild.roles)
         dup_line = f"\n\n{ROLE_EMOJI_WARN} *A role named `@{self.role_name}` already exists — creating will make a separate role.*" if dup_exists else ""
@@ -750,7 +793,7 @@ class RoleCreateView(discord.ui.View):
             description=(
                 f"**Name:** `@{self.role_name}`\n"
                 f"**Position:** `{self.position_label}`\n"
-                f"**Color:** `{self.color_label}` *(pick 1–12 from dropdown or Custom Hex)*\n"
+                f"**Color:** `{self.color_label}` *(dropdown 1–12 or Type Color name/hex)*\n"
                 f"**Allow Everyone to Mention:** `{'ON' if self.mentionable else 'OFF'}`\n"
                 f"**Display Role (Hoist):** `{'ON' if self.hoist else 'OFF'}`"
                 f"{dup_line}{note_line}"
