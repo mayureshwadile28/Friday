@@ -498,7 +498,7 @@ class AnnouncementConfirmView(discord.ui.View):
             except Exception:
                 pass
 
-    @discord.ui.button(label="Format: 💬 Normal Message", style=discord.ButtonStyle.secondary, row=2)
+    @discord.ui.button(label="Format: Normal Message", emoji="💬", style=discord.ButtonStyle.secondary, row=2)
     async def toggle_format_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user != self.initiator:
             await interaction.response.send_message(
@@ -509,11 +509,13 @@ class AnnouncementConfirmView(discord.ui.View):
 
         if self.format_mode == "normal":
             self.format_mode = "embed"
-            button.label = "Format: 📦 Rich Embed Box"
+            button.label = "Format: Rich Embed Box"
+            button.emoji = "📦"
             button.style = discord.ButtonStyle.primary
         else:
             self.format_mode = "normal"
-            button.label = "Format: 💬 Normal Message"
+            button.label = "Format: Normal Message"
+            button.emoji = "💬"
             button.style = discord.ButtonStyle.secondary
 
         embed = self.generate_embed()

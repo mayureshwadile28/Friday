@@ -459,7 +459,8 @@ class TicTacToeGameView(discord.ui.View):
             # 2. Apply Move for Current Player
             move_symbol = self.current_turn
             self.board[index] = move_symbol
-            button.label = "❌" if move_symbol == "X" else "⭕"
+            button.label = None if move_symbol == "X" else "⭕"
+            button.emoji = "❌" if move_symbol == "X" else None
             button.style = discord.ButtonStyle.danger if move_symbol == "X" else discord.ButtonStyle.primary
             button.disabled = True
 
@@ -482,7 +483,8 @@ class TicTacToeGameView(discord.ui.View):
                 if ai_idx is not None:
                     self.board[ai_idx] = ai_sym
                     ai_btn = self.buttons[ai_idx]
-                    ai_btn.label = "❌" if ai_sym == "X" else "⭕"
+                    ai_btn.label = None if ai_sym == "X" else "⭕"
+                    ai_btn.emoji = "❌" if ai_sym == "X" else None
                     ai_btn.style = discord.ButtonStyle.danger if ai_sym == "X" else discord.ButtonStyle.primary
                     ai_btn.disabled = True
 
@@ -1043,7 +1045,8 @@ class TicTacToe(commands.Cog, name="Games"):
             if p1.id == self.bot.user.id:
                 opening_move = 4  # Take center
                 game_view.board[opening_move] = "X"
-                game_view.buttons[opening_move].label = "❌"
+                game_view.buttons[opening_move].label = None
+                game_view.buttons[opening_move].emoji = "❌"
                 game_view.buttons[opening_move].style = discord.ButtonStyle.danger
                 game_view.buttons[opening_move].disabled = True
                 game_view.current_turn = "O"

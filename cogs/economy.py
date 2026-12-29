@@ -768,7 +768,7 @@ class CoinDropView(discord.ui.View):
                         currency_emoji=self.currency_emoji
                     )
 
-    @discord.ui.button(label="🪙 Grab Coin Drop!", style=discord.ButtonStyle.success, custom_id="eco_coin_drop_claim")
+    @discord.ui.button(label="Grab Coin Drop!", emoji="🪙", style=discord.ButtonStyle.success, custom_id="eco_coin_drop_claim")
     async def claim_drop(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not self.persistent and self.claimed:
             return await interaction.response.send_message("❌ Someone already claimed this drop or it expired!", ephemeral=True)

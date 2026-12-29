@@ -190,19 +190,33 @@ HELP_MODULES = [
 
 TOTAL_COMMANDS = sum(len(cmds) for mod in HELP_MODULES for _, cmds in mod["sections"])
 
+from emoji_utils import _convert_partial_emoji as _resolve_custom_emoji
+
+def _make_help_option(label: str, raw_emoji: str, value: str, description: str, default: bool) -> discord.SelectOption:
+    pe = _resolve_custom_emoji(raw_emoji)
+    # Only pass emoji= when resolved to a custom Application Emoji ID or a real Discord Unicode emoji.
+    # Technical glyphs (⌂, ⊞, ☊, ▲, ⚑, ⎆) stay in label until uploaded so Discord never throws 400 Invalid Emoji.
+    if isinstance(pe, discord.PartialEmoji) and pe.id is not None:
+        return discord.SelectOption(label=label, emoji=pe, value=value, description=description, default=default)
+    if raw_emoji in ("⚙", "⚖", "🎉", "🪙"):
+        return discord.SelectOption(label=label, emoji=raw_emoji, value=value, description=description, default=default)
+    return discord.SelectOption(label=f"{raw_emoji}  {label}", value=value, description=description, default=default)
+
 class HelpSelect(discord.ui.Select):
     def __init__(self, current_page: int):
         options = [
-            discord.SelectOption(
-                label="⌂  Home / Overview",
+            _make_help_option(
+                label="Home / Overview",
+                raw_emoji="⌂",
                 value="home",
                 description="Return to the main overview page",
                 default=(current_page == 0)
             )
         ]
         for idx, mod in enumerate(HELP_MODULES):
-            options.append(discord.SelectOption(
-                label=f"{mod['emoji']}  {mod['name']}",
+            options.append(_make_help_option(
+                label=mod["name"],
+                raw_emoji=mod["emoji"],
                 value=str(idx + 1),
                 description=mod["desc"][:100],
                 default=(current_page == idx + 1)
@@ -244,7 +258,7 @@ class HelpView(discord.ui.View):
 
     def generate_embed(self) -> discord.Embed:
         if self.current_page == 0:
-            module_lines = "\n".join([f" `{m['emoji']}`  **{m['name']}** — *{m['desc']}*" for m in HELP_MODULES])
+            module_lines = "\n".join([f"{m['emoji']}  **{m['name']}** — *{m['desc']}*" for m in HELP_MODULES])
             embed = discord.Embed(
                 title="⌂  Friday™ Security & Management",
                 description=(
@@ -321,7 +335,7 @@ class HelpView(discord.ui.View):
             self.current_page -= 1
         await self.update_view(interaction)
 
-    @discord.ui.button(label="✕", style=discord.ButtonStyle.danger, row=1)
+    @discord.ui.button(emoji="✕", style=discord.ButtonStyle.danger, row=1)
     async def close_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         try:
             await interaction.message.delete()

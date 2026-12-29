@@ -818,9 +818,9 @@ class LudoView(discord.ui.View):
         for idx in legal_moves:
             pos = pdata["tokens"][idx]
             if pos == -1:
-                label = f"Token {idx+1}: Release Base ➔ Start 🚀"
+                label = f"Token {idx+1}: Release Base ➔ Start"
             elif pos + roll == 56:
-                label = f"Token {idx+1}: Enter Center Home! 🌟"
+                label = f"Token {idx+1}: Enter Center Home!"
             else:
                 target_track = (COLOR_TRACK_OFFSET[current_col] + pos + roll) % 52
                 will_capture = False
@@ -832,11 +832,11 @@ class LudoView(discord.ui.View):
                                     will_capture = True
                                     break
                 if will_capture:
-                    label = f"Token {idx+1}: CAPTURE Opponent! 💥"
+                    label = f"Token {idx+1}: CAPTURE Opponent!"
                 elif target_track in SAFE_TRACK_INDICES:
-                    label = f"Token {idx+1}: Move {roll} (Safe Star ⭐)"
+                    label = f"Token {idx+1}: Move {roll} (Safe Star)"
                 else:
-                    label = f"Token {idx+1}: Advance {roll} Steps 🏃"
+                    label = f"Token {idx+1}: Advance {roll} Steps"
             self.add_item(LudoTokenSelectButton(idx, label=label[:80], color_name=current_col))
         self.add_item(LudoForfeitButton())
         if start_timer and not pdata.get("is_ai") and not g.game_over:

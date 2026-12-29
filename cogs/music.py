@@ -1545,7 +1545,7 @@ class QueueItemView(discord.ui.View):
         except Exception as e:
             print(f"[Music Queue Button Error] {e}")
 
-    @discord.ui.button(label="✕ Remove from Queue", style=discord.ButtonStyle.secondary, custom_id="queue_remove")
+    @discord.ui.button(label="Remove from Queue", emoji="✕", style=discord.ButtonStyle.secondary, custom_id="queue_remove")
     async def remove_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         song_req_id = getattr(getattr(self.song, "requester", None), "id", None)
         allowed, reason = self.cog.can_control_player(self.guild_id, interaction, extra_owner_id=song_req_id)

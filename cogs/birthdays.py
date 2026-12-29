@@ -258,7 +258,8 @@ class BirthdayRegisterView(discord.ui.View):
         super().__init__(timeout=None)
 
     @discord.ui.button(
-        label="🎂 Register Birthday",
+        label="Register Birthday",
+        emoji="🎂",
         style=discord.ButtonStyle.primary,
         custom_id="friday_birthday_register_btn"
     )
