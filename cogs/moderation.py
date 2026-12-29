@@ -819,6 +819,12 @@ class RoleCreateView(discord.ui.View):
                 ephemeral=True,
             )
             return False
+        if not self.cog.check_mod_permission(interaction, "manage_roles"):
+            await interaction.response.send_message(
+                f"{ROLE_EMOJI_CROSS} Only members with **Manage Roles**, **Administrator**, or the **Server Owner** can use this panel.",
+                ephemeral=True,
+            )
+            return False
         return True
 
     async def _on_position_select(self, interaction: discord.Interaction):
