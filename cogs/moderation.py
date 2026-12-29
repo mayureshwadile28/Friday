@@ -1,4 +1,6 @@
+import asyncio
 import discord
+import io
 import re
 import difflib
 import aiohttp
@@ -385,19 +387,133 @@ ROLE_EMOJI_WARN = "<a:fr_warn:1585976161035354253>"
 
 ROLE_COLOR_PRESETS = [
     ("Default (None)", "default", None),
-    ("Friday Peach", "F2C9B2", 0xF2C9B2),
-    ("Crimson Red", "EF4444", 0xEF4444),
-    ("Coral Orange", "F97316", 0xF97316),
-    ("Warm Gold", "F59E0B", 0xF59E0B),
-    ("Emerald Green", "10B981", 0x10B981),
-    ("Teal Cyan", "14B8A6", 0x14B8A6),
-    ("Sky Blue", "38BDF8", 0x38BDF8),
-    ("Discord Blurple", "5865F2", 0x5865F2),
-    ("Royal Purple", "8B5CF6", 0x8B5CF6),
-    ("Rose Pink", "EC4899", 0xEC4899),
-    ("Slate Charcoal", "334155", 0x334155),
-    ("Soft White", "F8FAFC", 0xF8FAFC),
+    ("1. Friday Peach", "F2C9B2", 0xF2C9B2),
+    ("2. Crimson Red", "EF4444", 0xEF4444),
+    ("3. Coral Orange", "F97316", 0xF97316),
+    ("4. Warm Gold", "F59E0B", 0xF59E0B),
+    ("5. Emerald Green", "10B981", 0x10B981),
+    ("6. Teal Cyan", "14B8A6", 0x14B8A6),
+    ("7. Sky Blue", "38BDF8", 0x38BDF8),
+    ("8. Blurple", "5865F2", 0x5865F2),
+    ("9. Royal Purple", "8B5CF6", 0x8B5CF6),
+    ("10. Rose Pink", "EC4899", 0xEC4899),
+    ("11. Slate Grey", "64748B", 0x64748B),
+    ("12. Soft White", "F8FAFC", 0xF8FAFC),
 ]
+
+
+def _render_role_palette_png(role_name: str, selected_color: Optional[int]) -> bytes:
+    """Render a crisp dark-mode live preview + 12 numbered visual color swatches for /role create."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    W, H = 760, 212
+    img = Image.new("RGBA", (W, H), (43, 45, 49, 255))
+    d = ImageDraw.Draw(img)
+
+    # Outer subtle border
+    d.rounded_rectangle((2, 2, W - 3, H - 3), radius=14, fill=(43, 45, 49, 255), outline=(66, 69, 74, 255), width=2)
+
+    def _load_font(sz: int):
+        for p in (
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            "C:/Windows/Fonts/arialbd.ttf",
+            "C:/Windows/Fonts/segoeuib.ttf",
+        ):
+            try:
+                return ImageFont.truetype(p, sz)
+            except Exception:
+                continue
+        return ImageFont.load_default()
+
+    font_lg = _load_font(22)
+    font_sm = _load_font(13)
+    font_xs = _load_font(12)
+
+    # Top live preview bar
+    d.rounded_rectangle((16, 14, W - 16, 74), radius=10, fill=(30, 31, 34, 255), outline=(58, 60, 66, 255), width=1)
+    preview_rgb = (
+        ((selected_color >> 16) & 255, (selected_color >> 8) & 255, selected_color & 255)
+        if selected_color is not None
+        else (181, 186, 193)
+    )
+    hex_txt = f"#{selected_color:06X}" if selected_color is not None else "DEFAULT"
+    d.ellipse((34, 30, 62, 58), fill=preview_rgb, outline=(255, 255, 255, 190), width=2)
+    safe_name = f"@{role_name}"[:28]
+    d.text((76, 30), safe_name, font=font_lg, fill=preview_rgb)
+    d.rounded_rectangle((W - 146, 28, W - 30, 60), radius=8, fill=(49, 51, 56, 255), outline=preview_rgb, width=1)
+    d.text((W - 128, 36), hex_txt, font=font_sm, fill=(242, 243, 245))
+
+    # Bottom 2x6 visual swatch grid (matches presets 1..12)
+    swatches = [p for p in ROLE_COLOR_PRESETS if p[2] is not None][:12]
+    cols, rows = 6, 2
+    pad_x, start_y = 16, 90
+    gap_x, gap_y = 10, 10
+    card_w = (W - pad_x * 2 - gap_x * (cols - 1)) // cols
+    card_h = 48
+
+    for idx, (lbl, _k, val) in enumerate(swatches):
+        r_i = idx // cols
+        c_i = idx % cols
+        x0 = pad_x + c_i * (card_w + gap_x)
+        y0 = start_y + r_i * (card_h + gap_y)
+        rgb = ((val >> 16) & 255, (val >> 8) & 255, val & 255)
+        is_sel = (selected_color is not None and selected_color == val)
+        d.rounded_rectangle(
+            (x0, y0, x0 + card_w, y0 + card_h),
+            radius=9,
+            fill=rgb,
+            outline=(255, 255, 255, 255) if is_sel else (24, 25, 28, 220),
+            width=3 if is_sel else 1,
+        )
+        # Pick crisp black or white label based on luminance
+        lum = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]
+        fg = (20, 20, 24) if lum > 150 else (248, 250, 252)
+        short = lbl.split(". ", 1)[1].split()[0][:9]
+        d.text((x0 + 8, y0 + 7), f"{idx + 1}. {short}", font=font_xs, fill=fg)
+        d.text((x0 + 8, y0 + 25), f"#{val:06X}", font=font_xs, fill=fg)
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _build_role_positions_map(
+    guild: discord.Guild,
+    new_role: discord.Role,
+    position_key: str,
+    ceiling: int,
+) -> dict:
+    """Compute a complete, safe {role: position} map for guild.edit_role_positions().
+
+    Guarantees `new_role` lands strictly BELOW `anchor` (for 'below:<id>'), at `1` (for 'bottom'),
+    or at `ceiling` (for 'top') — never silently falling to position 1!
+    """
+    editable = sorted(
+        [r for r in guild.roles if not r.is_default() and r.id != new_role.id and 1 <= int(r.position) <= ceiling],
+        key=lambda r: (int(r.position), int(r.id)),
+    )
+    if position_key == "bottom":
+        editable.insert(0, new_role)
+    elif position_key.startswith("below:"):
+        rid_s = position_key.split(":", 1)[1]
+        inserted = False
+        if rid_s.isdigit():
+            target_id = int(rid_s)
+            for idx, r in enumerate(editable):
+                if r.id == target_id:
+                    editable.insert(idx, new_role)
+                    inserted = True
+                    break
+        if not inserted:
+            editable.append(new_role)
+    else:
+        editable.append(new_role)
+
+    pos_map = {}
+    for i, r in enumerate(editable):
+        pos_map[r] = min(ceiling, i + 1)
+    return pos_map
 
 
 def _compute_role_create_ceiling(guild: discord.Guild, caller: discord.Member, bot_member: discord.Member) -> int:
@@ -462,7 +578,12 @@ class RoleHexColorModal(discord.ui.Modal, title="Custom Role Hex Color"):
                 return
             self.parent_view.color_value = parsed
             self.parent_view.color_label = f"#{parsed:06X}"
-        await interaction.response.edit_message(embed=self.parent_view.build_embed(), view=self.parent_view)
+        self.parent_view._build_components()
+        pf = await self.parent_view.build_palette_file()
+        kwargs = {"embed": self.parent_view.build_embed(has_palette=pf is not None), "view": self.parent_view}
+        if pf is not None:
+            kwargs["attachments"] = [pf]
+        await interaction.response.edit_message(**kwargs)
 
 
 class RoleRenameModal(discord.ui.Modal, title="Rename Role"):
@@ -487,7 +608,11 @@ class RoleRenameModal(discord.ui.Modal, title="Rename Role"):
             )
             return
         self.parent_view.role_name = cleaned
-        await interaction.response.edit_message(embed=self.parent_view.build_embed(), view=self.parent_view)
+        pf = await self.parent_view.build_palette_file()
+        kwargs = {"embed": self.parent_view.build_embed(has_palette=pf is not None), "view": self.parent_view}
+        if pf is not None:
+            kwargs["attachments"] = [pf]
+        await interaction.response.edit_message(**kwargs)
 
 
 class RoleCreateView(discord.ui.View):
@@ -573,7 +698,7 @@ class RoleCreateView(discord.ui.View):
         self.add_item(mention_btn)
 
         hoist_btn = discord.ui.Button(
-            label=f"Sidebar: {'ON' if self.hoist else 'OFF'}",
+            label=f"Display Role: {'ON' if self.hoist else 'OFF'}",
             style=discord.ButtonStyle.success if self.hoist else discord.ButtonStyle.secondary,
             row=2,
         )
@@ -607,7 +732,15 @@ class RoleCreateView(discord.ui.View):
         cancel_btn.callback = self._on_cancel
         self.add_item(cancel_btn)
 
-    def build_embed(self, status_note: Optional[str] = None, color_override: Optional[discord.Color] = None) -> discord.Embed:
+    async def build_palette_file(self) -> Optional[discord.File]:
+        try:
+            png_bytes = await asyncio.to_thread(_render_role_palette_png, self.role_name, self.color_value)
+            return discord.File(io.BytesIO(png_bytes), filename="role_palette.png")
+        except Exception as e:
+            print(f"[RoleCreate] Palette render warning: {e}")
+            return None
+
+    def build_embed(self, status_note: Optional[str] = None, color_override: Optional[discord.Color] = None, has_palette: bool = False) -> discord.Embed:
         emb_color = color_override or (discord.Color(self.color_value) if self.color_value is not None else FRIDAY_SKIN_COLOR)
         dup_exists = any(r.name.lower() == self.role_name.lower() for r in self.guild.roles)
         dup_line = f"\n\n{ROLE_EMOJI_WARN} *A role named `@{self.role_name}` already exists — creating will make a separate role.*" if dup_exists else ""
@@ -617,14 +750,16 @@ class RoleCreateView(discord.ui.View):
             description=(
                 f"**Name:** `@{self.role_name}`\n"
                 f"**Position:** `{self.position_label}`\n"
-                f"**Color:** `{self.color_label}`\n"
+                f"**Color:** `{self.color_label}` *(pick 1–12 from dropdown or Custom Hex)*\n"
                 f"**Allow Everyone to Mention:** `{'ON' if self.mentionable else 'OFF'}`\n"
-                f"**Show in Sidebar (Hoist):** `{'ON' if self.hoist else 'OFF'}`"
+                f"**Display Role (Hoist):** `{'ON' if self.hoist else 'OFF'}`"
                 f"{dup_line}{note_line}"
             ),
             color=emb_color,
             timestamp=discord.utils.utcnow(),
         )
+        if has_palette:
+            emb.set_image(url="attachment://role_palette.png")
         emb.set_footer(text="Panel expires after 3 minutes of inactivity • Friday Role Studio")
         return emb
 
@@ -665,7 +800,11 @@ class RoleCreateView(discord.ui.View):
                 self.color_label = lbl if val is None else f"{lbl} (#{val:06X})"
                 break
         self._build_components()
-        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+        pf = await self.build_palette_file()
+        kwargs = {"embed": self.build_embed(has_palette=pf is not None), "view": self}
+        if pf is not None:
+            kwargs["attachments"] = [pf]
+        await interaction.response.edit_message(**kwargs)
 
     async def _on_toggle_mention(self, interaction: discord.Interaction):
         self.mentionable = not self.mentionable
@@ -735,28 +874,45 @@ class RoleCreateView(discord.ui.View):
             return
 
         pos_note = ""
-        if target_pos > 1:
+        if self.position_key != "bottom":
+            pos_map = _build_role_positions_map(guild, new_role, self.position_key, ceiling)
+            moved = False
             try:
-                await new_role.edit(position=target_pos, reason=f"Positioned by {interaction.user} ({interaction.user.id}) via /role create")
-            except Exception as pe:
-                pos_note = f"\n{ROLE_EMOJI_WARN} *Role created, but moving to position `{target_pos}` failed: `{pe}`*"
+                if pos_map:
+                    await guild.edit_role_positions(
+                        positions=pos_map,
+                        reason=f"Positioned by {interaction.user} ({interaction.user.id}) via /role create",
+                    )
+                    moved = True
+            except Exception as bulk_err:
+                print(f"[RoleCreate] edit_role_positions fallback: {bulk_err}")
+            if not moved and target_pos > 1:
+                try:
+                    await new_role.edit(
+                        position=target_pos,
+                        reason=f"Positioned by {interaction.user} ({interaction.user.id}) via /role create",
+                    )
+                    moved = True
+                except Exception as pe:
+                    pos_note = f"\n{ROLE_EMOJI_WARN} *Role created, but moving below anchor failed: `{pe}`*"
 
+        placed_role = guild.get_role(new_role.id) or new_role
         done_emb = discord.Embed(
             title=f"{ROLE_EMOJI_OK} Role Created Successfully",
             description=(
-                f"**Role:** {new_role.mention} (`@{new_role.name}`)\n"
-                f"**Role ID:** `{new_role.id}`\n"
-                f"**Placed:** `{self.position_label}` *(pos `{new_role.position}`)*\n"
+                f"**Role:** {placed_role.mention} (`@{placed_role.name}`)\n"
+                f"**Role ID:** `{placed_role.id}`\n"
+                f"**Placed:** `{self.position_label}` *(pos `{placed_role.position}`)*\n"
                 f"**Color:** `{self.color_label}`\n"
-                f"**Mentionable:** `{'ON' if new_role.mentionable else 'OFF'}`\n"
-                f"**Sidebar (Hoist):** `{'ON' if new_role.hoist else 'OFF'}`"
+                f"**Mentionable:** `{'ON' if placed_role.mentionable else 'OFF'}`\n"
+                f"**Display Role (Hoist):** `{'ON' if placed_role.hoist else 'OFF'}`"
                 f"{pos_note}"
             ),
-            color=new_role.color if new_role.color.value else FRIDAY_SKIN_COLOR,
+            color=placed_role.color if placed_role.color.value else FRIDAY_SKIN_COLOR,
             timestamp=discord.utils.utcnow(),
         )
         done_emb.set_footer(text=f"Created by {interaction.user.display_name} • Friday Role Studio")
-        await interaction.edit_original_response(embed=done_emb, view=self, allowed_mentions=discord.AllowedMentions.none())
+        await interaction.edit_original_response(embed=done_emb, view=self, attachments=[], allowed_mentions=discord.AllowedMentions.none())
         self.stop()
 
     async def _on_cancel(self, interaction: discord.Interaction):
@@ -2715,7 +2871,11 @@ class Moderation(commands.Cog):
             )
             return
         view = RoleCreateView(self, interaction.guild, interaction.user, clean_name, ceiling)
-        await interaction.response.send_message(embed=view.build_embed(), view=view)
+        pf = await view.build_palette_file()
+        send_kwargs = {"embed": view.build_embed(has_palette=pf is not None), "view": view}
+        if pf is not None:
+            send_kwargs["file"] = pf
+        await interaction.response.send_message(**send_kwargs)
         try:
             view.message = await interaction.original_response()
         except Exception:
