@@ -1,5 +1,5 @@
 """
-Friday Agent Beta (v2 — Owner-Only Multilingual Server Ops Agent)
+Friday Pilot (v3 — Owner-Only Multilingual Server Ops Agent)
 Strictly restricted to:
   - Server Owner (guild.owner_id)
   - Bot Owner (1437092585796665477)
@@ -120,11 +120,11 @@ def _pop_undo(guild_id: int, user_id: int) -> Optional[Dict[str, Any]]:
     return _UNDO_STACK.pop((guild_id, user_id), None)
 
 
-# ── "What is Agent Beta?" Guide Detection (for ALL users) ──
+# ── "What is Friday Pilot?" Guide Detection (for ALL users) ──
 _AGENT_INFO_RE = re.compile(
-    r"(?:\b(?:what\s+is|whats|what's|explain|about|guide|help\s+(?:with|for)|how\s+to\s+use|features?\s+of|can\s+you\s+do|capabilities\s+of|tell\s+me\s+about)\b[\w\s]{0,18}\bagent(?:\s*beta)?\b|"
-    r"\bagent\s*beta\b[\w\s]{0,18}\b(?:what|kya\s+hai|guide|help|kaise|features?|info|mhanje\s+kay|काय\s+आहे|म्हणजे\s+काय|क्या\s+है|कैसे|मदद)\b|"
-    r"^\s*agent\s*beta\s*[?!.]*\s*$)",
+    r"(?:\b(?:what\s+is|whats|what's|explain|about|guide|help\s+(?:with|for)|how\s+to\s+use|features?\s+of|can\s+you\s+do|capabilities\s+of|tell\s+me\s+about)\b[\w\s]{0,18}\b(?:friday\s*pilot|pilot|agent(?:\s*beta)?)\b|"
+    r"\b(?:friday\s*pilot|pilot|agent\s*beta)\b[\w\s]{0,18}\b(?:what|kya\s+hai|guide|help|kaise|features?|info|mhanje\s+kay|काय\s+आहे|म्हणजे\s+काय|क्या\s+है|कैसे|मदद)\b|"
+    r"^\s*(?:friday\s*pilot|pilot|agent\s*beta)\s*[?!.]*\s*$)",
     re.IGNORECASE,
 )
 
@@ -149,17 +149,17 @@ def build_agent_beta_guide_embed(authorized: bool, lang: str = "en") -> discord.
     """Returns full owner guide for Server/Bot Owner, or clean owner-only notice for regular members."""
     if not authorized:
         if lang == "hi":
-            desc = "🔒 **Agent Beta** एक निजी ओनर-ओनली सुविधा है। इसका उपयोग केवल **Server Owner** और **Bot Owner** ही कर सकते हैं।"
+            desc = "🔒 **Friday Pilot** एक निजी ओनर-ओनली सुविधा है। इसका उपयोग केवल **Server Owner** और **Bot Owner** ही कर सकते हैं।"
         elif lang == "hinglish":
-            desc = "🔒 **Agent Beta** ek private owner-only feature hai. Isse sirf **Server Owner** aur **Bot Owner** hi use kar sakte hain."
+            desc = "🔒 **Friday Pilot** ek private owner-only feature hai. Isse sirf **Server Owner** aur **Bot Owner** hi use kar sakte hain."
         elif lang == "mr":
-            desc = "🔒 **Agent Beta** ही फक्त **Server Owner** आणि **Bot Owner** साठीची खाजगी सुविधा आहे."
+            desc = "🔒 **Friday Pilot** ही फक्त **Server Owner** आणि **Bot Owner** साठीची खाजगी सुविधा आहे."
         else:
-            desc = "🔒 **Agent Beta** is a private assistant restricted exclusively to the **Server Owner** and **Bot Owner**."
-        return discord.Embed(title=f"{EMOJI_SHIELD} Agent Beta — Owner Only", description=desc, color=FRIDAY_SKIN_COLOR)
+            desc = "🔒 **Friday Pilot** is a private assistant restricted exclusively to the **Server Owner** and **Bot Owner**."
+        return discord.Embed(title=f"{EMOJI_SHIELD} Friday Pilot — Owner Only", description=desc, color=FRIDAY_SKIN_COLOR)
 
     emb = discord.Embed(
-        title=f"{EMOJI_TOOLS} Friday Agent Beta v3 — Owner Guide",
+        title=f"{EMOJI_TOOLS} Friday Pilot — Owner Guide",
         description=(
             "Mention `@Friday` naturally in **English, Hinglish, Hindi, or Marathi** — Friday plans the action safely and asks for **human confirmation** before sensitive changes.\n\n"
             "**Roles & Timed Roles**\n"
@@ -173,7 +173,7 @@ def build_agent_beta_guide_embed(authorized: bool, lang: str = "en") -> discord.
             "• `allow @Mod to send messages and attach files in #reports`\n\n"
             "**Security, Backups & Undo**\n"
             "• `do a quick security check` *(health score + risk scan)*\n"
-            "• `undo that` *(reverts your last Agent Beta action, 10m window)*\n"
+            "• `undo that` *(reverts your last Friday Pilot action, 10m window)*\n"
             "• `take a backup snapshot` / `who has administrator?`\n"
             "• `whitelist @OwO for gif` *(or say 'universal' for full immunity)*\n\n"
             "**Community**\n"
@@ -459,7 +459,7 @@ def looks_like_agent_beta_request(text: str, has_active_session: bool = False) -
         return True
     if has_active_session and len(text) <= 160:
         return True
-    # Avoid letting casual sentences about "announcement" trigger Agent Beta
+    # Avoid letting casual sentences about "announcement" trigger Friday Pilot
     has_ann = bool(_ANNOUNCE_NOUN_RE.search(text))
     has_other_noun = bool(re.search(
         r"(?:\b(?:role|roles|rol|pad|channel|channels|channal|channals|vc|voice|category|categories|blueprint|giveaway|gw|backup|snapshot|whitelist|wl|admin|admins|administrator|security|undo|revert|lock|unlock|hide|unhide|clone)\b|रोल|पद|चॅनल|चैनल|कॅटेगरी|कैटेगरी|गिवअवे|बॅकअप|बैकअप|व्हाइटलिस्ट|व्हाईटलिस्ट|एडमिन|सुरक्षा)",
@@ -473,7 +473,7 @@ def looks_like_agent_beta_request(text: str, has_active_session: bool = False) -
     return bool(_ACTION_NOUN_RE.search(text) and _ACTION_VERB_RE.search(text))
 
 
-AGENT_BETA_SYSTEM_PROMPT = """You are Friday Agent Beta v3, a strict, deterministic intent parser for Discord server management.
+AGENT_BETA_SYSTEM_PROMPT = """You are Friday Pilot, a strict, deterministic intent parser for Discord server management.
 You ONLY output a single valid JSON object. NEVER output markdown, prose, code fences, or explanations outside JSON.
 
 SECURITY & ANTI-INJECTION RULES:
@@ -495,7 +495,7 @@ SECURITY & ANTI-INJECTION RULES:
   14. "take_backup"       — capture a server snapshot backup right now
   15. "role_audit"        — read-only query: who has Administrator, or who has a specific role
   16. "security_check"    — read-only server security health scan & risk score
-  17. "undo_last_action"  — undo/revert the owner's last Agent Beta action
+  17. "undo_last_action"  — undo/revert the owner's last Friday Pilot action
   18. "whitelist_member"  — add/remove a @mentioned user or role on security whitelist (feature-scoped by default; "universal" ONLY if explicitly asked!)
   19. "clarify"           — required detail is missing, unknown, or ambiguous; ask concisely in user's language!
   20. "unsupported"       — requested an action NOT supported (e.g. kick/ban/timeout/mute/purge moderation — remind them to use Friday's slash/prefix mod commands!)
@@ -691,7 +691,7 @@ def _localize(lang: str, key: str, **kw) -> str:
             "cancelled": f"{EMOJI_CROSS} रद्द कर दिया गया — कोई बदलाव नहीं किया गया।",
             "cancelled_keep_role": f"{EMOJI_CROSS} रोल बन गया है, लेकिन कोई सदस्य या संवेदनशील permission लागू **नहीं** की गई।",
             "timed_out": f"{EMOJI_WARN} 3 मिनट तक कोई उत्तर नहीं मिला — कार्रवाई रद्द कर दी गई।",
-            "done_title": f"{EMOJI_OK} Agent Beta — Action Confirmed",
+            "done_title": f"{EMOJI_OK} Friday Pilot — Action Confirmed",
         }
     elif l == "hinglish":
         msgs = {
@@ -702,7 +702,7 @@ def _localize(lang: str, key: str, **kw) -> str:
             "cancelled": f"{EMOJI_CROSS} Cancel kar diya gaya — koi change apply **nahi** hua.",
             "cancelled_keep_role": f"{EMOJI_CROSS} Role ban chuka hai, lekin koi member add ya dangerous permission apply **nahi** ki gayi.",
             "timed_out": f"{EMOJI_WARN} 3 minute tak koi response nahi mila — pending action skip kar diya gaya.",
-            "done_title": f"{EMOJI_OK} Agent Beta — Action Confirmed",
+            "done_title": f"{EMOJI_OK} Friday Pilot — Action Confirmed",
         }
     elif l == "mr":
         msgs = {
@@ -713,7 +713,7 @@ def _localize(lang: str, key: str, **kw) -> str:
             "cancelled": f"{EMOJI_CROSS} रद्द केले गेले — कोणताही बदल केला **नाही**.",
             "cancelled_keep_role": f"{EMOJI_CROSS} रोल तयार झाला आहे, पण कोणताही सदस्य किंवा महत्वाची permission जोडली **नाही**.",
             "timed_out": f"{EMOJI_WARN} 3 मिनिटे प्रतिसाद न मिळाल्यामुळे पुढील बदल रद्द केले गेले आहेत.",
-            "done_title": f"{EMOJI_OK} Agent Beta — Action Confirmed",
+            "done_title": f"{EMOJI_OK} Friday Pilot — Action Confirmed",
         }
     else:
         msgs = {
@@ -724,7 +724,7 @@ def _localize(lang: str, key: str, **kw) -> str:
             "cancelled": f"{EMOJI_CROSS} Cancelled — no changes were applied.",
             "cancelled_keep_role": f"{EMOJI_CROSS} Role was created, and no members or sensitive permissions were applied.",
             "timed_out": f"{EMOJI_WARN} Confirmation timed out after 3 minutes — no pending changes were applied.",
-            "done_title": f"{EMOJI_OK} Agent Beta — Action Confirmed",
+            "done_title": f"{EMOJI_OK} Friday Pilot — Action Confirmed",
         }
     return msgs.get(key, "")
 
@@ -933,13 +933,13 @@ def _build_role_embed(
         color=color_override or (role.color if role.color.value else FRIDAY_SKIN_COLOR),
         timestamp=discord.utils.utcnow(),
     )
-    emb.set_footer(text="Friday Agent Beta • Owner-only • Panel expires in 3 minutes")
+    emb.set_footer(text="Friday Pilot • Owner-only • Panel expires in 3 minutes")
     return emb
 
 
 # ─────────────────────── Generic Owner-Only Confirm View ───────────────────────
 class AgentBetaActionView(discord.ui.View):
-    """Reusable 3-minute Owner-only Confirm / Cancel view for any Agent Beta v2 action."""
+    """Reusable 3-minute Owner-only Confirm / Cancel view for any Friday Pilot action."""
 
     def __init__(
         self,
@@ -952,7 +952,7 @@ class AgentBetaActionView(discord.ui.View):
         confirm_style: discord.ButtonStyle = discord.ButtonStyle.success,
         confirm_emoji: str = EMOJI_OK,
         cancel_text_key: str = "cancelled",
-        title_cancelled: str = f"{EMOJI_CROSS} Agent Beta — Cancelled",
+        title_cancelled: str = f"{EMOJI_CROSS} Friday Pilot — Cancelled",
     ):
         super().__init__(timeout=180.0)
         self.guild = guild
@@ -983,7 +983,7 @@ class AgentBetaActionView(discord.ui.View):
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if not is_agent_beta_authorized(interaction.user, interaction.guild):
             await interaction.response.send_message(
-                f"{EMOJI_CROSS} Only the **Server Owner** or **Bot Owner** can confirm Agent Beta actions.",
+                f"{EMOJI_CROSS} Only the **Server Owner** or **Bot Owner** can confirm Friday Pilot actions.",
                 ephemeral=True,
             )
             return False
@@ -1010,7 +1010,7 @@ class AgentBetaActionView(discord.ui.View):
             done_emb = await self._on_confirm_cb(interaction)
         except Exception as e:
             done_emb = discord.Embed(
-                title=f"{EMOJI_CROSS} Agent Beta — Action Failed",
+                title=f"{EMOJI_CROSS} Friday Pilot — Action Failed",
                 description=f"Error: `{e}`",
                 color=discord.Color.red(),
                 timestamp=discord.utils.utcnow(),
@@ -1040,7 +1040,7 @@ class AgentBetaActionView(discord.ui.View):
         if self.message:
             try:
                 emb = discord.Embed(
-                    title=f"{EMOJI_WARN} Agent Beta — Timed Out",
+                    title=f"{EMOJI_WARN} Friday Pilot — Timed Out",
                     description=_localize(self.lang, "timed_out"),
                     color=discord.Color.dark_grey(),
                     timestamp=discord.utils.utcnow(),
@@ -1120,7 +1120,7 @@ class AgentBetaConfirmView(discord.ui.View):
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if not is_agent_beta_authorized(interaction.user, interaction.guild):
             await interaction.response.send_message(
-                f"{EMOJI_CROSS} Only the **Server Owner** or **Bot Owner** can confirm Agent Beta actions.",
+                f"{EMOJI_CROSS} Only the **Server Owner** or **Bot Owner** can confirm Friday Pilot actions.",
                 ephemeral=True,
             )
             return False
@@ -1132,7 +1132,7 @@ class AgentBetaConfirmView(discord.ui.View):
             return False
         if self.resolved:
             await interaction.response.send_message(
-                f"{EMOJI_WARN} This Agent Beta confirmation has already been processed.",
+                f"{EMOJI_WARN} This Friday Pilot confirmation has already been processed.",
                 ephemeral=True,
             )
             return False
@@ -1164,7 +1164,7 @@ class AgentBetaConfirmView(discord.ui.View):
                 for p in self.pending_dangerous_perms:
                     if hasattr(new_perms, p):
                         setattr(new_perms, p, True)
-                await role.edit(permissions=new_perms, reason=f"Agent Beta confirmed by {interaction.user} ({interaction.user.id})")
+                await role.edit(permissions=new_perms, reason=f"Friday Pilot confirmed by {interaction.user} ({interaction.user.id})")
                 applied_perms.extend(self.pending_dangerous_perms)
                 results.append(f"{EMOJI_OK} Granted permissions: " + ", ".join(f"`{_pretty_perm(p)}`" for p in self.pending_dangerous_perms))
             except Exception as pe:
@@ -1179,7 +1179,7 @@ class AgentBetaConfirmView(discord.ui.View):
                 added_mentions.append(f"{m.mention} *(already had role)*")
                 continue
             try:
-                await m.add_roles(role, reason=f"Agent Beta confirmed by {interaction.user} ({interaction.user.id})")
+                await m.add_roles(role, reason=f"Friday Pilot confirmed by {interaction.user} ({interaction.user.id})")
                 added_mentions.append(m.mention)
             except Exception as me:
                 failed_notes.append(f"{m.mention} (`{me}`)")
@@ -1198,7 +1198,7 @@ class AgentBetaConfirmView(discord.ui.View):
             lang=self.lang,
             extra_note="\n".join(results),
         )
-        done_emb.set_footer(text=f"Confirmed by {interaction.user.display_name} • Friday Agent Beta")
+        done_emb.set_footer(text=f"Confirmed by {interaction.user.display_name} • Friday Pilot")
         await interaction.edit_original_response(embed=done_emb, view=self, allowed_mentions=discord.AllowedMentions.none())
         self.stop()
 
@@ -1210,7 +1210,7 @@ class AgentBetaConfirmView(discord.ui.View):
         desc = _localize(self.lang, "cancelled_keep_role")
         if role:
             desc = f"**Role:** {role.mention} (`{role.id}`)\n\n" + desc
-        emb = discord.Embed(title=f"{EMOJI_TOOLS} Agent Beta — Pending Changes Skipped", description=desc, color=FRIDAY_SKIN_COLOR)
+        emb = discord.Embed(title=f"{EMOJI_TOOLS} Friday Pilot — Pending Changes Skipped", description=desc, color=FRIDAY_SKIN_COLOR)
         await interaction.response.edit_message(embed=emb, view=self, allowed_mentions=discord.AllowedMentions.none())
         self.stop()
 
@@ -1226,7 +1226,7 @@ class AgentBetaConfirmView(discord.ui.View):
                 desc = _localize(self.lang, "timed_out")
                 if role:
                     desc = f"**Role:** {role.mention} (`{role.id}`)\n\n" + desc
-                emb = discord.Embed(title=f"{EMOJI_WARN} Agent Beta — Timed Out", description=desc, color=discord.Color.dark_grey())
+                emb = discord.Embed(title=f"{EMOJI_WARN} Friday Pilot — Timed Out", description=desc, color=discord.Color.dark_grey())
                 await self.message.edit(embed=emb, view=self, allowed_mentions=discord.AllowedMentions.none())
             except Exception:
                 pass
@@ -1241,7 +1241,7 @@ async def handle_agent_beta_message(
     llm_call: Callable[..., Awaitable[str]],
 ) -> bool:
     """
-    Attempts to handle an owner message via Agent Beta v2.
+    Attempts to handle an owner message via Friday Pilot.
     Returns True if handled, or False to fall through to normal Friday AI chat.
     """
     if not is_agent_beta_authorized(message.author, message.guild):
@@ -1297,12 +1297,12 @@ async def handle_agent_beta_message(
     if intent == "unsupported":
         _clear_session(guild.id, message.author.id)
         emb = discord.Embed(
-            title=f"{EMOJI_WARN} Agent Beta (Scope)",
-            description=reply_msg or "That action isn't enabled in Agent Beta — please use Friday's slash/prefix command for it!",
+            title=f"{EMOJI_WARN} Friday Pilot (Scope)",
+            description=reply_msg or "That action isn't enabled in Friday Pilot — please use Friday's slash/prefix command for it!",
             color=FRIDAY_SKIN_COLOR,
             timestamp=discord.utils.utcnow(),
         )
-        emb.set_footer(text="Friday Agent Beta v2 • Roles, Channels, Giveaways, Announcements, Backups, Whitelist")
+        emb.set_footer(text="Friday Pilot • Roles, Channels, Giveaways, Announcements, Backups, Whitelist")
         await message.reply(embed=emb, mention_author=True, allowed_mentions=discord.AllowedMentions.none())
         return True
 
@@ -1313,12 +1313,12 @@ async def handle_agent_beta_message(
             "last_reply": reply_msg,
         })
         emb = discord.Embed(
-            title=f"{EMOJI_TOOLS} Agent Beta",
+            title=f"{EMOJI_TOOLS} Friday Pilot",
             description=reply_msg or "Could you clarify the exact details you'd like?",
             color=FRIDAY_SKIN_COLOR,
             timestamp=discord.utils.utcnow(),
         )
-        emb.set_footer(text="Reply within 2 minutes to continue • Friday Agent Beta v2")
+        emb.set_footer(text="Reply within 2 minutes to continue • Friday Pilot")
         await message.reply(embed=emb, mention_author=True, allowed_mentions=discord.AllowedMentions.none())
         return True
 
@@ -1364,8 +1364,8 @@ async def handle_agent_beta_message(
 
 async def _reply_clarify(message: discord.Message, title: str, text: str, guild_id: int, user_id: int, clean_text: str, intent: str) -> bool:
     _save_session(guild_id, user_id, {"last_intent": intent, "last_user_msg": clean_text, "last_reply": text})
-    emb = discord.Embed(title=f"{EMOJI_TOOLS} Agent Beta — {title}", description=text, color=FRIDAY_SKIN_COLOR)
-    emb.set_footer(text="Reply within 2 minutes to continue • Friday Agent Beta v2")
+    emb = discord.Embed(title=f"{EMOJI_TOOLS} Friday Pilot — {title}", description=text, color=FRIDAY_SKIN_COLOR)
+    emb.set_footer(text="Reply within 2 minutes to continue • Friday Pilot")
     await message.reply(embed=emb, mention_author=True, allowed_mentions=discord.AllowedMentions.none())
     return True
 
@@ -1444,7 +1444,7 @@ async def _handle_create_role(*, message, guild, bot, bot_member, ceiling, plan,
         hoist=hoist,
         mentionable=mentionable,
         permissions=initial_perms,
-        reason=f"Agent Beta created by {message.author} ({message.author.id})",
+        reason=f"Friday Pilot created by {message.author} ({message.author.id})",
     )
 
     pos_note = ""
@@ -1453,7 +1453,7 @@ async def _handle_create_role(*, message, guild, bot, bot_member, ceiling, plan,
         moved = False
         try:
             if pos_map:
-                await guild.edit_role_positions(positions=pos_map, reason=f"Agent Beta positioned by {message.author}")
+                await guild.edit_role_positions(positions=pos_map, reason=f"Friday Pilot positioned by {message.author}")
                 moved = True
         except Exception as bulk_err:
             print(f"[AgentBeta] edit_role_positions fallback: {bulk_err}")
@@ -1461,7 +1461,7 @@ async def _handle_create_role(*, message, guild, bot, bot_member, ceiling, plan,
             tpos = _compute_role_target_position(pos_key, ceiling, guild)
             if tpos > 1:
                 try:
-                    await new_role.edit(position=tpos, reason=f"Agent Beta positioned by {message.author}")
+                    await new_role.edit(position=tpos, reason=f"Friday Pilot positioned by {message.author}")
                 except Exception as pe:
                     pos_note = f"{EMOJI_WARN} *Role created, but moving it failed: `{pe}`*"
 
@@ -1476,7 +1476,7 @@ async def _handle_create_role(*, message, guild, bot, bot_member, ceiling, plan,
         notes.append(f"{EMOJI_WARN} *Another role named `@{role_name}` already existed.*")
 
     needs_confirm = bool(pending_members or pending_dangerous_perms)
-    title = f"{EMOJI_TOOLS} Agent Beta — Role Created (Confirm Pending)" if needs_confirm else f"{EMOJI_OK} Agent Beta — Role Created"
+    title = f"{EMOJI_TOOLS} Friday Pilot — Role Created (Confirm Pending)" if needs_confirm else f"{EMOJI_OK} Friday Pilot — Role Created"
     emb = _build_role_embed(
         title=title, role=placed_role, color_label=color_label, pos_label=pos_label,
         safe_perms=safe_perms, pending_perms=pending_dangerous_perms, pending_members=pending_members,
@@ -1577,27 +1577,27 @@ async def _handle_edit_role(*, message, guild, bot_member, ceiling, plan, lang, 
         if not r:
             return discord.Embed(title=f"{EMOJI_CROSS} Role Missing", description="That role was deleted before confirmation.", color=discord.Color.red())
         if edit_kwargs:
-            await r.edit(**edit_kwargs, reason=f"Agent Beta edited by {interaction.user} ({interaction.user.id})")
+            await r.edit(**edit_kwargs, reason=f"Friday Pilot edited by {interaction.user} ({interaction.user.id})")
         if pos_key:
             pmap = _build_role_positions_map(interaction.guild, r, pos_key, ceiling)
             if pmap:
-                await interaction.guild.edit_role_positions(positions=pmap, reason=f"Agent Beta moved by {interaction.user}")
+                await interaction.guild.edit_role_positions(positions=pmap, reason=f"Friday Pilot moved by {interaction.user}")
         _push_undo(guild.id, message.author.id, {"type": "restore_role_state", "role_id": r.id, "state": prev_state, "label": f"Restore `@{prev_state['name']}` to its previous settings"})
         updated = interaction.guild.get_role(target_role.id) or r
         return discord.Embed(
-            title=f"{EMOJI_OK} Agent Beta — Role Updated",
+            title=f"{EMOJI_OK} Friday Pilot — Role Updated",
             description=f"**Role:** {updated.mention} (`@{updated.name}`)\n\n" + "\n".join(changes),
             color=updated.color if updated.color.value else FRIDAY_SKIN_COLOR,
             timestamp=discord.utils.utcnow(),
         )
 
     emb = discord.Embed(
-        title=f"{EMOJI_TOOLS} Agent Beta — Confirm Role Edit",
+        title=f"{EMOJI_TOOLS} Friday Pilot — Confirm Role Edit",
         description=f"Pending edits for {target_role.mention} (`@{target_role.name}`):\n\n" + "\n".join(changes),
         color=FRIDAY_SKIN_COLOR,
         timestamp=discord.utils.utcnow(),
     )
-    emb.set_footer(text="Friday Agent Beta v2 • Confirm to apply • Expires in 3 minutes")
+    emb.set_footer(text="Friday Pilot • Confirm to apply • Expires in 3 minutes")
     view = AgentBetaActionView(guild=guild, author_id=message.author.id, lang=lang, on_confirm=_do_edit)
     view.message = await message.reply(embed=emb, view=view, mention_author=True, allowed_mentions=discord.AllowedMentions.none())
     return True
@@ -1643,9 +1643,9 @@ async def _handle_assign_or_remove_role(*, message, guild, bot, bot_member, plan
                 continue
             try:
                 if is_assign:
-                    await live.add_roles(r, reason=f"Agent Beta confirmed by {interaction.user}")
+                    await live.add_roles(r, reason=f"Friday Pilot confirmed by {interaction.user}")
                 else:
-                    await live.remove_roles(r, reason=f"Agent Beta confirmed by {interaction.user}")
+                    await live.remove_roles(r, reason=f"Friday Pilot confirmed by {interaction.user}")
                 done.append(live.mention)
             except Exception as e:
                 failed.append(f"{live.mention} (`{e}`)")
@@ -1654,10 +1654,10 @@ async def _handle_assign_or_remove_role(*, message, guild, bot, bot_member, plan
             lines.append(f"{EMOJI_OK} {'Added' if is_assign else 'Removed'} {r.mention} {'to' if is_assign else 'from'}: " + ", ".join(done))
         if failed:
             lines.append(f"{EMOJI_WARN} Failed: " + ", ".join(failed))
-        return discord.Embed(title=f"{EMOJI_OK} Agent Beta — Updated", description="\n".join(lines), color=FRIDAY_SKIN_COLOR, timestamp=discord.utils.utcnow())
+        return discord.Embed(title=f"{EMOJI_OK} Friday Pilot — Updated", description="\n".join(lines), color=FRIDAY_SKIN_COLOR, timestamp=discord.utils.utcnow())
 
     emb = discord.Embed(
-        title=f"{EMOJI_TOOLS} Agent Beta — Confirm Role {'Assign' if is_assign else 'Removal'}",
+        title=f"{EMOJI_TOOLS} Friday Pilot — Confirm Role {'Assign' if is_assign else 'Removal'}",
         description=f"Are you sure you want to **{verb}** {target_role.mention} {'to' if is_assign else 'from'} **{mem_list}**?",
         color=FRIDAY_SKIN_COLOR,
         timestamp=discord.utils.utcnow(),
@@ -1694,17 +1694,17 @@ async def _handle_delete_role(*, message, guild, bot_member, plan, lang, clean_t
         r = interaction.guild.get_role(r_id)
         if not r:
             return discord.Embed(title=f"{EMOJI_WARN} Already Deleted", description=f"`@{r_name}` no longer exists.", color=discord.Color.dark_grey())
-        await r.delete(reason=f"Agent Beta deleted by {interaction.user} ({interaction.user.id})")
+        await r.delete(reason=f"Friday Pilot deleted by {interaction.user} ({interaction.user.id})")
         _push_undo(guild.id, message.author.id, {"type": "recreate_deleted_role", "state": prev_del_state, "label": f"Recreate deleted role `@{r_name}`"})
         return discord.Embed(
-            title=f"{EMOJI_OK} Agent Beta — Role Deleted",
+            title=f"{EMOJI_OK} Friday Pilot — Role Deleted",
             description=f"**Deleted:** `@{r_name}` (`{r_id}`)\n**Members Affected:** `{m_count}`",
             color=FRIDAY_SKIN_COLOR,
             timestamp=discord.utils.utcnow(),
         )
 
     emb = discord.Embed(
-        title=f"{EMOJI_TRASH} Agent Beta — Confirm Role Delete",
+        title=f"{EMOJI_TRASH} Friday Pilot — Confirm Role Delete",
         description=(
             f"Permanently delete {target_role.mention} (`@{r_name}`)?\n\n"
             f"**Members Affected:** `{m_count}`\n"
@@ -1790,7 +1790,7 @@ async def _handle_create_channel(*, message, guild, bot, bot_member, plan, lang,
 
     async def _do_create_ch(interaction: discord.Interaction) -> discord.Embed:
         g = interaction.guild
-        reason = f"Agent Beta created by {interaction.user} ({interaction.user.id})"
+        reason = f"Friday Pilot created by {interaction.user} ({interaction.user.id})"
         if ch_type == "category":
             ch = await g.create_category(name=raw_name, overwrites=overwrites or discord.utils.MISSING, reason=reason)
         elif ch_type == "voice":
@@ -1811,7 +1811,7 @@ async def _handle_create_channel(*, message, guild, bot, bot_member, plan, lang,
             ch = await g.create_text_channel(**kw)
         _push_undo(guild.id, message.author.id, {"type": "delete_created_channels", "channel_ids": [ch.id], "label": f"Delete newly created `{ch.name}`"})
         return discord.Embed(
-            title=f"{EMOJI_OK} Agent Beta — {ch_type.title()} Created",
+            title=f"{EMOJI_OK} Friday Pilot — {ch_type.title()} Created",
             description=f"**Created:** {ch.mention} (`{ch.name}`)\n**ID:** `{ch.id}`" + (f"\n**Category:** `{category.name}`" if category else ""),
             color=FRIDAY_SKIN_COLOR,
             timestamp=discord.utils.utcnow(),
@@ -1835,7 +1835,7 @@ async def _handle_create_channel(*, message, guild, bot, bot_member, plan, lang,
         lines.append(f"**Topic:** {topic[:120]}")
 
     emb = discord.Embed(
-        title=f"{EMOJI_TOOLS} Agent Beta — Confirm {ch_type.title()} Creation",
+        title=f"{EMOJI_TOOLS} Friday Pilot — Confirm {ch_type.title()} Creation",
         description="\n".join(lines),
         color=FRIDAY_SKIN_COLOR,
         timestamp=discord.utils.utcnow(),
@@ -1941,14 +1941,14 @@ async def _handle_create_giveaway(*, message, guild, bot, plan, lang, clean_text
             "label": f"Reverse whitelist {action} on {len(targets)} target(s)",
         })
         return discord.Embed(
-            title=f"{EMOJI_OK} Agent Beta — Giveaway Launched",
+            title=f"{EMOJI_OK} Friday Pilot — Giveaway Launched",
             description=f"**Prize:** {prize}\n**Channel:** {target_ch.mention}\n**Duration:** `{format_duration(duration_sec)}`\n**Winners:** `{winners_count}`\n**ID:** `{gw_id}`",
             color=FRIDAY_SKIN_COLOR,
             timestamp=discord.utils.utcnow(),
         )
 
     emb = discord.Embed(
-        title=f"{EMOJI_GIFT} Agent Beta — Confirm Giveaway",
+        title=f"{EMOJI_GIFT} Friday Pilot — Confirm Giveaway",
         description=(
             f"**Prize:** {prize}\n"
             f"**Duration:** `{format_duration(duration_sec)}`\n"
@@ -1988,9 +1988,9 @@ async def _handle_take_backup(*, message, guild, plan, **_) -> bool:
     from cogs.backup import capture_server_backup
     bk = plan.get("backup") if isinstance(plan.get("backup"), dict) else {}
     bk_name = str(bk.get("name") or "").strip()[:60] or None
-    snapshot = await asyncio.to_thread(capture_server_backup, guild, name=bk_name, creator_name=f"Agent Beta ({message.author.name})")
+    snapshot = await asyncio.to_thread(capture_server_backup, guild, name=bk_name, creator_name=f"Friday Pilot ({message.author.name})")
     emb = discord.Embed(
-        title=f"{EMOJI_OK} Agent Beta — Backup Snapshot Saved",
+        title=f"{EMOJI_OK} Friday Pilot — Backup Snapshot Saved",
         description=(
             f"**Name:** `{snapshot['name']}`\n"
             f"**ID:** `{snapshot['id']}`\n"
@@ -2129,7 +2129,7 @@ async def _handle_whitelist(*, message, guild, bot, plan, lang, clean_text, **_)
             "label": f"Reverse whitelist {action} on {len(targets)} target(s)",
         })
         return discord.Embed(
-            title=f"{EMOJI_OK} Agent Beta — Whitelist Updated",
+            title=f"{EMOJI_OK} Friday Pilot — Whitelist Updated",
             description=(
                 f"**Action:** `{action.title()}`\n"
                 f"**Target(s):** " + ", ".join(lbl for _, lbl in targets) + f"\n"
@@ -2140,7 +2140,7 @@ async def _handle_whitelist(*, message, guild, bot, plan, lang, clean_text, **_)
         )
 
     emb = discord.Embed(
-        title=f"{EMOJI_SHIELD} Agent Beta — Confirm Whitelist {action.title()}",
+        title=f"{EMOJI_SHIELD} Friday Pilot — Confirm Whitelist {action.title()}",
         description=(
             f"**Action:** `{action.title()}`\n"
             f"**Target(s):** " + ", ".join(lbl for _, lbl in targets) + f"\n"
@@ -2223,7 +2223,7 @@ async def _handle_temp_role(*, message, guild, bot, bot_member, plan, lang, clea
                 failed.append(f"<@{tm.id}> (left)")
                 continue
             try:
-                await live.add_roles(r, reason=f"Agent Beta timed role ({format_duration(dur_sec)}) by {interaction.user}")
+                await live.add_roles(r, reason=f"Friday Pilot timed role ({format_duration(dur_sec)}) by {interaction.user}")
                 # Replace any existing timer for same (guild, user, role)
                 tr_list[:] = [e for e in tr_list if not (str(e.get("guild_id")) == str(guild.id) and str(e.get("user_id")) == str(live.id) and str(e.get("role_id")) == str(r.id))]
                 tr_list.append({
@@ -2246,10 +2246,10 @@ async def _handle_temp_role(*, message, guild, bot, bot_member, plan, lang, clea
             lines.append(f"• Auto-removes <t:{exp_ts}:R> (<t:{exp_ts}:f>)")
         if failed:
             lines.append(f"{EMOJI_WARN} Failed: " + ", ".join(failed))
-        return discord.Embed(title=f"{EMOJI_OK} Agent Beta — Timed Role Active", description="\n".join(lines), color=FRIDAY_SKIN_COLOR, timestamp=discord.utils.utcnow())
+        return discord.Embed(title=f"{EMOJI_OK} Friday Pilot — Timed Role Active", description="\n".join(lines), color=FRIDAY_SKIN_COLOR, timestamp=discord.utils.utcnow())
 
     emb = discord.Embed(
-        title=f"{EMOJI_TOOLS} Agent Beta — Confirm Timed Role",
+        title=f"{EMOJI_TOOLS} Friday Pilot — Confirm Timed Role",
         description=(
             f"**Role:** {target_role.mention}\n"
             f"**Member(s):** " + ", ".join(m.mention for m in target_members[:10]) + f"\n"
@@ -2329,7 +2329,7 @@ async def _handle_create_blueprint(*, message, guild, bot, bot_member, plan, lan
 
     async def _do_blueprint(interaction: discord.Interaction) -> discord.Embed:
         g = interaction.guild
-        reason = f"Agent Beta blueprint by {interaction.user} ({interaction.user.id})"
+        reason = f"Friday Pilot blueprint by {interaction.user} ({interaction.user.id})"
         cat = await g.create_category(name=cat_name, overwrites=overwrites or discord.utils.MISSING, reason=reason)
         created_ids = [cat.id]
         created_lines = [f"Category: **{cat.name}**"]
@@ -2355,7 +2355,7 @@ async def _handle_create_blueprint(*, message, guild, bot, bot_member, plan, lan
             created_ids.append(ch.id)
         _push_undo(guild.id, message.author.id, {"type": "delete_created_channels", "channel_ids": created_ids, "label": f"Delete blueprint **{cat_name}** ({len(channels)} channels)"})
         return discord.Embed(
-            title=f"{EMOJI_OK} Agent Beta — Blueprint Built!",
+            title=f"{EMOJI_OK} Friday Pilot — Blueprint Built!",
             description="\n".join(created_lines),
             color=FRIDAY_SKIN_COLOR,
             timestamp=discord.utils.utcnow(),
@@ -2374,7 +2374,7 @@ async def _handle_create_blueprint(*, message, guild, bot, bot_member, plan, lan
         suffix = f" *({', '.join(meta)})*" if meta else ""
         tree_lines.append(f"• `[{cspec['type'].upper()}]` `{cspec['name']}`{suffix}")
 
-    emb = discord.Embed(title=f"{EMOJI_TOOLS} Agent Beta — Confirm Server Blueprint", description="\n".join(tree_lines), color=FRIDAY_SKIN_COLOR, timestamp=discord.utils.utcnow())
+    emb = discord.Embed(title=f"{EMOJI_TOOLS} Friday Pilot — Confirm Server Blueprint", description="\n".join(tree_lines), color=FRIDAY_SKIN_COLOR, timestamp=discord.utils.utcnow())
     view = AgentBetaActionView(guild=guild, author_id=message.author.id, lang=lang, on_confirm=_do_blueprint, confirm_label="Build Blueprint")
     view.message = await message.reply(embed=emb, view=view, mention_author=True, allowed_mentions=discord.AllowedMentions.none())
     return True
@@ -2446,7 +2446,7 @@ async def _handle_edit_channel(*, message, guild, bot_member, plan, lang, clean_
         ch = interaction.guild.get_channel(target_ch.id)
         if not ch:
             return discord.Embed(title=f"{EMOJI_CROSS} Channel Missing", description="Channel no longer exists.", color=discord.Color.red())
-        reason = f"Agent Beta edited by {interaction.user} ({interaction.user.id})"
+        reason = f"Friday Pilot edited by {interaction.user} ({interaction.user.id})"
         if edit_kwargs:
             await ch.edit(**edit_kwargs, reason=reason)
         if locked_flag is not None or hidden_flag is not None:
@@ -2460,9 +2460,9 @@ async def _handle_edit_channel(*, message, guild, bot_member, plan, lang, clean_
                 ow.view_channel = False if hidden_flag else None
             await ch.set_permissions(interaction.guild.default_role, overwrite=ow, reason=reason)
         _push_undo(guild.id, message.author.id, {"type": "restore_channel_state", "channel_id": ch.id, "state": prev_state, "label": f"Restore `{prev_state['name']}` previous settings"})
-        return discord.Embed(title=f"{EMOJI_OK} Agent Beta — Channel Updated", description=f"**Channel:** {ch.mention}\n\n" + "\n".join(changes), color=FRIDAY_SKIN_COLOR, timestamp=discord.utils.utcnow())
+        return discord.Embed(title=f"{EMOJI_OK} Friday Pilot — Channel Updated", description=f"**Channel:** {ch.mention}\n\n" + "\n".join(changes), color=FRIDAY_SKIN_COLOR, timestamp=discord.utils.utcnow())
 
-    emb = discord.Embed(title=f"{EMOJI_TOOLS} Agent Beta — Confirm Channel Edit", description=f"Pending edits for {target_ch.mention}:\n\n" + "\n".join(changes), color=FRIDAY_SKIN_COLOR, timestamp=discord.utils.utcnow())
+    emb = discord.Embed(title=f"{EMOJI_TOOLS} Friday Pilot — Confirm Channel Edit", description=f"Pending edits for {target_ch.mention}:\n\n" + "\n".join(changes), color=FRIDAY_SKIN_COLOR, timestamp=discord.utils.utcnow())
     view = AgentBetaActionView(guild=guild, author_id=message.author.id, lang=lang, on_confirm=_do_edit_ch)
     view.message = await message.reply(embed=emb, view=view, mention_author=True, allowed_mentions=discord.AllowedMentions.none())
     return True
@@ -2484,24 +2484,24 @@ async def _handle_clone_channel(*, message, guild, bot, bot_member, plan, lang, 
         s = interaction.guild.get_channel(src.id)
         if not s:
             return discord.Embed(title=f"{EMOJI_CROSS} Channel Missing", description="Source channel no longer exists.", color=discord.Color.red())
-        cloned = await s.clone(name=new_name, reason=f"Agent Beta cloned from #{s.name} by {interaction.user}")
+        cloned = await s.clone(name=new_name, reason=f"Friday Pilot cloned from #{s.name} by {interaction.user}")
         if make_priv:
             ow = cloned.overwrites_for(interaction.guild.default_role)
             ow.view_channel = False
-            await cloned.set_permissions(interaction.guild.default_role, overwrite=ow, reason="Agent Beta clone private")
+            await cloned.set_permissions(interaction.guild.default_role, overwrite=ow, reason="Friday Pilot clone private")
             for rid in (cs.get("allowed_role_ids") or []):
                 if str(rid).isdigit():
                     r = interaction.guild.get_role(int(rid))
                     if r:
-                        await cloned.set_permissions(r, view_channel=True, send_messages=True, reason="Agent Beta clone access")
+                        await cloned.set_permissions(r, view_channel=True, send_messages=True, reason="Friday Pilot clone access")
             for rname in (cs.get("allowed_role_names") or []):
                 r, _ = _find_role_in_guild(interaction.guild, None, rname)
                 if r:
-                    await cloned.set_permissions(r, view_channel=True, send_messages=True, reason="Agent Beta clone access")
+                    await cloned.set_permissions(r, view_channel=True, send_messages=True, reason="Friday Pilot clone access")
         _push_undo(guild.id, message.author.id, {"type": "delete_created_channels", "channel_ids": [cloned.id], "label": f"Delete cloned channel `{cloned.name}`"})
-        return discord.Embed(title=f"{EMOJI_OK} Agent Beta — Channel Cloned", description=f"**Source:** {s.mention}\n**Clone:** {cloned.mention} (`{cloned.name}`)", color=FRIDAY_SKIN_COLOR, timestamp=discord.utils.utcnow())
+        return discord.Embed(title=f"{EMOJI_OK} Friday Pilot — Channel Cloned", description=f"**Source:** {s.mention}\n**Clone:** {cloned.mention} (`{cloned.name}`)", color=FRIDAY_SKIN_COLOR, timestamp=discord.utils.utcnow())
 
-    emb = discord.Embed(title=f"{EMOJI_TOOLS} Agent Beta — Confirm Channel Clone", description=f"**Source:** {src.mention}\n**New Name:** `{new_name}`\n**Private:** `{'ON' if make_priv else 'Same as source'}`", color=FRIDAY_SKIN_COLOR, timestamp=discord.utils.utcnow())
+    emb = discord.Embed(title=f"{EMOJI_TOOLS} Friday Pilot — Confirm Channel Clone", description=f"**Source:** {src.mention}\n**New Name:** `{new_name}`\n**Private:** `{'ON' if make_priv else 'Same as source'}`", color=FRIDAY_SKIN_COLOR, timestamp=discord.utils.utcnow())
     view = AgentBetaActionView(guild=guild, author_id=message.author.id, lang=lang, on_confirm=_do_clone)
     view.message = await message.reply(embed=emb, view=view, mention_author=True, allowed_mentions=discord.AllowedMentions.none())
     return True
@@ -2575,16 +2575,16 @@ async def _handle_set_channel_perms(*, message, guild, bot, bot_member, plan, la
                 setattr(ow, p, False)
             for p in reset_p:
                 setattr(ow, p, None)
-            await live_ch.set_permissions(t, overwrite=ow, reason=f"Agent Beta perms by {interaction.user}")
+            await live_ch.set_permissions(t, overwrite=ow, reason=f"Friday Pilot perms by {interaction.user}")
         return discord.Embed(
-            title=f"{EMOJI_OK} Agent Beta — Permissions Updated",
+            title=f"{EMOJI_OK} Friday Pilot — Permissions Updated",
             description=f"**Channel:** {live_ch.mention}\n**Target(s):** " + ", ".join(t.mention for t in targets) + "\n\n" + "\n".join(summary),
             color=FRIDAY_SKIN_COLOR,
             timestamp=discord.utils.utcnow(),
         )
 
     emb = discord.Embed(
-        title=f"{EMOJI_TOOLS} Agent Beta — Confirm Channel Permissions",
+        title=f"{EMOJI_TOOLS} Friday Pilot — Confirm Channel Permissions",
         description=f"**Channel:** {ch.mention}\n**Target(s):** " + ", ".join(t.mention for t in targets) + "\n\n" + "\n".join(summary),
         color=FRIDAY_SKIN_COLOR,
         timestamp=discord.utils.utcnow(),
@@ -2674,7 +2674,7 @@ async def _handle_security_check(*, message, guild, bot_member, **_) -> bool:
         color=FRIDAY_SKIN_COLOR if score >= 80 else (discord.Color.orange() if score >= 60 else discord.Color.red()),
         timestamp=discord.utils.utcnow(),
     )
-    emb.set_footer(text="Read-only scan • Friday Agent Beta v3")
+    emb.set_footer(text="Read-only scan • Friday Pilot")
     await message.reply(embed=emb, mention_author=True, allowed_mentions=discord.AllowedMentions.none())
     return True
 
@@ -2684,18 +2684,18 @@ async def _handle_undo(*, message, guild, lang, **_) -> bool:
     entry = _get_undo(guild.id, message.author.id)
     if not entry:
         await message.reply(
-            embed=discord.Embed(title=f"{EMOJI_WARN} Nothing to Undo", description="No recent Agent Beta action found within the last **10 minutes**.", color=FRIDAY_SKIN_COLOR),
+            embed=discord.Embed(title=f"{EMOJI_WARN} Nothing to Undo", description="No recent Friday Pilot action found within the last **10 minutes**.", color=FRIDAY_SKIN_COLOR),
             mention_author=True,
         )
         return True
 
-    label = entry.get("label", "Revert last Agent Beta action")
+    label = entry.get("label", "Revert last Friday Pilot action")
     etype = entry.get("type")
 
     async def _do_undo(interaction: discord.Interaction) -> discord.Embed:
         _pop_undo(guild.id, message.author.id)
         g = interaction.guild
-        reason = f"Agent Beta Undo by {interaction.user} ({interaction.user.id})"
+        reason = f"Friday Pilot Undo by {interaction.user} ({interaction.user.id})"
         if etype == "delete_created_role":
             r = g.get_role(entry["role_id"])
             if r:
@@ -2781,7 +2781,7 @@ async def _handle_undo(*, message, guild, lang, **_) -> bool:
             return discord.Embed(title=f"{EMOJI_OK} Undone", description="Removed timed role and cancelled its timer.", color=FRIDAY_SKIN_COLOR)
         return discord.Embed(title=f"{EMOJI_WARN} Cannot Undo", description="Unsupported undo entry.", color=discord.Color.orange())
 
-    emb = discord.Embed(title=f"{EMOJI_TOOLS} Agent Beta — Confirm Undo", description=f"Are you sure you want to undo your last action?\n\n• {label}", color=FRIDAY_SKIN_COLOR, timestamp=discord.utils.utcnow())
+    emb = discord.Embed(title=f"{EMOJI_TOOLS} Friday Pilot — Confirm Undo", description=f"Are you sure you want to undo your last action?\n\n• {label}", color=FRIDAY_SKIN_COLOR, timestamp=discord.utils.utcnow())
     view = AgentBetaActionView(guild=guild, author_id=message.author.id, lang=lang, on_confirm=_do_undo, confirm_label="Confirm Undo", confirm_style=discord.ButtonStyle.danger)
     view.message = await message.reply(embed=emb, view=view, mention_author=True, allowed_mentions=discord.AllowedMentions.none())
     return True

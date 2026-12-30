@@ -2248,7 +2248,7 @@ ABSOLUTE BAN ON PARROTING & PROMPT INJECTIONS:
             await message.reply(embed=embed, mention_author=True)
             return
 
-        # Agent Beta Guide ("what is agent beta?") — full guide for Owners, owner-only notice for members
+        # Friday Pilot Guide ("what is friday pilot?") — full guide for Owners, owner-only notice for members
         if message.guild is not None:
             try:
                 from agent_beta import (
