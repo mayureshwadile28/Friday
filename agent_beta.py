@@ -408,9 +408,129 @@ _ACTION_VERB_RE = re.compile(
 
 # Extra strict guard for announcements when there's NO other action noun — prevents random misfires!
 _STRICT_ANNOUNCE_VERB_RE = re.compile(
-    r"(?:\b(?:draft|write|compose|create|make|generate|prepare|likh|likho|likhde|banao|banado|banava|tayar)\b|लिख|लिखो|लिहा|बनाओ|बनादो|तयार|बनव)",
+    r"(?:\b(?:draft|write|compose|create|make|generate|prepare|ready|give|send|show|announce|likh|likho|likhde|banao|banado|banava|tayar|bhej|dedo|de\s*do|karo|kardo)\b|लिख|लिखो|लिहा|बनाओ|बनादो|तयार|बनव)",
     re.IGNORECASE,
 )
+
+# Detects explicit aesthetic / matching-font intent (including common typos like 'matcing', 'asthetic')
+_AESTHETIC_HINT_RE = re.compile(
+    r"(?:\b(?:aesthetic|asthetic|estetic|font|fonts|style|styled|stylish|matching|matcing|match|blend|similar|same\s+style|fancy|symbol|symbols|decorate|decorated)\b|"
+    r"फॉन्ट|स्टाइल|डिजाइन|सिम्बॉल|मॅचिंग|मैचिंग)",
+    re.IGNORECASE,
+)
+
+# Unicode font tables for deterministic matching against server/category siblings
+_PLAIN_LOWER = "abcdefghijklmnopqrstuvwxyz"
+_PLAIN_UPPER = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+_FONT_TABLES: Dict[str, Tuple[str, str]] = {
+    "small_caps": ("ᴀʙᴄᴅᴇғɢʜɪᴊᴋʟᴍɴᴏᴘǫʀsᴛᴜᴠᴡxʏᴢ", "ᴀʙᴄᴅᴇғɢʜɪᴊᴋʟᴍɴᴏᴘǫʀsᴛᴜᴠᴡxʏᴢ"),
+    "bold_sans":  ("𝗮𝗯𝗰𝗱𝗲𝗳𝗴𝗵𝗶𝗷𝗸𝗹𝗺𝗻𝗼𝗽𝗾𝗿𝘀𝘁𝘂𝘃𝘄𝘅𝘆𝘇", "𝗔𝗕𝗖𝗗𝗘𝗙𝗚𝗛𝗜𝗝𝗞𝗟𝗠𝗡𝗢𝗣𝗤𝗥𝗦𝗧𝗨𝗩𝗪𝗫𝗬𝗭"),
+    "italic_sans":("𝘢𝘣𝘤𝘥𝘦𝘧𝘨𝘩𝘪𝘫𝘬𝘭𝘮𝘯𝘰𝘱𝘲𝘳𝘴𝘵𝘶𝘷𝘸𝘹𝘺𝘻", "𝘈𝘉𝘊𝘋𝘌𝘍𝘎𝘏𝘐𝘑𝘒𝘓𝘔𝘕𝘖𝘗𝘘𝘙𝘚𝘛𝘜𝘝𝘞𝘟𝘠𝘡"),
+    "bold_italic":("𝙖𝙗𝙘𝙙𝙚𝙛𝙜𝙝𝙞𝙟𝙠𝙡𝙢𝙣𝙤𝙥𝙦𝙧𝙨𝙩𝙪𝙫𝙬𝙭𝙮𝙯", "𝘼𝘽𝘾𝘿𝙀𝙁𝙂𝙃𝙄𝙅𝙆𝙇𝙈𝙉𝙊𝙋𝙌𝙍𝙎𝙏𝙐𝙑𝙒𝙓𝙔𝙕"),
+    "bold_serif": ("𝐚𝐛𝐜𝐝𝐞𝐟𝐠𝐡𝐢𝐣𝐤𝐥𝐦𝐧𝐨𝐩𝐪𝐫𝐬𝐭𝐮𝐯𝐰𝐱𝐲𝐳", "𝐀𝐁𝐂𝐃𝐄𝐅𝐆𝐇𝐈𝐉𝐊𝐋𝐌𝐍𝐎𝐏𝐐𝐑𝐒𝐓𝐔𝐕𝐖𝐗𝐘𝐙"),
+    "script":     ("𝓪𝓫𝓬𝓭𝓮𝓯𝓰𝓱𝓲𝓳𝓴𝓵𝓶𝓷𝓸𝓹𝓺𝓻𝓼𝓽𝓾𝓿𝔀𝔁𝔂𝔃", "𝓐𝓑𝓒𝓓𝓔𝓕𝓖𝓗𝓘𝓙𝓚𝓛𝓜𝓝𝓞𝓟𝓠𝓡𝓢𝓣𝓤𝓥𝓦𝓧𝓨𝓩"),
+    "fraktur":    ("𝔞𝔟𝔠𝔡𝔢𝔣𝔤𝔥𝔦𝔧𝔨𝔩𝔪𝔫𝔬𝔭𝔮𝔯𝔰𝔱𝔲𝔳𝔴𝔵𝔶𝔷", "𝔄𝔅ℭ𝔇𝔈𝔉𝔊ℌℑ𝔍𝔎𝔏𝔐𝔑𝔒𝔓𝔔ℜ𝔖𝔗𝔘𝔙𝔚𝔛𝔜ℨ"),
+    "fullwidth":  ("ａｂｃｄｅｆｇｈｉｊｋｌｍｎｏｐｑｒｓｔｕｖｗｘｙｚ", "ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺ"),
+    "monospace":  ("𝚊𝚋𝚌𝚍𝚎𝚏𝚐𝚑𝚒𝚓𝚔𝚕𝚖𝚗𝚘𝚙𝚚𝚛𝚜𝚝𝚞𝚟𝚠𝚡𝚢𝚣", "𝙰𝙱𝙲𝙳𝙴𝙵𝙶𝙷𝙸𝙹𝙺𝙻𝙼𝙽𝙾𝙿𝚀𝚁𝚂𝚃𝚄𝚅𝚆𝚇𝚈𝚉"),
+    "double":     ("𝕒𝕓𝕔𝕕𝕖𝕗𝕘𝕙𝕚𝕛𝕜𝕝𝕞𝕟𝕠𝕡𝕢𝕣𝕤𝕥𝕦𝕧𝕨𝕩𝕪𝕫", "𝔸𝔹ℂ𝔻𝔼𝔽𝔾ℍ𝕀𝕁𝕂𝕃𝕄ℕ𝕆ℙℚℝ𝕊𝕋𝕌𝕍𝕎𝕏𝕐ℤ"),
+}
+
+
+def _detect_dominant_font(names: List[str]) -> Optional[str]:
+    """Detects which Unicode aesthetic font is used most frequently across sibling names."""
+    counts: Dict[str, int] = {}
+    for nm in names:
+        for fname, (low_tbl, up_tbl) in _FONT_TABLES.items():
+            charset = set(low_tbl) | set(up_tbl)
+            hits = sum(1 for ch in nm if ch in charset)
+            if hits:
+                counts[fname] = counts.get(fname, 0) + hits
+    if not counts:
+        return None
+    best = max(counts.items(), key=lambda kv: kv[1])
+    return best[0] if best[1] >= 2 else None
+
+
+def _extract_common_symbol_prefix(names: List[str]) -> str:
+    """Finds a shared decorative non-ASCII prefix used by >=2 sibling channels/roles."""
+    if len(names) < 2:
+        return ""
+    all_font_chars = set()
+    for low_tbl, up_tbl in _FONT_TABLES.values():
+        all_font_chars.update(low_tbl)
+        all_font_chars.update(up_tbl)
+    prefixes: List[str] = []
+    for nm in names:
+        p = []
+        for ch in nm:
+            if ch.isascii() and ch.isalnum():
+                break
+            if ch in all_font_chars:
+                break
+            p.append(ch)
+        pref = "".join(p).strip()
+        if pref and any(ord(c) > 127 for c in pref) and len(pref) <= 12:
+            prefixes.append(pref)
+    if len(prefixes) < 2:
+        return ""
+    # Pick the most common prefix (or longest shared leading prefix among at least 2)
+    freq: Dict[str, int] = {}
+    for pr in prefixes:
+        freq[pr] = freq.get(pr, 0) + 1
+    top_pr, top_cnt = max(freq.items(), key=lambda kv: (kv[1], len(kv[0])))
+    if top_cnt >= 2:
+        return top_pr
+    # Fallback: longest common prefix of first pair with non-ASCII symbol
+    best_lcp = ""
+    for i in range(len(prefixes)):
+        for j in range(i + 1, len(prefixes)):
+            a, b = prefixes[i], prefixes[j]
+            k = 0
+            while k < min(len(a), len(b)) and a[k] == b[k]:
+                k += 1
+            cand = a[:k].strip()
+            if len(cand) > len(best_lcp) and any(ord(c) > 127 for c in cand):
+                best_lcp = cand
+    return best_lcp
+
+
+def _apply_aesthetic_style(
+    raw_name: str,
+    sibling_names: List[str],
+    fallback_names: Optional[List[str]] = None,
+    *,
+    is_text_channel: bool = False,
+) -> Tuple[str, bool]:
+    """
+    If `raw_name` is plain ASCII, converts letters to match the sibling/server Unicode font
+    (defaulting to small-caps if siblings are styled with symbols) and borrows any shared prefix.
+    Returns (styled_name, was_styled).
+    """
+    name = (raw_name or "").strip()
+    if not name or not all(ord(c) < 128 for c in name):
+        return name[:100], False
+
+    pool = [n for n in sibling_names if n] or []
+    fb_pool = [n for n in (fallback_names or []) if n] or []
+    font_key = _detect_dominant_font(pool) or _detect_dominant_font(fb_pool) or "small_caps"
+    low_tbl, up_tbl = _FONT_TABLES[font_key]
+    trans = str.maketrans(_PLAIN_LOWER + _PLAIN_UPPER, low_tbl + up_tbl)
+    styled_core = name.translate(trans)
+
+    prefix = _extract_common_symbol_prefix(pool) or _extract_common_symbol_prefix(fb_pool)
+    if is_text_channel:
+        styled_core = styled_core.replace(" ", "-")
+        if prefix:
+            clean_pref = prefix.replace(" ", "")
+            # Preserve clean Discord divider glyph without double-hyphen
+            sep = "" if clean_pref.endswith(("・", "｜", "┃", "・", "-", "・", "﹕", "：", "»", "›")) else "・"
+            result = f"{clean_pref}{sep}{styled_core}"
+        else:
+            result = styled_core
+    else:
+        result = f"{prefix} {styled_core}" if prefix else styled_core
+
+    return result[:100], True
 _ANNOUNCE_NOUN_RE = re.compile(
     r"(?:\b(?:announcement|announcements|announcment|annoucement|elan|ailaan|ghoshna|notice|broadcast)\b|घोषणा|अनाउंसमेंट|सूचना)",
     re.IGNORECASE,
@@ -793,7 +913,13 @@ def _build_guild_context(message: discord.Message, bot_member: discord.Member, c
     roles_sorted = sorted([r for r in guild.roles if not r.is_default()], key=lambda r: r.position, reverse=True)
     role_rows = [{"id": str(r.id), "name": r.name[:50], "position": r.position, "managed": bool(r.managed)} for r in roles_sorted[:40]]
     cat_rows = [{"id": str(c.id), "name": c.name[:40]} for c in guild.categories[:20]]
-    sample_channels = [ch.name[:40] for ch in (guild.text_channels[:8] + guild.voice_channels[:4])]
+    sample_channels = [ch.name[:40] for ch in (guild.text_channels[:10] + guild.voice_channels[:5])]
+    styled_channels = [ch.name[:40] for ch in (list(guild.text_channels) + list(guild.voice_channels)) if any(ord(c) > 127 for c in ch.name)][:12]
+    category_channels = {}
+    for c in guild.categories[:15]:
+        c_chans = [ch.name[:40] for ch in getattr(c, "channels", [])[:6]]
+        if c_chans:
+            category_channels[c.name[:40]] = c_chans
     sample_roles = [r.name[:40] for r in roles_sorted[:10]]
 
     mentioned_members = []
@@ -832,6 +958,8 @@ def _build_guild_context(message: discord.Message, bot_member: discord.Member, c
         "mentioned_roles": mentioned_roles,
         "mentioned_channels": mentioned_channels,
         "categories": cat_rows,
+        "category_channels": category_channels,
+        "styled_channels": styled_channels,
         "sample_channels": sample_channels,
         "sample_roles": sample_roles,
         "roles": role_rows,
@@ -1060,9 +1188,13 @@ class AnnouncementCopyView(discord.ui.View):
 
     @discord.ui.button(label="Copy Announcement", style=discord.ButtonStyle.primary, emoji="📋")
     async def copy_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not is_agent_beta_authorized(interaction.user, interaction.guild):
+        is_allowed = (
+            interaction.user.id == self.author_id
+            or is_agent_beta_authorized(interaction.user, interaction.guild)
+        )
+        if not is_allowed:
             await interaction.response.send_message(
-                f"{EMOJI_CROSS} Only the **Server Owner** or **Bot Owner** can copy this draft.",
+                f"{EMOJI_CROSS} Only the requester, **Server Owner**, or **Bot Owner** can copy this draft.",
                 ephemeral=True,
             )
             return
@@ -1384,6 +1516,9 @@ async def _handle_create_role(*, message, guild, bot, bot_member, ceiling, plan,
     role_name = str(raw_name).strip()[:100] if raw_name is not None else ""
     if not role_name or role_name.lower() in ("null", "none", "@everyone", "@here", "everyone", "here"):
         return await _reply_clarify(message, "Need Role Name", reply_msg or "What should I name the new role?", guild.id, message.author.id, clean_text, "create_role")
+    if bool(role_spec.get("aesthetic")) or _AESTHETIC_HINT_RE.search(clean_text):
+        r_sibs = [r.name for r in sorted(guild.roles, key=lambda x: x.position, reverse=True) if not r.is_default() and any(ord(c) > 127 for c in r.name)][:12]
+        role_name, _ = _apply_aesthetic_style(role_name, r_sibs, is_text_channel=False)
 
     color_val, color_label, color_ok = _resolve_color_multilingual(role_spec.get("color"))
     if not color_ok:
@@ -1786,7 +1921,19 @@ async def _handle_create_channel(*, message, guild, bot, bot_member, plan, lang,
 
     topic = str(cs.get("topic") or "").strip()[:1024] or None if ch_type == "text" else None
     nsfw = bool(cs.get("nsfw")) if ch_type == "text" else False
-    aesthetic_tag = "`ON (blended)`" if cs.get("aesthetic") else "`OFF (simple text)`"
+    want_aesthetic = bool(cs.get("aesthetic")) or bool(_AESTHETIC_HINT_RE.search(clean_text))
+    if want_aesthetic:
+        cat_sibs = [c.name for c in getattr(category, "channels", [])] if category else []
+        if ch_type == "category":
+            cat_sibs = [c.name for c in guild.categories if any(ord(ch) > 127 for ch in c.name)][:12]
+        srv_fb = [c.name for c in (list(guild.text_channels) + list(guild.voice_channels)) if any(ord(ch) > 127 for ch in c.name)][:15]
+        raw_name, _ = _apply_aesthetic_style(
+            raw_name,
+            cat_sibs,
+            srv_fb,
+            is_text_channel=(ch_type == "text"),
+        )
+    aesthetic_tag = "`ON (blended)`" if want_aesthetic else "`OFF (simple text)`"
 
     async def _do_create_ch(interaction: discord.Interaction) -> discord.Embed:
         g = interaction.guild
@@ -1965,9 +2112,9 @@ async def _handle_create_giveaway(*, message, guild, bot, plan, lang, clean_text
 
 
 # ── 7. DRAFT ANNOUNCEMENT (with Copy Raw Text button!) ──
-async def _handle_draft_announcement(*, message, guild, plan, clean_text, **_) -> bool:
+async def _handle_draft_announcement(*, message, guild, plan, clean_text, reply_msg="", **_) -> bool:
     ann = plan.get("announcement") if isinstance(plan.get("announcement"), dict) else {}
-    raw_md = str(ann.get("raw_markdown") or "").strip()
+    raw_md = str(ann.get("raw_markdown") or "").strip() or str(reply_msg or "").strip()
     if not raw_md:
         return await _reply_clarify(message, "Announcement Topic", "What should the announcement be about?", guild.id, message.author.id, clean_text, "draft_announcement")
     # Ensure leading # heading stays intact for copying
@@ -2299,6 +2446,14 @@ async def _handle_create_blueprint(*, message, guild, bot, bot_member, plan, lan
     if not cat_name or not channels:
         return await _reply_clarify(message, "Blueprint Details Needed", "Please give a **category name** and at least **1 channel** to build!", guild.id, message.author.id, clean_text, "create_blueprint")
 
+    want_bp_aes = bool(bp.get("aesthetic")) or bool(_AESTHETIC_HINT_RE.search(clean_text))
+    if want_bp_aes:
+        cat_pool = [c.name for c in guild.categories if any(ord(ch) > 127 for ch in c.name)][:12]
+        ch_pool = [c.name for c in (list(guild.text_channels) + list(guild.voice_channels)) if any(ord(ch) > 127 for ch in c.name)][:15]
+        cat_name, _ = _apply_aesthetic_style(cat_name, cat_pool, ch_pool, is_text_channel=False)
+        for cspec in channels:
+            cspec["name"], _ = _apply_aesthetic_style(cspec["name"], ch_pool, cat_pool, is_text_channel=(cspec["type"] == "text"))
+
     is_private = bool(bp.get("private"))
     overwrites: Dict[discord.Role | discord.Member, discord.PermissionOverwrite] = {}
     allowed_labels: List[str] = []
@@ -2361,7 +2516,7 @@ async def _handle_create_blueprint(*, message, guild, bot, bot_member, plan, lan
             timestamp=discord.utils.utcnow(),
         )
 
-    tree_lines = [f"**Category:** `{cat_name}` ({'Private' if is_private else 'Public'})", f"**Aesthetic:** `{'ON' if bp.get('aesthetic') else 'OFF (simple text)'}`"]
+    tree_lines = [f"**Category:** `{cat_name}` ({'Private' if is_private else 'Public'})", f"**Aesthetic:** `{'ON (blended)' if want_bp_aes else 'OFF (simple text)'}`"]
     if allowed_labels:
         tree_lines.append("**Allowed:** " + ", ".join(allowed_labels[:8]))
     tree_lines.append(f"\n**Channels ({len(channels)}):**")

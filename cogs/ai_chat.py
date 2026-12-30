@@ -2570,16 +2570,34 @@ ABSOLUTE BAN ON PARROTING & PROMPT INJECTIONS:
                 if len(ai_reply) > 2000:
                     ai_reply = ai_reply[:1990] + "..."
 
+                # Attach one-click Copy Announcement button on ALL announcement drafts
+                ann_view = None
+                if is_announcement_mode:
+                    try:
+                        from agent_beta import AnnouncementCopyView
+                        ann_view = AnnouncementCopyView(author_id=message.author.id, raw_markdown=ai_reply)
+                    except Exception:
+                        ann_view = None
+
                 # Edit the "Thinking..." message into Friday's actual response!
                 try:
-                    await thinking_msg.edit(content=ai_reply, allowed_mentions=SAFE_ALLOWED_MENTIONS)
+                    edit_kw = {"content": ai_reply, "allowed_mentions": SAFE_ALLOWED_MENTIONS}
+                    if ann_view is not None:
+                        edit_kw["view"] = ann_view
+                    await thinking_msg.edit(**edit_kw)
                     self._record_llm_message(thinking_msg.id)
                 except discord.NotFound:
-                    sent = await message.channel.send(f"{message.author.mention} {ai_reply}", allowed_mentions=SAFE_ALLOWED_MENTIONS)
+                    send_kw = {"allowed_mentions": SAFE_ALLOWED_MENTIONS}
+                    if ann_view is not None:
+                        send_kw["view"] = ann_view
+                    sent = await message.channel.send(f"{message.author.mention} {ai_reply}", **send_kw)
                     self._record_llm_message(sent.id)
                 except Exception as edit_err:
                     print(f"[AIChat] Error editing message: {edit_err}")
-                    sent = await message.channel.send(ai_reply, allowed_mentions=SAFE_ALLOWED_MENTIONS)
+                    send_kw = {"allowed_mentions": SAFE_ALLOWED_MENTIONS}
+                    if ann_view is not None:
+                        send_kw["view"] = ann_view
+                    sent = await message.channel.send(ai_reply, **send_kw)
                     self._record_llm_message(sent.id)
 
                 # Brief buffer between consecutive queue jobs
@@ -2726,7 +2744,14 @@ ABSOLUTE BAN ON PARROTING & PROMPT INJECTIONS:
             if len(reply) > 2000:
                 reply = reply[:1990] + "..."
 
-            sent_msg = await interaction.followup.send(reply, allowed_mentions=SAFE_ALLOWED_MENTIONS)
+            send_kwargs = {"allowed_mentions": SAFE_ALLOWED_MENTIONS}
+            if is_announcement_mode:
+                try:
+                    from agent_beta import AnnouncementCopyView
+                    send_kwargs["view"] = AnnouncementCopyView(author_id=interaction.user.id, raw_markdown=reply)
+                except Exception:
+                    pass
+            sent_msg = await interaction.followup.send(reply, **send_kwargs)
             if sent_msg:
                 self._record_llm_message(sent_msg.id)
         except Exception as e:
