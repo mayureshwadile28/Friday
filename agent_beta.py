@@ -659,12 +659,27 @@ _DRY_RUN_QUICK_RE = re.compile(
     re.IGNORECASE,
 )
 
+_REMINDER_QUICK_RE = re.compile(
+    r"(?:\b(?:remind|reminder|reminders|timer|timers|alarm|countdown)\b|"
+    r"\byaad\s*(?:dena|dedena|dila|dilana|dila\s*do|dila\s*dena|karwa|karwana|rakhna|rakho|kar|karo|de)\b|"
+    r"\b(?:baad|bad)\s+(?:muje|mujhe|muze|hamko|hume)?\s*(?:yaad|bata|batana|ping|msg|message|bol|bula)\b|"
+    r"\baathvan\s*(?:de|dya|kar|kara)\b|"
+    r"याद\s*(?:दिला|देना|करा|करवा)|आठवण\s*(?:कर|द्या)|रिमाइंड|टाइमर|अलार्म)",
+    re.IGNORECASE,
+)
+
 
 def looks_like_agent_beta_request(text: str, has_active_session: bool = False) -> bool:
     """Ultra-fast (<0.03ms) pre-filter so normal owner chat never pays an extra LLM call."""
     if not text or len(text) < 2:
         return False
-    if _UNDO_QUICK_RE.search(text) or _SEC_CHECK_QUICK_RE.search(text) or _TEMP_ROLE_QUICK_RE.search(text) or _DRY_RUN_QUICK_RE.search(text):
+    if (
+        _UNDO_QUICK_RE.search(text)
+        or _SEC_CHECK_QUICK_RE.search(text)
+        or _TEMP_ROLE_QUICK_RE.search(text)
+        or _DRY_RUN_QUICK_RE.search(text)
+        or _REMINDER_QUICK_RE.search(text)
+    ):
         return True
     if has_active_session and len(text) <= 160:
         return True
@@ -709,7 +724,7 @@ RULES:
   - "access_audit": read-only dry-run: mode="channel_access" ("who can see #ch?") OR mode="role_move_sim" ("what happens if I move @R1 above @R2?")
   - "bulk_role": mode="copy_all"|"move_all"|"strip_all" (give/move everyone in source_role to target_role, OR remove target_role from everyone)
   - "send_embed": post a clean styled embed card to a channel (title, description, color, footer, channel_id/name) — preview first!
-  - "schedule_task": action="reminder"|"unlock_channel"|"lock_channel" with duration (e.g. "30m", "2h") and text/channel
+  - "schedule_task": action="reminder"|"unlock_channel"|"lock_channel" (also covers timer/alarm/"yaad dena"/"baad ping") with duration (e.g. "30m", "2h") and text/channel (for bare "set 2hr timer" with no message, set text="Timer finished!")
   - "list_schedules" | "cancel_schedule": view or cancel pending scheduled tasks (task_id or "latest")
   - "event_mode": action="start"|"end"|"extend"|"status" (name, duration optional — omit for unlimited, slowmode_channel_name/id, slowmode_seconds, lock_channel_names, vc_name, vc_limit, role_name)
   - "analytics_qa": read-only live server stats today (messages, commands, joins, leaves, top channels/commands, VC peak)
