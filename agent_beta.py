@@ -85,6 +85,18 @@ def _clear_session(guild_id: int, user_id: int) -> None:
     _SESSION_MEMORY.pop((guild_id, user_id), None)
 
 
+def is_reply_to_pilot_session(message: discord.Message) -> bool:
+    """Returns True if an authorized owner is replying directly to an active Friday Pilot clarify message."""
+    if not message.guild or not message.reference or not message.reference.message_id:
+        return False
+    if not is_agent_beta_authorized(message.author, message.guild):
+        return False
+    sess = _get_session(message.guild.id, message.author.id)
+    if not sess:
+        return False
+    return sess.get("clarify_msg_id") == message.reference.message_id
+
+
 # ── Lightweight In-RAM Undo Stack (Zero Disk, 10-min TTL, max 50 entries) ──
 _UNDO_TTL_SEC = 600.0
 _UNDO_MAX_ENTRIES = 50
@@ -1448,19 +1460,20 @@ async def handle_agent_beta_message(
         return True
 
     if intent == "clarify":
-        _save_session(guild.id, message.author.id, {
-            "last_intent": "clarify",
-            "last_user_msg": clean_text,
-            "last_reply": reply_msg,
-        })
         emb = discord.Embed(
             title=f"{EMOJI_TOOLS} Friday Pilot",
             description=reply_msg or "Could you clarify the exact details you'd like?",
             color=FRIDAY_SKIN_COLOR,
             timestamp=discord.utils.utcnow(),
         )
-        emb.set_footer(text="Reply within 2 minutes to continue • Friday Pilot")
-        await message.reply(embed=emb, mention_author=True, allowed_mentions=discord.AllowedMentions.none())
+        emb.set_footer(text="Reply directly to this message within 2 minutes to continue • Friday Pilot")
+        sent = await message.reply(embed=emb, mention_author=True, allowed_mentions=discord.AllowedMentions.none())
+        _save_session(guild.id, message.author.id, {
+            "last_intent": "clarify",
+            "last_user_msg": clean_text,
+            "last_reply": reply_msg,
+            "clarify_msg_id": getattr(sent, "id", None),
+        })
         return True
 
     # Route by intent
@@ -1505,10 +1518,15 @@ async def handle_agent_beta_message(
 
 
 async def _reply_clarify(message: discord.Message, title: str, text: str, guild_id: int, user_id: int, clean_text: str, intent: str) -> bool:
-    _save_session(guild_id, user_id, {"last_intent": intent, "last_user_msg": clean_text, "last_reply": text})
     emb = discord.Embed(title=f"{EMOJI_TOOLS} Friday Pilot — {title}", description=text, color=FRIDAY_SKIN_COLOR)
-    emb.set_footer(text="Reply within 2 minutes to continue • Friday Pilot")
-    await message.reply(embed=emb, mention_author=True, allowed_mentions=discord.AllowedMentions.none())
+    emb.set_footer(text="Reply directly to this message within 2 minutes to continue • Friday Pilot")
+    sent = await message.reply(embed=emb, mention_author=True, allowed_mentions=discord.AllowedMentions.none())
+    _save_session(guild_id, user_id, {
+        "last_intent": intent,
+        "last_user_msg": clean_text,
+        "last_reply": text,
+        "clarify_msg_id": getattr(sent, "id", None),
+    })
     return True
 
 

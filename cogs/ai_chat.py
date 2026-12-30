@@ -2226,7 +2226,14 @@ ABSOLUTE BAN ON PARROTING & PROMPT INJECTIONS:
                     if ref_id in self.llm_message_ids:
                         is_reply_to_friday_llm = True
                     else:
-                        return
+                        try:
+                            from agent_beta import is_reply_to_pilot_session
+                            if is_reply_to_pilot_session(message):
+                                is_reply_to_friday_llm = True
+                            else:
+                                return
+                        except Exception:
+                            return
             except Exception:
                 pass
 
