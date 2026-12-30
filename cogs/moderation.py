@@ -1301,6 +1301,37 @@ class Moderation(commands.Cog):
                 continue
             await case_store.mark_case_inactive_async(gid_s, case_id)
 
+        # Agent Beta v3: expire timed auto-revert roles (piggybacks existing 60s loop — zero extra tasks!)
+        temp_roles = db.data.get("temp_roles") if isinstance(getattr(db, "data", None), dict) else None
+        if isinstance(temp_roles, list) and temp_roles:
+            now_ts = time.time()
+            remaining = []
+            changed = False
+            for entry in temp_roles:
+                try:
+                    exp = float(entry.get("expires_at", 0))
+                    if exp > now_ts:
+                        remaining.append(entry)
+                        continue
+                    changed = True
+                    gid_s = str(entry.get("guild_id", ""))
+                    uid_s = str(entry.get("user_id", ""))
+                    rid_s = str(entry.get("role_id", ""))
+                    if not (gid_s.isdigit() and uid_s.isdigit() and rid_s.isdigit()):
+                        continue
+                    guild = self.bot.get_guild(int(gid_s))
+                    if not guild:
+                        continue
+                    member = guild.get_member(int(uid_s))
+                    role = guild.get_role(int(rid_s))
+                    if member and role and role in member.roles:
+                        await member.remove_roles(role, reason="Agent Beta timed role expired")
+                except Exception as tr_err:
+                    print(f"⚠️ [TempRole Loop] {tr_err}")
+            if changed:
+                db.data["temp_roles"] = remaining
+                db.save_data()
+
     @tempban_expiry_loop.before_loop
     async def _before_tempban_loop(self):
         await self.bot.wait_until_ready()

@@ -2248,10 +2248,21 @@ ABSOLUTE BAN ON PARROTING & PROMPT INJECTIONS:
             await message.reply(embed=embed, mention_author=True)
             return
 
-        # Agent Beta — Natural-Language Role Creation (strictly Server Owner & Bot Owner 1437092585796665477)
+        # Agent Beta Guide ("what is agent beta?") — full guide for Owners, owner-only notice for members
         if message.guild is not None:
             try:
-                from agent_beta import handle_agent_beta_message
+                from agent_beta import (
+                    build_agent_beta_guide_embed,
+                    is_agent_beta_authorized,
+                    is_agent_beta_info_query,
+                    _refine_detected_language,
+                    handle_agent_beta_message,
+                )
+                if is_agent_beta_info_query(clean_text):
+                    auth = is_agent_beta_authorized(message.author, message.guild)
+                    g_lang = _refine_detected_language(clean_text, "hinglish")
+                    await message.reply(embed=build_agent_beta_guide_embed(auth, g_lang), mention_author=True)
+                    return
                 handled_beta = await handle_agent_beta_message(
                     message=message,
                     clean_text=clean_text,

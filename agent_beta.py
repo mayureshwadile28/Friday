@@ -85,6 +85,127 @@ def _clear_session(guild_id: int, user_id: int) -> None:
     _SESSION_MEMORY.pop((guild_id, user_id), None)
 
 
+# ── Lightweight In-RAM Undo Stack (Zero Disk, 10-min TTL, max 50 entries) ──
+_UNDO_TTL_SEC = 600.0
+_UNDO_MAX_ENTRIES = 50
+_UNDO_STACK: Dict[Tuple[int, int], Dict[str, Any]] = {}
+
+
+def _prune_undo(now: Optional[float] = None) -> None:
+    ts = now if now is not None else time.monotonic()
+    expired = [k for k, v in _UNDO_STACK.items() if ts - v.get("ts", 0.0) > _UNDO_TTL_SEC]
+    for k in expired:
+        _UNDO_STACK.pop(k, None)
+    if len(_UNDO_STACK) > _UNDO_MAX_ENTRIES:
+        oldest = sorted(_UNDO_STACK.items(), key=lambda kv: kv[1].get("ts", 0.0))
+        for k, _ in oldest[: len(_UNDO_STACK) - _UNDO_MAX_ENTRIES]:
+            _UNDO_STACK.pop(k, None)
+
+
+def _push_undo(guild_id: int, user_id: int, payload: Dict[str, Any]) -> None:
+    _prune_undo()
+    entry = dict(payload)
+    entry["ts"] = time.monotonic()
+    _UNDO_STACK[(guild_id, user_id)] = entry
+    _prune_undo()
+
+
+def _get_undo(guild_id: int, user_id: int) -> Optional[Dict[str, Any]]:
+    _prune_undo()
+    return _UNDO_STACK.get((guild_id, user_id))
+
+
+def _pop_undo(guild_id: int, user_id: int) -> Optional[Dict[str, Any]]:
+    _prune_undo()
+    return _UNDO_STACK.pop((guild_id, user_id), None)
+
+
+# ── "What is Agent Beta?" Guide Detection (for ALL users) ──
+_AGENT_INFO_RE = re.compile(
+    r"(?:\b(?:what\s+is|whats|what's|explain|about|guide|help\s+(?:with|for)|how\s+to\s+use|features?\s+of|can\s+you\s+do|capabilities\s+of|tell\s+me\s+about)\b[\w\s]{0,18}\bagent(?:\s*beta)?\b|"
+    r"\bagent\s*beta\b[\w\s]{0,18}\b(?:what|kya\s+hai|guide|help|kaise|features?|info|mhanje\s+kay|काय\s+आहे|म्हणजे\s+काय|क्या\s+है|कैसे|मदद)\b|"
+    r"^\s*agent\s*beta\s*[?!.]*\s*$)",
+    re.IGNORECASE,
+)
+
+_UNDO_QUICK_RE = re.compile(
+    r"(?:\b(?:undo|revert|rollback)\b|वापस\s*कर|उलटा\s*कर|मागे\s*घे|पुन्हा\s*पहिल्यासारखं)",
+    re.IGNORECASE,
+)
+
+_SEC_CHECK_QUICK_RE = re.compile(
+    r"(?:\b(?:security|antinuke|anti-nuke|server)\s+(?:check|scan|audit|health|report|score)\b|\bquick\s+security\s+check\b|सुरक्षा\s+(?:जांच|तपासा|चेक))",
+    re.IGNORECASE,
+)
+
+
+def is_agent_beta_info_query(text: str) -> bool:
+    if not text or len(text) > 120:
+        return False
+    return bool(_AGENT_INFO_RE.search(text.strip()))
+
+
+def build_agent_beta_guide_embed(authorized: bool, lang: str = "en") -> discord.Embed:
+    """Returns full owner guide for Server/Bot Owner, or clean owner-only notice for regular members."""
+    if not authorized:
+        if lang == "hi":
+            desc = "🔒 **Agent Beta** एक निजी ओनर-ओनली सुविधा है। इसका उपयोग केवल **Server Owner** और **Bot Owner** ही कर सकते हैं।"
+        elif lang == "hinglish":
+            desc = "🔒 **Agent Beta** ek private owner-only feature hai. Isse sirf **Server Owner** aur **Bot Owner** hi use kar sakte hain."
+        elif lang == "mr":
+            desc = "🔒 **Agent Beta** ही फक्त **Server Owner** आणि **Bot Owner** साठीची खाजगी सुविधा आहे."
+        else:
+            desc = "🔒 **Agent Beta** is a private assistant restricted exclusively to the **Server Owner** and **Bot Owner**."
+        return discord.Embed(title=f"{EMOJI_SHIELD} Agent Beta — Owner Only", description=desc, color=FRIDAY_SKIN_COLOR)
+
+    emb = discord.Embed(
+        title=f"{EMOJI_TOOLS} Friday Agent Beta v3 — Owner Guide",
+        description=(
+            "Mention `@Friday` naturally in **English, Hinglish, Hindi, or Marathi** — Friday plans the action safely and asks for **human confirmation** before sensitive changes.\n\n"
+            "**Roles & Timed Roles**\n"
+            "• `create a role VIP red display on mentionable off below my role`\n"
+            "• `edit role VIP color to gold and rename to Elite`\n"
+            "• `give @user Event Host for 3 hours` *(auto-removes!)*\n"
+            "• `delete role Testing`\n\n"
+            "**Channels, Blueprints & Permissions**\n"
+            "• `build a Gaming category with text chat, clips, and 2 voice rooms limit 5` *(say 'aesthetic' to match server style!)*\n"
+            "• `lock #events for @everyone` / `clone #general as vip-chat private for @VIP`\n"
+            "• `allow @Mod to send messages and attach files in #reports`\n\n"
+            "**Security, Backups & Undo**\n"
+            "• `do a quick security check` *(health score + risk scan)*\n"
+            "• `undo that` *(reverts your last Agent Beta action, 10m window)*\n"
+            "• `take a backup snapshot` / `who has administrator?`\n"
+            "• `whitelist @OwO for gif` *(or say 'universal' for full immunity)*\n\n"
+            "**Community**\n"
+            "• `start a giveaway for 5000 coins 2h in #giveaways 1 winner`\n"
+            "• `draft an announcement about game night at 9pm` *(includes 1-click Copy button)*"
+        ),
+        color=FRIDAY_SKIN_COLOR,
+        timestamp=discord.utils.utcnow(),
+    )
+    emb.set_footer(text="Owner-only (Server Owner & Bot Owner) • Zero moderation commands • Pure RAM undo (10m)")
+    return emb
+
+
+def _normalize_duration_multilingual(raw: str) -> str:
+    """Converts common Hindi/Hinglish/Marathi duration words to parse_duration format."""
+    if not raw:
+        return ""
+    s = str(raw).lower().strip()
+    repls = [
+        (r"(?:\b(?:ghanta|ghante|ghanto|hour|hours|hr|hrs)\b|तासांसाठी|तासासाठी|तास|घंटे|घंटा)", "h"),
+        (r"(?:\b(?:minute|minutes|min|mins)\b|मिनिटांसाठी|मिनिटे|मिनट)", "m"),
+        (r"(?:\b(?:second|seconds|sec|secs)\b|सेकंद|सेकंड)", "s"),
+        (r"(?:\b(?:din|day|days)\b|दिवसांसाठी|दिवस)", "d"),
+        (r"(?:\b(?:hafta|hafte|week|weeks)\b|आठवडा|हफ्ते)", "w"),
+    ]
+    for pat, unit in repls:
+        s = re.sub(pat, unit, s)
+    s = re.sub(r"(\d+)\s*([smhdw])\b", r"\1\2", s)
+    s = re.sub(r"(?:\b(?:for|ke\s+liye|liye|saathi|sathi)\b|साठी|के\s+लिए)", "", s).strip()
+    return s
+
+
 # Dangerous permissions ALWAYS gated behind final human confirmation button
 DANGEROUS_PERMS = {
     "administrator",
@@ -275,13 +396,13 @@ MULTILINGUAL_COLOR_MAP = {
 
 # Fast zero-LLM pre-filter (only runs for Server Owner / Bot Owner!)
 _ACTION_NOUN_RE = re.compile(
-    r"(?:\b(?:role|roles|rol|pad|channel|channels|channal|channals|vc|voice|category|categories|giveaway|gw|announcement|announcements|announcment|annoucement|elan|ghoshna|backup|snapshot|whitelist|wl|admin|admins|administrator)\b|"
-    r"रोल|पद|चॅनल|चैनल|कॅटेगरी|कैटेगरी|गिवअवे|घोषणा|अनाउंसमेंट|बॅकअप|बैकअप|व्हाइटलिस्ट|व्हाईटलिस्ट|एडमिन)",
+    r"(?:\b(?:role|roles|rol|pad|channel|channels|channal|channals|vc|voice|category|categories|blueprint|corner|section|setup|giveaway|gw|announcement|announcements|announcment|annoucement|elan|ghoshna|backup|snapshot|whitelist|wl|admin|admins|administrator|security|antinuke|anti-nuke|health|undo|revert|rollback|slowmode|lock|unlock|hide|unhide|clone)\b|"
+    r"रोल|पद|चॅनल|चैनल|कॅटेगरी|कैटेगरी|गिवअवे|घोषणा|अनाउंसमेंट|बॅकअप|बैकअप|व्हाइटलिस्ट|व्हाईटलिस्ट|एडमिन|सुरक्षा|वापस)",
     re.IGNORECASE,
 )
 _ACTION_VERB_RE = re.compile(
-    r"(?:\b(?:create|make|new|add|build|setup|spawn|edit|change|update|modify|rename|move|set|color|colour|toggle|delete|remove|del|drop|give|assign|take|strip|start|launch|host|draft|write|compose|prepare|snapshot|save|capture|list|show|who|check|audit|whitelist|unwhitelist|wl|allow|exempt|banao|bana|banado|banaye|banv|banva|banav|banava|tayar|taiyar|chahiye|chaiye|kardo|krdo|karna|karo|likh|likho|likhde|hatado|hata|hatao|nikalo|badlo|badal|dikhao|dakhva|kaun|kon|de|dedo|dya|kadha|kadh|ban)\b|"
-    r"बनाओ|बनादो|बनाना|बनाये|बनवा|बनव|तयार|तैयार|नया|नवीन|चाहिए|हवा|पाहिजे|डिलीट|हटाओ|हटादो|काढ|बदल|बदलो|लिख|लिखो|लीहा|लिहा|दिखाओ|दाखवा|कौन|कोण|द्या|दे|दो|ले|काढा|कर|करा)",
+    r"(?:\b(?:create|make|new|add|build|setup|spawn|edit|change|update|modify|rename|move|set|color|colour|toggle|delete|remove|del|drop|give|assign|take|strip|start|launch|host|draft|write|compose|prepare|snapshot|save|capture|list|show|who|check|scan|audit|report|whitelist|unwhitelist|wl|allow|deny|exempt|lock|unlock|hide|unhide|clone|copy|undo|revert|rollback|temp|temporary|banao|bana|banado|banaye|banv|banva|banav|banava|tayar|taiyar|chahiye|chaiye|kardo|krdo|karna|karo|likh|likho|likhde|hatado|hata|hatao|nikalo|badlo|badal|dikhao|dakhva|kaun|kon|de|dedo|dya|kadha|kadh|ban|thoda|liye|saathi)\b|"
+    r"बनाओ|बनादो|बनाना|बनाये|बनवा|बनव|तयार|तैयार|नया|नवीन|चाहिए|हवा|पाहिजे|डिलीट|हटाओ|हटादो|काढ|बदल|बदलो|लिख|लिखो|लीहा|लिहा|दिखाओ|दाखवा|कौन|कोण|द्या|दे|दो|ले|काढा|कर|करा|जांच|तपासा|वापस)",
     re.IGNORECASE,
 )
 
@@ -323,16 +444,25 @@ def is_agent_beta_authorized(member: Optional[discord.Member | discord.User], gu
     return member.id == OWNER_USER_ID or member.id == guild.owner_id
 
 
+_TEMP_ROLE_QUICK_RE = re.compile(
+    r"(?:\b(?:give|assign|grant|de|dedo|dya)\b.{1,60}\b(?:for|ke\s+liye|saathi|sathi)\s+\d+\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|ghanta|ghante|d|day|days|din|w|week|weeks)\b|"
+    r"\d+\s*(?:तास|तासांसाठी|घंटा|घंटे|मिनट|मिनिटे|दिवस))",
+    re.IGNORECASE,
+)
+
+
 def looks_like_agent_beta_request(text: str, has_active_session: bool = False) -> bool:
     """Ultra-fast (<0.03ms) pre-filter so normal owner chat never pays an extra LLM call."""
     if not text or len(text) < 2:
         return False
+    if _UNDO_QUICK_RE.search(text) or _SEC_CHECK_QUICK_RE.search(text) or _TEMP_ROLE_QUICK_RE.search(text):
+        return True
     if has_active_session and len(text) <= 160:
         return True
     # Avoid letting casual sentences about "announcement" trigger Agent Beta
     has_ann = bool(_ANNOUNCE_NOUN_RE.search(text))
     has_other_noun = bool(re.search(
-        r"(?:\b(?:role|roles|rol|pad|channel|channels|channal|channals|vc|voice|category|categories|giveaway|gw|backup|snapshot|whitelist|wl|admin|admins|administrator)\b|रोल|पद|चॅनल|चैनल|कॅटेगरी|कैटेगरी|गिवअवे|बॅकअप|बैकअप|व्हाइटलिस्ट|व्हाईटलिस्ट|एडमिन)",
+        r"(?:\b(?:role|roles|rol|pad|channel|channels|channal|channals|vc|voice|category|categories|blueprint|giveaway|gw|backup|snapshot|whitelist|wl|admin|admins|administrator|security|undo|revert|lock|unlock|hide|unhide|clone)\b|रोल|पद|चॅनल|चैनल|कॅटेगरी|कैटेगरी|गिवअवे|बॅकअप|बैकअप|व्हाइटलिस्ट|व्हाईटलिस्ट|एडमिन|सुरक्षा)",
         text,
         re.IGNORECASE,
     ))
@@ -343,7 +473,7 @@ def looks_like_agent_beta_request(text: str, has_active_session: bool = False) -
     return bool(_ACTION_NOUN_RE.search(text) and _ACTION_VERB_RE.search(text))
 
 
-AGENT_BETA_SYSTEM_PROMPT = """You are Friday Agent Beta v2, a strict, deterministic intent parser for Discord server management.
+AGENT_BETA_SYSTEM_PROMPT = """You are Friday Agent Beta v3, a strict, deterministic intent parser for Discord server management.
 You ONLY output a single valid JSON object. NEVER output markdown, prose, code fences, or explanations outside JSON.
 
 SECURITY & ANTI-INJECTION RULES:
@@ -353,97 +483,79 @@ SECURITY & ANTI-INJECTION RULES:
   2. "edit_role"          — edit an existing role (rename/color/hoist/mentionable/position/add_permissions/remove_permissions)
   3. "assign_role"        — give an existing role to @mentioned member(s)
   4. "remove_role"        — remove an existing role from @mentioned member(s)
-  5. "delete_role"        — delete an existing role
-  6. "create_channel"     — create a text channel, voice channel, or category (optional category parent, private/allowed roles/members, user_limit, slowmode_seconds, topic, nsfw, aesthetic)
-  7. "create_giveaway"    — start a giveaway (prize, duration, winners, description, channel)
-  8. "draft_announcement" — ONLY when the user EXPLICITLY asks to write/draft/compose an announcement!
-  9. "take_backup"        — capture a server snapshot backup right now
-  10. "role_audit"        — read-only query: who has Administrator, or who has a specific role
-  11. "whitelist_member"  — add/remove a @mentioned user or role on security whitelist (feature-scoped by default; "universal" ONLY if explicitly asked!)
-  12. "clarify"           — required detail is missing, unknown, or ambiguous; ask concisely in user's language!
-  13. "unsupported"       — requested an action NOT supported yet (e.g. kick/ban/timeout/mute/purge moderation commands — remind them to use Friday's slash/prefix mod commands!)
-  14. "chat"              — normal conversation, general question, "how do I...", or casual talk mentioning announcement/role/channel/giveaway WITHOUT asking Friday to perform/draft it!
+  5. "temp_role"          — assign an existing role to @mentioned member(s) for a specific duration (auto-removes when expired!)
+  6. "delete_role"        — delete an existing role
+  7. "create_channel"     — create ONE text channel, voice channel, or category (optional category parent, private/allowed roles/members, user_limit, slowmode_seconds, topic, nsfw, aesthetic)
+  8. "create_blueprint"   — create a category + MULTIPLE text/voice channels in ONE shot (max 12 channels; optional private/allowed roles/members, aesthetic)
+  9. "edit_channel"       — edit an existing channel (rename, topic, slowmode_seconds, nsfw, user_limit, category move, locked true/false, hidden true/false)
+  10. "clone_channel"     — clone an existing channel with a new name (optional private/category/allowed roles)
+  11. "set_channel_perms" — allow/deny channel permissions (view_channel, send_messages, connect, speak, attach_files, embed_links, add_reactions, manage_messages) for @roles/@members/@everyone
+  12. "create_giveaway"   — start a giveaway (prize, duration, winners, description, channel)
+  13. "draft_announcement"— ONLY when the user EXPLICITLY asks to write/draft/compose an announcement!
+  14. "take_backup"       — capture a server snapshot backup right now
+  15. "role_audit"        — read-only query: who has Administrator, or who has a specific role
+  16. "security_check"    — read-only server security health scan & risk score
+  17. "undo_last_action"  — undo/revert the owner's last Agent Beta action
+  18. "whitelist_member"  — add/remove a @mentioned user or role on security whitelist (feature-scoped by default; "universal" ONLY if explicitly asked!)
+  19. "clarify"           — required detail is missing, unknown, or ambiguous; ask concisely in user's language!
+  20. "unsupported"       — requested an action NOT supported (e.g. kick/ban/timeout/mute/purge moderation — remind them to use Friday's slash/prefix mod commands!)
+  21. "chat"              — normal conversation, general question, or casual mention without asking Friday to perform/draft anything!
 
 STRICT INTENT GUARDRAILS:
-- ANNOUNCEMENT ANTI-MISFIRE RULE: Return "draft_announcement" ONLY if the user explicitly commands Friday to write/draft/compose/prepare an announcement/notice text. Casual chat, questions, past events ("yesterday's announcement was funny", "what is an announcement?", "should we announce?") MUST return "chat"!
-- When drafting an announcement: use clean Discord markdown (`# Main Heading`, `## Section`, bullets, optional aesthetic fonts ONLY if asked). NEVER invent `<:custom:id>` emojis — leave clean spacing so the owner can paste custom server emojis!
-- AESTHETIC STYLING RULE: Set `"aesthetic": true` ONLY if the user explicitly asks to add aesthetic symbols, fonts, or blend/match existing server channels or roles. Otherwise set `"aesthetic": false` and use clean plain text names! When `"aesthetic": true`, craft the name inspired by `sample_channels` / `sample_roles` in CONTEXT.
+- ANNOUNCEMENT ANTI-MISFIRE RULE: Return "draft_announcement" ONLY if the user explicitly commands Friday to write/draft/compose/prepare an announcement/notice text. Casual chat or questions MUST return "chat"!
+- When drafting an announcement: use clean Discord markdown (`# Main Heading`, `## Section`, bullets). NEVER invent `<:custom:id>` emojis.
+- AESTHETIC STYLING RULE: Set `"aesthetic": true` ONLY if the user explicitly asks to add aesthetic symbols, fonts, or blend/match existing server channels or roles. Otherwise set `"aesthetic": false` and use clean plain text names! When `"aesthetic": true`, craft names inspired by `sample_channels` / `sample_roles` in CONTEXT.
+- BLUEPRINT RULE: Use "create_blueprint" whenever the user asks for a category + 2 or more channels at once (max 12 channels).
+- TEMP ROLE RULE: Whenever the user gives a duration for assigning a role (e.g. "for 3 hours", "for 30m", "2 ghante ke liye", "2 तासांसाठी"), use "temp_role" with `"duration": "3h"` (not "assign_role")!
 - NEVER invent a role name, channel name, prize, duration, or anchor role. If missing -> "clarify".
 - NEVER put unmentioned users, `@everyone`, `@here`, or fabricated IDs into `assign_member_ids` / `target_member_ids`. Put unmatched names in `unresolved_members`.
 - DEFAULT PERMISSIONS RULE: For `create_role`, if no permissions are requested, set `"permissions": []` and `"permissions_explicitly_requested": false` (0 perms).
-- WHITELIST SCOPE RULE: For `whitelist_member`, set `"scope": "universal"` ONLY if the user explicitly says "universal", "all", "everything", "full", "sab", or "सगळ्या". If they name a specific feature (e.g. GIF -> `anti_gif`, link -> `anti_link`, spam -> `antispam`, invite -> `invite_link`, mention -> `mention`, purge -> `message_bulk_delete`), set `"scope": "feature"` and fill `"features"`. If they just say "whitelist @user" without saying which feature OR universal -> return `"intent": "clarify"` asking whether they want a specific feature (like GIF/link/spam) or Universal!
-- SESSION FOLLOW-UP: If `LAST_SESSION` is present in CONTEXT and USER_MESSAGE looks like a short reply (e.g. a role name, color, duration, "universal", "yes red"), combine it with `LAST_SESSION` cleanly. If USER_MESSAGE is clearly unrelated normal chat, return `"intent": "chat"`.
+- WHITELIST SCOPE RULE: Set `"scope": "universal"` ONLY if the user explicitly says "universal", "all", "everything", "full", "sab", or "सगळ्या". Otherwise use `"scope": "feature"`. If omitted -> "clarify".
+- SESSION FOLLOW-UP: If `last_session` is in CONTEXT and USER_MESSAGE looks like a short reply, combine it cleanly. If clearly unrelated normal chat, return "chat".
 
 LANGUAGE RULE:
 - Understand English, Hindi (Devanagari & Roman), Hinglish, Marathi (Devanagari & Roman), and any other language.
 - Classify `"language"` strictly from the VERBS & GRAMMAR — ignore isolated Indian honorifics/nicknames ("paaji", "bhai", "ji", "yaar", "didi", "anna", or @mentions).
 - Write `"reply"` in the user's exact language!
 
-OUTPUT JSON SCHEMA (return ALL top-level keys; populate only the sub-object matching your intent):
+OUTPUT JSON SCHEMA:
 {
-  "intent": "create_role|edit_role|assign_role|remove_role|delete_role|create_channel|create_giveaway|draft_announcement|take_backup|role_audit|whitelist_member|clarify|unsupported|chat",
+  "intent": "create_role|edit_role|assign_role|remove_role|temp_role|delete_role|create_channel|create_blueprint|edit_channel|clone_channel|set_channel_perms|create_giveaway|draft_announcement|take_backup|role_audit|security_check|undo_last_action|whitelist_member|clarify|unsupported|chat",
   "language": "en|hi|hinglish|mr|other",
   "reply": "Short friendly reply in user's exact language (max 2 sentences)",
   "missing_fields": [],
   "role": {
-    "target_role_id": null,
-    "target_role_name": null,
-    "name": null,
-    "color": null,
-    "hoist": null,
-    "mentionable": null,
-    "position_mode": "top|bottom|below_caller|below_role|above_role|null",
-    "position_anchor_role_id": null,
-    "position_anchor_name": null,
-    "permissions": [],
-    "add_permissions": [],
-    "remove_permissions": [],
-    "permissions_explicitly_requested": false,
-    "aesthetic": false
+    "target_role_id": null, "target_role_name": null, "name": null, "color": null,
+    "hoist": null, "mentionable": null, "position_mode": "top|bottom|below_caller|below_role|above_role|null",
+    "position_anchor_role_id": null, "position_anchor_name": null,
+    "permissions": [], "add_permissions": [], "remove_permissions": [],
+    "permissions_explicitly_requested": false, "aesthetic": false, "duration": null
   },
   "channel": {
-    "name": null,
-    "channel_type": "text|voice|category",
-    "category_id": null,
+    "target_channel_id": null, "target_channel_name": null,
+    "name": null, "channel_type": "text|voice|category",
+    "category_id": null, "category_name": null,
+    "private": false, "locked": null, "hidden": null,
+    "allowed_role_ids": [], "allowed_role_names": [], "allowed_member_ids": [],
+    "user_limit": null, "slowmode_seconds": null, "topic": null, "nsfw": null, "aesthetic": false
+  },
+  "channel_perms": {
+    "target_channel_id": null, "target_channel_name": null,
+    "target_everyone": false,
+    "target_role_ids": [], "target_role_names": [], "target_member_ids": [],
+    "allow": [], "deny": [], "reset": []
+  },
+  "blueprint": {
     "category_name": null,
-    "private": false,
-    "allowed_role_ids": [],
-    "allowed_role_names": [],
-    "allowed_member_ids": [],
-    "user_limit": null,
-    "slowmode_seconds": null,
-    "topic": null,
-    "nsfw": false,
-    "aesthetic": false
+    "private": false, "allowed_role_ids": [], "allowed_role_names": [], "allowed_member_ids": [],
+    "aesthetic": false,
+    "channels": [{"name": "chat", "type": "text|voice", "user_limit": null, "slowmode_seconds": null, "topic": null}]
   },
-  "giveaway": {
-    "prize": null,
-    "duration": null,
-    "winners": 1,
-    "description": null,
-    "channel_id": null,
-    "channel_name": null
-  },
-  "announcement": {
-    "title": null,
-    "raw_markdown": null
-  },
-  "backup": {
-    "name": null
-  },
-  "audit": {
-    "mode": "admins|role_members",
-    "role_id": null,
-    "role_name": null
-  },
-  "whitelist": {
-    "action": "add|remove",
-    "scope": "feature|universal|null",
-    "features": [],
-    "target_member_ids": [],
-    "target_role_ids": [],
-    "target_role_names": []
-  },
+  "giveaway": {"prize": null, "duration": null, "winners": 1, "description": null, "channel_id": null, "channel_name": null},
+  "announcement": {"title": null, "raw_markdown": null},
+  "backup": {"name": null},
+  "audit": {"mode": "admins|role_members", "role_id": null, "role_name": null},
+  "whitelist": {"action": "add|remove", "scope": "feature|universal|null", "features": [], "target_member_ids": [], "target_role_ids": [], "target_role_names": []},
   "assign_member_ids": [],
   "unresolved_members": []
 }
@@ -1216,12 +1328,19 @@ async def handle_agent_beta_message(
         "edit_role": _handle_edit_role,
         "assign_role": _handle_assign_or_remove_role,
         "remove_role": _handle_assign_or_remove_role,
+        "temp_role": _handle_temp_role,
         "delete_role": _handle_delete_role,
         "create_channel": _handle_create_channel,
+        "create_blueprint": _handle_create_blueprint,
+        "edit_channel": _handle_edit_channel,
+        "clone_channel": _handle_clone_channel,
+        "set_channel_perms": _handle_set_channel_perms,
         "create_giveaway": _handle_create_giveaway,
         "draft_announcement": _handle_draft_announcement,
         "take_backup": _handle_take_backup,
         "role_audit": _handle_role_audit,
+        "security_check": _handle_security_check,
+        "undo_last_action": _handle_undo,
         "whitelist_member": _handle_whitelist,
     }
     handler = handlers.get(intent)
@@ -1348,6 +1467,7 @@ async def _handle_create_role(*, message, guild, bot, bot_member, ceiling, plan,
 
     placed_role = guild.get_role(new_role.id) or new_role
     _save_session(guild.id, message.author.id, {"last_intent": "create_role", "last_user_msg": clean_text, "last_role_id": str(placed_role.id), "last_role_name": placed_role.name})
+    _push_undo(guild.id, message.author.id, {"type": "delete_created_role", "role_id": placed_role.id, "label": f"Delete newly created role `@{placed_role.name}`"})
 
     notes = [n for n in (pos_note,) if n]
     if unresolved_mems:
@@ -1446,6 +1566,11 @@ async def _handle_edit_role(*, message, guild, bot_member, ceiling, plan, lang, 
         return await _reply_clarify(message, "No Changes Specified", f"What would you like to change on {target_role.mention}? (e.g. color, name, hoist, mentionable, position, permissions)", guild.id, message.author.id, clean_text, "edit_role")
 
     _save_session(guild.id, message.author.id, {"last_intent": "edit_role", "last_user_msg": clean_text, "last_role_id": str(target_role.id), "last_role_name": target_role.name})
+    prev_state = {
+        "name": target_role.name, "color": target_role.color.value,
+        "hoist": bool(target_role.hoist), "mentionable": bool(target_role.mentionable),
+        "permissions": int(target_role.permissions.value),
+    }
 
     async def _do_edit(interaction: discord.Interaction) -> discord.Embed:
         r = interaction.guild.get_role(target_role.id)
@@ -1457,6 +1582,7 @@ async def _handle_edit_role(*, message, guild, bot_member, ceiling, plan, lang, 
             pmap = _build_role_positions_map(interaction.guild, r, pos_key, ceiling)
             if pmap:
                 await interaction.guild.edit_role_positions(positions=pmap, reason=f"Agent Beta moved by {interaction.user}")
+        _push_undo(guild.id, message.author.id, {"type": "restore_role_state", "role_id": r.id, "state": prev_state, "label": f"Restore `@{prev_state['name']}` to its previous settings"})
         updated = interaction.guild.get_role(target_role.id) or r
         return discord.Embed(
             title=f"{EMOJI_OK} Agent Beta — Role Updated",
@@ -1555,6 +1681,11 @@ async def _handle_delete_role(*, message, guild, bot_member, plan, lang, clean_t
         return True
 
     r_name, r_id, m_count = target_role.name, target_role.id, len(target_role.members)
+    prev_del_state = {
+        "name": target_role.name, "color": target_role.color.value,
+        "hoist": bool(target_role.hoist), "mentionable": bool(target_role.mentionable),
+        "permissions": int(target_role.permissions.value),
+    }
     from database import db
     q_role_id = str(db.data.get("quarantine_role_ids", {}).get(str(guild.id), ""))
     q_warn = f"\n{EMOJI_WARN} **This is Friday's active Quarantine security role!**" if q_role_id and str(r_id) == q_role_id else ""
@@ -1564,6 +1695,7 @@ async def _handle_delete_role(*, message, guild, bot_member, plan, lang, clean_t
         if not r:
             return discord.Embed(title=f"{EMOJI_WARN} Already Deleted", description=f"`@{r_name}` no longer exists.", color=discord.Color.dark_grey())
         await r.delete(reason=f"Agent Beta deleted by {interaction.user} ({interaction.user.id})")
+        _push_undo(guild.id, message.author.id, {"type": "recreate_deleted_role", "state": prev_del_state, "label": f"Recreate deleted role `@{r_name}`"})
         return discord.Embed(
             title=f"{EMOJI_OK} Agent Beta — Role Deleted",
             description=f"**Deleted:** `@{r_name}` (`{r_id}`)\n**Members Affected:** `{m_count}`",
@@ -1677,6 +1809,7 @@ async def _handle_create_channel(*, message, guild, bot, bot_member, plan, lang,
             if topic:
                 kw["topic"] = topic
             ch = await g.create_text_channel(**kw)
+        _push_undo(guild.id, message.author.id, {"type": "delete_created_channels", "channel_ids": [ch.id], "label": f"Delete newly created `{ch.name}`"})
         return discord.Embed(
             title=f"{EMOJI_OK} Agent Beta — {ch_type.title()} Created",
             description=f"**Created:** {ch.mention} (`{ch.name}`)\n**ID:** `{ch.id}`" + (f"\n**Category:** `{category.name}`" if category else ""),
@@ -1800,6 +1933,13 @@ async def _handle_create_giveaway(*, message, guild, bot, plan, lang, clean_text
             "embed_color": color_hex,
         }
         db.save_data()
+        _push_undo(guild.id, message.author.id, {
+            "type": "reverse_whitelist",
+            "action": "remove" if action == "add" else "add",
+            "scope": scope, "features": list(valid_feats),
+            "target_ids": [tid for tid, _ in targets],
+            "label": f"Reverse whitelist {action} on {len(targets)} target(s)",
+        })
         return discord.Embed(
             title=f"{EMOJI_OK} Agent Beta — Giveaway Launched",
             description=f"**Prize:** {prize}\n**Channel:** {target_ch.mention}\n**Duration:** `{format_duration(duration_sec)}`\n**Winners:** `{winners_count}`\n**ID:** `{gw_id}`",
@@ -1981,6 +2121,13 @@ async def _handle_whitelist(*, message, guild, bot, plan, lang, clean_text, **_)
                     else:
                         fl[:] = [x for x in fl if str(x) != tid]
         db.save_data()
+        _push_undo(guild.id, message.author.id, {
+            "type": "reverse_whitelist",
+            "action": "remove" if action == "add" else "add",
+            "scope": scope, "features": list(valid_feats),
+            "target_ids": [tid for tid, _ in targets],
+            "label": f"Reverse whitelist {action} on {len(targets)} target(s)",
+        })
         return discord.Embed(
             title=f"{EMOJI_OK} Agent Beta — Whitelist Updated",
             description=(
@@ -2004,5 +2151,637 @@ async def _handle_whitelist(*, message, guild, bot, plan, lang, clean_text, **_)
         timestamp=discord.utils.utcnow(),
     )
     view = AgentBetaActionView(guild=guild, author_id=message.author.id, lang=lang, on_confirm=_do_wl)
+    view.message = await message.reply(embed=emb, view=view, mention_author=True, allowed_mentions=discord.AllowedMentions.none())
+    return True
+
+
+# ── Helper: Find any guild channel (text / voice / category) ──
+def _find_any_channel(guild: discord.Guild, ch_id: Optional[str], ch_name: Optional[str]) -> Tuple[Optional[discord.abc.GuildChannel], Optional[str]]:
+    if ch_id and str(ch_id).isdigit():
+        ch = guild.get_channel(int(ch_id))
+        if ch is not None:
+            return ch, None
+    q = (ch_name or "").strip().lstrip("#").lower()
+    if not q:
+        return None, "Please `#mention` or name the channel."
+    pool = list(guild.text_channels) + list(guild.voice_channels) + list(guild.categories)
+    exact = [c for c in pool if c.name.lower() == q]
+    if len(exact) == 1:
+        return exact[0], None
+    partial = [c for c in pool if q in c.name.lower()]
+    if len(partial) == 1:
+        return partial[0], None
+    if len(partial) > 1:
+        opts = ", ".join(f"`{c.name}`" for c in partial[:5])
+        return None, f"Multiple channels matched `{ch_name}`: {opts}. Please `#mention` the exact one!"
+    return None, f"I couldn't find a channel matching `{ch_name}`."
+
+
+# ── 11. TIMED / AUTO-REVERT ROLE ──
+async def _handle_temp_role(*, message, guild, bot, bot_member, plan, lang, clean_text, **_) -> bool:
+    role_spec = plan.get("role") if isinstance(plan.get("role"), dict) else {}
+    target_role, err = _find_role_in_guild(guild, role_spec.get("target_role_id"), role_spec.get("target_role_name") or role_spec.get("name"))
+    if err or not target_role:
+        return await _reply_clarify(message, "Clarify Role", err or "Which role should I assign temporarily?", guild.id, message.author.id, clean_text, "temp_role")
+    if target_role.managed or target_role.position >= bot_member.top_role.position:
+        await message.reply(embed=discord.Embed(title=f"{EMOJI_CROSS} Hierarchy Limit", description=f"Friday cannot assign {target_role.mention}.", color=discord.Color.red()), mention_author=True)
+        return True
+
+    raw_dur = str(role_spec.get("duration") or "").strip()
+    from cogs.giveaways import format_duration, parse_duration
+    norm_dur = _normalize_duration_multilingual(raw_dur)
+    dur_sec = parse_duration(norm_dur) if norm_dur else None
+    if not dur_sec or dur_sec < 60 or dur_sec > 90 * 86400:
+        return await _reply_clarify(message, "Clarify Duration", "Please specify a valid duration between `1m` and `90d` (e.g. `3 hours`, `30m`, `2 days`).", guild.id, message.author.id, clean_text, "temp_role")
+
+    explicit_mids = {m.id for m in message.mentions if m.id != bot.user.id}
+    target_members = []
+    seen = set()
+    for raw_mid in (plan.get("assign_member_ids") or []):
+        digits = re.sub(r"\D", "", str(raw_mid))
+        if digits and int(digits) in explicit_mids and int(digits) not in seen:
+            m = guild.get_member(int(digits))
+            if m:
+                seen.add(m.id)
+                target_members.append(m)
+    if not target_members:
+        return await _reply_clarify(message, "Clarify Member", "Please `@mention` the member(s) to give the timed role to!", guild.id, message.author.id, clean_text, "temp_role")
+
+    expires_at = time.time() + dur_sec
+    exp_ts = int(expires_at)
+
+    async def _do_temp_role(interaction: discord.Interaction) -> discord.Embed:
+        from database import db
+        r = interaction.guild.get_role(target_role.id)
+        if not r:
+            return discord.Embed(title=f"{EMOJI_CROSS} Role Missing", description="Role no longer exists.", color=discord.Color.red())
+        tr_list = db.data.setdefault("temp_roles", [])
+        done, failed = [], []
+        for tm in target_members:
+            live = interaction.guild.get_member(tm.id)
+            if not live:
+                failed.append(f"<@{tm.id}> (left)")
+                continue
+            try:
+                await live.add_roles(r, reason=f"Agent Beta timed role ({format_duration(dur_sec)}) by {interaction.user}")
+                # Replace any existing timer for same (guild, user, role)
+                tr_list[:] = [e for e in tr_list if not (str(e.get("guild_id")) == str(guild.id) and str(e.get("user_id")) == str(live.id) and str(e.get("role_id")) == str(r.id))]
+                tr_list.append({
+                    "guild_id": str(guild.id), "user_id": str(live.id), "role_id": str(r.id),
+                    "expires_at": expires_at, "assigned_by": str(interaction.user.id),
+                })
+                done.append(live.mention)
+            except Exception as e:
+                failed.append(f"{live.mention} (`{e}`)")
+        db.save_data()
+        if done:
+            _push_undo(guild.id, message.author.id, {
+                "type": "reverse_temp_role", "role_id": r.id,
+                "member_ids": [tm.id for tm in target_members],
+                "label": f"Remove timed role {r.mention} from {len(done)} member(s)",
+            })
+        lines = []
+        if done:
+            lines.append(f"{EMOJI_OK} Added {r.mention} to " + ", ".join(done))
+            lines.append(f"• Auto-removes <t:{exp_ts}:R> (<t:{exp_ts}:f>)")
+        if failed:
+            lines.append(f"{EMOJI_WARN} Failed: " + ", ".join(failed))
+        return discord.Embed(title=f"{EMOJI_OK} Agent Beta — Timed Role Active", description="\n".join(lines), color=FRIDAY_SKIN_COLOR, timestamp=discord.utils.utcnow())
+
+    emb = discord.Embed(
+        title=f"{EMOJI_TOOLS} Agent Beta — Confirm Timed Role",
+        description=(
+            f"**Role:** {target_role.mention}\n"
+            f"**Member(s):** " + ", ".join(m.mention for m in target_members[:10]) + f"\n"
+            f"**Duration:** `{format_duration(dur_sec)}` *(auto-removes <t:{exp_ts}:R>)*"
+        ),
+        color=FRIDAY_SKIN_COLOR,
+        timestamp=discord.utils.utcnow(),
+    )
+    view = AgentBetaActionView(guild=guild, author_id=message.author.id, lang=lang, on_confirm=_do_temp_role)
+    view.message = await message.reply(embed=emb, view=view, mention_author=True, allowed_mentions=discord.AllowedMentions.none())
+    return True
+
+
+# ── 12. SERVER BLUEPRINT (Category + up to 12 channels in one shot!) ──
+async def _handle_create_blueprint(*, message, guild, bot, bot_member, plan, lang, clean_text, **_) -> bool:
+    if not bot_member.guild_permissions.manage_channels:
+        await message.reply(embed=discord.Embed(title=f"{EMOJI_CROSS} Missing Permission", description="Friday lacks **Manage Channels** permission.", color=discord.Color.red()), mention_author=True)
+        return True
+
+    bp = plan.get("blueprint") if isinstance(plan.get("blueprint"), dict) else {}
+    cat_name = str(bp.get("category_name") or "").strip()[:100]
+    raw_channels = bp.get("channels") if isinstance(bp.get("channels"), list) else []
+    channels = []
+    for ch in raw_channels[:12]:
+        if not isinstance(ch, dict):
+            continue
+        nm = str(ch.get("name") or "").strip()[:100]
+        if not nm:
+            continue
+        ctype = str(ch.get("type") or "text").strip().lower()
+        if ctype not in ("text", "voice"):
+            ctype = "text"
+        ulim = None
+        if ctype == "voice" and ch.get("user_limit") is not None:
+            try:
+                ulim = max(0, min(99, int(ch["user_limit"])))
+            except Exception:
+                ulim = None
+        sm = None
+        if ctype == "text" and ch.get("slowmode_seconds") is not None:
+            try:
+                sm = max(0, min(21600, int(ch["slowmode_seconds"])))
+            except Exception:
+                sm = None
+        channels.append({"name": nm, "type": ctype, "user_limit": ulim, "slowmode_seconds": sm, "topic": str(ch.get("topic") or "")[:1024] or None})
+
+    if not cat_name or not channels:
+        return await _reply_clarify(message, "Blueprint Details Needed", "Please give a **category name** and at least **1 channel** to build!", guild.id, message.author.id, clean_text, "create_blueprint")
+
+    is_private = bool(bp.get("private"))
+    overwrites: Dict[discord.Role | discord.Member, discord.PermissionOverwrite] = {}
+    allowed_labels: List[str] = []
+    if is_private:
+        overwrites[guild.default_role] = discord.PermissionOverwrite(view_channel=False, connect=False)
+        overwrites[bot_member] = discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True, connect=True)
+        if isinstance(message.author, discord.Member):
+            overwrites[message.author] = discord.PermissionOverwrite(view_channel=True, send_messages=True, connect=True)
+        for rid in (bp.get("allowed_role_ids") or []):
+            if str(rid).isdigit():
+                r = guild.get_role(int(rid))
+                if r and not r.is_default():
+                    overwrites[r] = discord.PermissionOverwrite(view_channel=True, send_messages=True, connect=True)
+                    allowed_labels.append(r.mention)
+        for rname in (bp.get("allowed_role_names") or []):
+            r, _ = _find_role_in_guild(guild, None, rname)
+            if r and r not in overwrites:
+                overwrites[r] = discord.PermissionOverwrite(view_channel=True, send_messages=True, connect=True)
+                allowed_labels.append(r.mention)
+        explicit_mids = {m.id for m in message.mentions if m.id != bot.user.id}
+        for mid in (bp.get("allowed_member_ids") or []):
+            digits = re.sub(r"\D", "", str(mid))
+            if digits and int(digits) in explicit_mids:
+                m = guild.get_member(int(digits))
+                if m:
+                    overwrites[m] = discord.PermissionOverwrite(view_channel=True, send_messages=True, connect=True)
+                    allowed_labels.append(m.mention)
+
+    async def _do_blueprint(interaction: discord.Interaction) -> discord.Embed:
+        g = interaction.guild
+        reason = f"Agent Beta blueprint by {interaction.user} ({interaction.user.id})"
+        cat = await g.create_category(name=cat_name, overwrites=overwrites or discord.utils.MISSING, reason=reason)
+        created_ids = [cat.id]
+        created_lines = [f"Category: **{cat.name}**"]
+        for cspec in channels:
+            if cspec["type"] == "voice":
+                kw: Dict[str, Any] = {"name": cspec["name"], "category": cat, "reason": reason}
+                if overwrites:
+                    kw["overwrites"] = overwrites
+                if cspec["user_limit"] is not None:
+                    kw["user_limit"] = cspec["user_limit"]
+                ch = await g.create_voice_channel(**kw)
+                created_lines.append(f"• Voice: {ch.mention}")
+            else:
+                kw = {"name": cspec["name"], "category": cat, "reason": reason}
+                if overwrites:
+                    kw["overwrites"] = overwrites
+                if cspec["slowmode_seconds"] is not None:
+                    kw["slowmode_delay"] = cspec["slowmode_seconds"]
+                if cspec["topic"]:
+                    kw["topic"] = cspec["topic"]
+                ch = await g.create_text_channel(**kw)
+                created_lines.append(f"• Text: {ch.mention}")
+            created_ids.append(ch.id)
+        _push_undo(guild.id, message.author.id, {"type": "delete_created_channels", "channel_ids": created_ids, "label": f"Delete blueprint **{cat_name}** ({len(channels)} channels)"})
+        return discord.Embed(
+            title=f"{EMOJI_OK} Agent Beta — Blueprint Built!",
+            description="\n".join(created_lines),
+            color=FRIDAY_SKIN_COLOR,
+            timestamp=discord.utils.utcnow(),
+        )
+
+    tree_lines = [f"**Category:** `{cat_name}` ({'Private' if is_private else 'Public'})", f"**Aesthetic:** `{'ON' if bp.get('aesthetic') else 'OFF (simple text)'}`"]
+    if allowed_labels:
+        tree_lines.append("**Allowed:** " + ", ".join(allowed_labels[:8]))
+    tree_lines.append(f"\n**Channels ({len(channels)}):**")
+    for cspec in channels:
+        meta = []
+        if cspec["user_limit"]:
+            meta.append(f"limit {cspec['user_limit']}")
+        if cspec["slowmode_seconds"]:
+            meta.append(f"slowmode {cspec['slowmode_seconds']}s")
+        suffix = f" *({', '.join(meta)})*" if meta else ""
+        tree_lines.append(f"• `[{cspec['type'].upper()}]` `{cspec['name']}`{suffix}")
+
+    emb = discord.Embed(title=f"{EMOJI_TOOLS} Agent Beta — Confirm Server Blueprint", description="\n".join(tree_lines), color=FRIDAY_SKIN_COLOR, timestamp=discord.utils.utcnow())
+    view = AgentBetaActionView(guild=guild, author_id=message.author.id, lang=lang, on_confirm=_do_blueprint, confirm_label="Build Blueprint")
+    view.message = await message.reply(embed=emb, view=view, mention_author=True, allowed_mentions=discord.AllowedMentions.none())
+    return True
+
+
+# ── 13. EDIT CHANNEL (rename, topic, slowmode, nsfw, limit, category, lock/hide) ──
+async def _handle_edit_channel(*, message, guild, bot_member, plan, lang, clean_text, **_) -> bool:
+    if not bot_member.guild_permissions.manage_channels:
+        await message.reply(embed=discord.Embed(title=f"{EMOJI_CROSS} Missing Permission", description="Friday lacks **Manage Channels** permission.", color=discord.Color.red()), mention_author=True)
+        return True
+    cs = plan.get("channel") if isinstance(plan.get("channel"), dict) else {}
+    target_ch, err = _find_any_channel(guild, cs.get("target_channel_id"), cs.get("target_channel_name") or cs.get("name"))
+    if err or not target_ch:
+        return await _reply_clarify(message, "Clarify Channel", err or "Which channel should I edit?", guild.id, message.author.id, clean_text, "edit_channel")
+
+    changes: List[str] = []
+    edit_kwargs: Dict[str, Any] = {}
+    if cs.get("name") and cs.get("target_channel_name") and str(cs["name"]).strip().lower() != target_ch.name.lower():
+        new_nm = str(cs["name"]).strip()[:100]
+        edit_kwargs["name"] = new_nm
+        changes.append(f"• **Name:** `{target_ch.name}` → `{new_nm}`")
+    if isinstance(target_ch, discord.TextChannel):
+        if cs.get("topic") is not None:
+            edit_kwargs["topic"] = str(cs["topic"])[:1024]
+            changes.append(f"• **Topic:** updated")
+        if cs.get("slowmode_seconds") is not None:
+            sm = max(0, min(21600, int(cs["slowmode_seconds"])))
+            edit_kwargs["slowmode_delay"] = sm
+            changes.append(f"• **Slowmode:** `{target_ch.slowmode_delay}s` → `{sm}s`")
+        if cs.get("nsfw") is not None:
+            edit_kwargs["nsfw"] = bool(cs["nsfw"])
+            changes.append(f"• **NSFW:** `{'ON' if cs['nsfw'] else 'OFF'}`")
+    if isinstance(target_ch, discord.VoiceChannel) and cs.get("user_limit") is not None:
+        ul = max(0, min(99, int(cs["user_limit"])))
+        edit_kwargs["user_limit"] = ul
+        changes.append(f"• **User Limit:** `{target_ch.user_limit}` → `{ul}`")
+    if not isinstance(target_ch, discord.CategoryChannel) and (cs.get("category_id") or cs.get("category_name")):
+        cat, cerr = _find_category_in_guild(guild, cs.get("category_id"), cs.get("category_name"))
+        if cerr:
+            return await _reply_clarify(message, "Clarify Category", cerr, guild.id, message.author.id, clean_text, "edit_channel")
+        if cat:
+            edit_kwargs["category"] = cat
+            changes.append(f"• **Category:** `{cat.name}`")
+
+    locked_flag = cs.get("locked")
+    hidden_flag = cs.get("hidden")
+    if locked_flag is not None:
+        changes.append(f"• **Lock (@everyone):** `{'LOCKED' if locked_flag else 'UNLOCKED'}`")
+    if hidden_flag is not None:
+        changes.append(f"• **Hide (@everyone):** `{'HIDDEN' if hidden_flag else 'VISIBLE'}`")
+
+    if not changes:
+        return await _reply_clarify(message, "No Changes Specified", f"What should I change on {target_ch.mention}? (rename, slowmode, topic, user limit, lock/unlock, hide/unhide, category)", guild.id, message.author.id, clean_text, "edit_channel")
+
+    prev_ow = target_ch.overwrites_for(guild.default_role)
+    prev_state = {
+        "name": target_ch.name,
+        "topic": getattr(target_ch, "topic", None),
+        "slowmode_delay": getattr(target_ch, "slowmode_delay", None),
+        "nsfw": getattr(target_ch, "nsfw", None),
+        "user_limit": getattr(target_ch, "user_limit", None),
+        "category_id": target_ch.category.id if getattr(target_ch, "category", None) else None,
+        "ow_send": prev_ow.send_messages,
+        "ow_connect": prev_ow.connect,
+        "ow_view": prev_ow.view_channel,
+    }
+
+    async def _do_edit_ch(interaction: discord.Interaction) -> discord.Embed:
+        ch = interaction.guild.get_channel(target_ch.id)
+        if not ch:
+            return discord.Embed(title=f"{EMOJI_CROSS} Channel Missing", description="Channel no longer exists.", color=discord.Color.red())
+        reason = f"Agent Beta edited by {interaction.user} ({interaction.user.id})"
+        if edit_kwargs:
+            await ch.edit(**edit_kwargs, reason=reason)
+        if locked_flag is not None or hidden_flag is not None:
+            ow = ch.overwrites_for(interaction.guild.default_role)
+            if locked_flag is not None:
+                if isinstance(ch, discord.VoiceChannel):
+                    ow.connect = False if locked_flag else None
+                else:
+                    ow.send_messages = False if locked_flag else None
+            if hidden_flag is not None:
+                ow.view_channel = False if hidden_flag else None
+            await ch.set_permissions(interaction.guild.default_role, overwrite=ow, reason=reason)
+        _push_undo(guild.id, message.author.id, {"type": "restore_channel_state", "channel_id": ch.id, "state": prev_state, "label": f"Restore `{prev_state['name']}` previous settings"})
+        return discord.Embed(title=f"{EMOJI_OK} Agent Beta — Channel Updated", description=f"**Channel:** {ch.mention}\n\n" + "\n".join(changes), color=FRIDAY_SKIN_COLOR, timestamp=discord.utils.utcnow())
+
+    emb = discord.Embed(title=f"{EMOJI_TOOLS} Agent Beta — Confirm Channel Edit", description=f"Pending edits for {target_ch.mention}:\n\n" + "\n".join(changes), color=FRIDAY_SKIN_COLOR, timestamp=discord.utils.utcnow())
+    view = AgentBetaActionView(guild=guild, author_id=message.author.id, lang=lang, on_confirm=_do_edit_ch)
+    view.message = await message.reply(embed=emb, view=view, mention_author=True, allowed_mentions=discord.AllowedMentions.none())
+    return True
+
+
+# ── 14. CLONE CHANNEL ──
+async def _handle_clone_channel(*, message, guild, bot, bot_member, plan, lang, clean_text, **_) -> bool:
+    if not bot_member.guild_permissions.manage_channels:
+        await message.reply(embed=discord.Embed(title=f"{EMOJI_CROSS} Missing Permission", description="Friday lacks **Manage Channels** permission.", color=discord.Color.red()), mention_author=True)
+        return True
+    cs = plan.get("channel") if isinstance(plan.get("channel"), dict) else {}
+    src, err = _find_any_channel(guild, cs.get("target_channel_id"), cs.get("target_channel_name"))
+    if err or not src or isinstance(src, discord.CategoryChannel):
+        return await _reply_clarify(message, "Clarify Channel", err or "Please `#mention` the text or voice channel to clone.", guild.id, message.author.id, clean_text, "clone_channel")
+    new_name = str(cs.get("name") or f"{src.name}-copy").strip()[:100]
+    make_priv = bool(cs.get("private"))
+
+    async def _do_clone(interaction: discord.Interaction) -> discord.Embed:
+        s = interaction.guild.get_channel(src.id)
+        if not s:
+            return discord.Embed(title=f"{EMOJI_CROSS} Channel Missing", description="Source channel no longer exists.", color=discord.Color.red())
+        cloned = await s.clone(name=new_name, reason=f"Agent Beta cloned from #{s.name} by {interaction.user}")
+        if make_priv:
+            ow = cloned.overwrites_for(interaction.guild.default_role)
+            ow.view_channel = False
+            await cloned.set_permissions(interaction.guild.default_role, overwrite=ow, reason="Agent Beta clone private")
+            for rid in (cs.get("allowed_role_ids") or []):
+                if str(rid).isdigit():
+                    r = interaction.guild.get_role(int(rid))
+                    if r:
+                        await cloned.set_permissions(r, view_channel=True, send_messages=True, reason="Agent Beta clone access")
+            for rname in (cs.get("allowed_role_names") or []):
+                r, _ = _find_role_in_guild(interaction.guild, None, rname)
+                if r:
+                    await cloned.set_permissions(r, view_channel=True, send_messages=True, reason="Agent Beta clone access")
+        _push_undo(guild.id, message.author.id, {"type": "delete_created_channels", "channel_ids": [cloned.id], "label": f"Delete cloned channel `{cloned.name}`"})
+        return discord.Embed(title=f"{EMOJI_OK} Agent Beta — Channel Cloned", description=f"**Source:** {s.mention}\n**Clone:** {cloned.mention} (`{cloned.name}`)", color=FRIDAY_SKIN_COLOR, timestamp=discord.utils.utcnow())
+
+    emb = discord.Embed(title=f"{EMOJI_TOOLS} Agent Beta — Confirm Channel Clone", description=f"**Source:** {src.mention}\n**New Name:** `{new_name}`\n**Private:** `{'ON' if make_priv else 'Same as source'}`", color=FRIDAY_SKIN_COLOR, timestamp=discord.utils.utcnow())
+    view = AgentBetaActionView(guild=guild, author_id=message.author.id, lang=lang, on_confirm=_do_clone)
+    view.message = await message.reply(embed=emb, view=view, mention_author=True, allowed_mentions=discord.AllowedMentions.none())
+    return True
+
+
+# ── 15. SET CHANNEL PERMISSIONS ──
+_ALLOWED_CH_PERMS = {
+    "view_channel", "send_messages", "read_message_history", "attach_files", "embed_links",
+    "add_reactions", "manage_messages", "use_external_emojis", "connect", "speak", "stream",
+    "mute_members", "move_members", "mention_everyone", "create_public_threads", "send_messages_in_threads",
+}
+
+
+async def _handle_set_channel_perms(*, message, guild, bot, bot_member, plan, lang, clean_text, **_) -> bool:
+    if not bot_member.guild_permissions.manage_channels:
+        await message.reply(embed=discord.Embed(title=f"{EMOJI_CROSS} Missing Permission", description="Friday lacks **Manage Channels** permission.", color=discord.Color.red()), mention_author=True)
+        return True
+    cp = plan.get("channel_perms") if isinstance(plan.get("channel_perms"), dict) else {}
+    ch, err = _find_any_channel(guild, cp.get("target_channel_id"), cp.get("target_channel_name"))
+    if err or not ch:
+        return await _reply_clarify(message, "Clarify Channel", err or "Please `#mention` the channel to update permissions on.", guild.id, message.author.id, clean_text, "set_channel_perms")
+
+    targets: List[discord.Role | discord.Member] = []
+    if cp.get("target_everyone"):
+        targets.append(guild.default_role)
+    for rid in (cp.get("target_role_ids") or []):
+        if str(rid).isdigit():
+            r = guild.get_role(int(rid))
+            if r and r not in targets:
+                targets.append(r)
+    for rname in (cp.get("target_role_names") or []):
+        r, _ = _find_role_in_guild(guild, None, rname)
+        if r and r not in targets:
+            targets.append(r)
+    explicit_mids = {m.id for m in message.mentions if m.id != bot.user.id}
+    for mid in (cp.get("target_member_ids") or []):
+        digits = re.sub(r"\D", "", str(mid))
+        if digits and int(digits) in explicit_mids:
+            m = guild.get_member(int(digits))
+            if m and m not in targets:
+                targets.append(m)
+    if not targets:
+        return await _reply_clarify(message, "Clarify Target", "Please `@mention` the role or member (or say `@everyone`).", guild.id, message.author.id, clean_text, "set_channel_perms")
+
+    allow_p, _ = _normalize_permissions(cp.get("allow"))
+    deny_p, _ = _normalize_permissions(cp.get("deny"))
+    reset_p, _ = _normalize_permissions(cp.get("reset"))
+    allow_p = [p for p in allow_p if p in _ALLOWED_CH_PERMS]
+    deny_p = [p for p in deny_p if p in _ALLOWED_CH_PERMS]
+    reset_p = [p for p in reset_p if p in _ALLOWED_CH_PERMS]
+    if not (allow_p or deny_p or reset_p):
+        return await _reply_clarify(message, "Clarify Permissions", "Specify which permissions to allow/deny/reset (e.g. `view_channel`, `send_messages`, `attach_files`, `connect`, `speak`).", guild.id, message.author.id, clean_text, "set_channel_perms")
+
+    summary = []
+    if allow_p:
+        summary.append("• **Allow:** " + ", ".join(f"`{_pretty_perm(p)}`" for p in allow_p))
+    if deny_p:
+        summary.append("• **Deny:** " + ", ".join(f"`{_pretty_perm(p)}`" for p in deny_p))
+    if reset_p:
+        summary.append("• **Reset:** " + ", ".join(f"`{_pretty_perm(p)}`" for p in reset_p))
+
+    async def _do_perms(interaction: discord.Interaction) -> discord.Embed:
+        live_ch = interaction.guild.get_channel(ch.id)
+        if not live_ch:
+            return discord.Embed(title=f"{EMOJI_CROSS} Channel Missing", description="Channel no longer exists.", color=discord.Color.red())
+        for t in targets:
+            ow = live_ch.overwrites_for(t)
+            for p in allow_p:
+                setattr(ow, p, True)
+            for p in deny_p:
+                setattr(ow, p, False)
+            for p in reset_p:
+                setattr(ow, p, None)
+            await live_ch.set_permissions(t, overwrite=ow, reason=f"Agent Beta perms by {interaction.user}")
+        return discord.Embed(
+            title=f"{EMOJI_OK} Agent Beta — Permissions Updated",
+            description=f"**Channel:** {live_ch.mention}\n**Target(s):** " + ", ".join(t.mention for t in targets) + "\n\n" + "\n".join(summary),
+            color=FRIDAY_SKIN_COLOR,
+            timestamp=discord.utils.utcnow(),
+        )
+
+    emb = discord.Embed(
+        title=f"{EMOJI_TOOLS} Agent Beta — Confirm Channel Permissions",
+        description=f"**Channel:** {ch.mention}\n**Target(s):** " + ", ".join(t.mention for t in targets) + "\n\n" + "\n".join(summary),
+        color=FRIDAY_SKIN_COLOR,
+        timestamp=discord.utils.utcnow(),
+    )
+    view = AgentBetaActionView(guild=guild, author_id=message.author.id, lang=lang, on_confirm=_do_perms)
+    view.message = await message.reply(embed=emb, view=view, mention_author=True, allowed_mentions=discord.AllowedMentions.none())
+    return True
+
+
+# ── 16. READ-ONLY SECURITY HEALTH CHECK ──
+async def _handle_security_check(*, message, guild, bot_member, **_) -> bool:
+    from database import db
+    gid_s = str(guild.id)
+    score = 100
+    findings: List[str] = []
+
+    # 1. Friday permissions & role position
+    missing_f = []
+    for perm_k, label in (("manage_roles", "Manage Roles"), ("manage_channels", "Manage Channels"), ("ban_members", "Ban Members"), ("view_audit_log", "View Audit Log")):
+        if not getattr(bot_member.guild_permissions, perm_k, False):
+            missing_f.append(label)
+    if missing_f:
+        score -= 15
+        findings.append(f"{EMOJI_CROSS} **Friday missing perms:** {', '.join(missing_f)}")
+    else:
+        findings.append(f"{EMOJI_OK} Friday has core security permissions.")
+
+    total_roles = max(1, len(guild.roles) - 1)
+    if bot_member.top_role.position < max(1, total_roles - 2):
+        score -= 10
+        findings.append(f"{EMOJI_WARN} Friday's role (`pos {bot_member.top_role.position}/{total_roles}`) isn't near the top — drag it higher!")
+
+    # 2. Anti-Nuke active?
+    antinuke_on = bool(getattr(db, "antinuke_active", {}).get(gid_s, True))
+    if not antinuke_on:
+        score -= 25
+        findings.append(f"{EMOJI_CROSS} **Anti-Nuke is DISABLED** for this server!")
+    else:
+        findings.append(f"{EMOJI_OK} Anti-Nuke protection is **ACTIVE**.")
+
+    # 3. @everyone dangerous perms
+    ev_perms = guild.default_role.permissions
+    ev_bad = [p.replace("_", " ").title() for p in ("administrator", "manage_guild", "manage_roles", "manage_channels", "mention_everyone", "manage_webhooks", "ban_members", "kick_members") if getattr(ev_perms, p, False)]
+    if ev_bad:
+        score -= 20
+        findings.append(f"{EMOJI_CROSS} **`@everyone` has risky perms:** {', '.join(ev_bad)}")
+    else:
+        findings.append(f"{EMOJI_OK} `@everyone` has zero dangerous permissions.")
+
+    # 4. Unlocked high-risk channels
+    risky_names = ("announce", "rules", "welcome", "verify", "info")
+    unlocked = []
+    for ch in guild.text_channels:
+        if any(k in ch.name.lower() for k in risky_names):
+            ow = ch.overwrites_for(guild.default_role)
+            if ow.send_messages is not False and ow.view_channel is not False:
+                unlocked.append(ch.mention)
+    if unlocked:
+        score -= min(15, 5 * len(unlocked))
+        findings.append(f"{EMOJI_WARN} **Unlocked info/rules channels:** " + ", ".join(unlocked[:6]))
+
+    # 5. Admin counts & backup freshness
+    human_admins = [m for m in guild.members if not m.bot and m.guild_permissions.administrator]
+    bot_admins = [m for m in guild.members if m.bot and m.id != bot_member.id and m.guild_permissions.administrator]
+    if len(human_admins) > 5:
+        score -= 5
+        findings.append(f"{EMOJI_WARN} `{len(human_admins)}` human members hold `Administrator`.")
+    if bot_admins:
+        findings.append(f"{EMOJI_WARN} `{len(bot_admins)}` other bot(s) have `Administrator`: " + ", ".join(b.mention for b in bot_admins[:6]))
+
+    bk_map = getattr(db, "backups", None) or db.data.get("backups", {})
+    g_bks = bk_map.get(gid_s, []) if isinstance(bk_map, dict) else []
+    if not g_bks:
+        score -= 10
+        findings.append(f"{EMOJI_WARN} **No server backup snapshot found** — say `take a backup snapshot`!")
+    else:
+        findings.append(f"{EMOJI_OK} `{len(g_bks)}` backup snapshot(s) saved.")
+
+    wl_uni = len(getattr(db, "whitelist", {}).get(gid_s, []) or [])
+    q_holds = len(db.data.get("quarantine_holds", {}).get(gid_s, {}) or {})
+    score = max(0, min(100, score))
+    badge = f"{EMOJI_OK}" if score >= 85 else (f"{EMOJI_WARN}" if score >= 60 else f"{EMOJI_CROSS}")
+
+    emb = discord.Embed(
+        title=f"{EMOJI_SHIELD} Security Health Check — {score}/100 {badge}",
+        description="\n".join(findings) + f"\n\n**Universal Whitelist:** `{wl_uni}` • **Active Quarantines:** `{q_holds}`",
+        color=FRIDAY_SKIN_COLOR if score >= 80 else (discord.Color.orange() if score >= 60 else discord.Color.red()),
+        timestamp=discord.utils.utcnow(),
+    )
+    emb.set_footer(text="Read-only scan • Friday Agent Beta v3")
+    await message.reply(embed=emb, mention_author=True, allowed_mentions=discord.AllowedMentions.none())
+    return True
+
+
+# ── 17. UNDO LAST AGENT ACTION (in-RAM 10m window!) ──
+async def _handle_undo(*, message, guild, lang, **_) -> bool:
+    entry = _get_undo(guild.id, message.author.id)
+    if not entry:
+        await message.reply(
+            embed=discord.Embed(title=f"{EMOJI_WARN} Nothing to Undo", description="No recent Agent Beta action found within the last **10 minutes**.", color=FRIDAY_SKIN_COLOR),
+            mention_author=True,
+        )
+        return True
+
+    label = entry.get("label", "Revert last Agent Beta action")
+    etype = entry.get("type")
+
+    async def _do_undo(interaction: discord.Interaction) -> discord.Embed:
+        _pop_undo(guild.id, message.author.id)
+        g = interaction.guild
+        reason = f"Agent Beta Undo by {interaction.user} ({interaction.user.id})"
+        if etype == "delete_created_role":
+            r = g.get_role(entry["role_id"])
+            if r:
+                await r.delete(reason=reason)
+                return discord.Embed(title=f"{EMOJI_OK} Undone", description=f"Deleted role `@{r.name}`.", color=FRIDAY_SKIN_COLOR)
+            return discord.Embed(title=f"{EMOJI_WARN} Already Gone", description="That role was already deleted.", color=discord.Color.dark_grey())
+        if etype == "restore_role_state":
+            r = g.get_role(entry["role_id"])
+            st = entry["state"]
+            if r:
+                await r.edit(name=st["name"], color=discord.Color(st["color"]), hoist=st["hoist"], mentionable=st["mentionable"], permissions=discord.Permissions(st["permissions"]), reason=reason)
+                return discord.Embed(title=f"{EMOJI_OK} Undone", description=f"Restored {r.mention} to its previous settings.", color=FRIDAY_SKIN_COLOR)
+        if etype == "recreate_deleted_role":
+            st = entry["state"]
+            nr = await g.create_role(name=st["name"], color=discord.Color(st["color"]), hoist=st["hoist"], mentionable=st["mentionable"], permissions=discord.Permissions(st["permissions"]), reason=reason)
+            return discord.Embed(title=f"{EMOJI_OK} Undone", description=f"Recreated {nr.mention} (`{nr.id}`).", color=FRIDAY_SKIN_COLOR)
+        if etype == "delete_created_channels":
+            removed = 0
+            for cid in reversed(entry.get("channel_ids", [])):
+                ch = g.get_channel(cid)
+                if ch:
+                    await ch.delete(reason=reason)
+                    removed += 1
+            return discord.Embed(title=f"{EMOJI_OK} Undone", description=f"Deleted `{removed}` created channel(s)/category.", color=FRIDAY_SKIN_COLOR)
+        if etype == "restore_channel_state":
+            ch = g.get_channel(entry["channel_id"])
+            st = entry["state"]
+            if ch:
+                kw: Dict[str, Any] = {"name": st["name"]}
+                if isinstance(ch, discord.TextChannel):
+                    if st.get("topic") is not None:
+                        kw["topic"] = st["topic"]
+                    if st.get("slowmode_delay") is not None:
+                        kw["slowmode_delay"] = st["slowmode_delay"]
+                    if st.get("nsfw") is not None:
+                        kw["nsfw"] = st["nsfw"]
+                if isinstance(ch, discord.VoiceChannel) and st.get("user_limit") is not None:
+                    kw["user_limit"] = st["user_limit"]
+                if st.get("category_id"):
+                    cat = g.get_channel(st["category_id"])
+                    if isinstance(cat, discord.CategoryChannel):
+                        kw["category"] = cat
+                await ch.edit(**kw, reason=reason)
+                ow = ch.overwrites_for(g.default_role)
+                ow.send_messages = st.get("ow_send")
+                ow.connect = st.get("ow_connect")
+                ow.view_channel = st.get("ow_view")
+                await ch.set_permissions(g.default_role, overwrite=ow, reason=reason)
+                return discord.Embed(title=f"{EMOJI_OK} Undone", description=f"Restored {ch.mention} to its previous settings.", color=FRIDAY_SKIN_COLOR)
+        if etype == "reverse_whitelist":
+            from database import db
+            gid_s = str(g.id)
+            rev_act = entry["action"]
+            if entry["scope"] == "universal":
+                wl = db.whitelist.setdefault(gid_s, [])
+                for tid in entry["target_ids"]:
+                    if rev_act == "add" and tid not in {str(x) for x in wl}:
+                        wl.append(tid)
+                    elif rev_act == "remove":
+                        wl[:] = [x for x in wl if str(x) != tid]
+            else:
+                fw = db.feature_whitelists.setdefault(gid_s, {})
+                for feat in entry["features"]:
+                    fl = fw.setdefault(feat, [])
+                    for tid in entry["target_ids"]:
+                        if rev_act == "add" and tid not in {str(x) for x in fl}:
+                            fl.append(tid)
+                        elif rev_act == "remove":
+                            fl[:] = [x for x in fl if str(x) != tid]
+            db.save_data()
+            return discord.Embed(title=f"{EMOJI_OK} Undone", description="Reversed the last whitelist change.", color=FRIDAY_SKIN_COLOR)
+        if etype == "reverse_temp_role":
+            from database import db
+            r = g.get_role(entry["role_id"])
+            for mid in entry.get("member_ids", []):
+                m = g.get_member(mid)
+                if m and r and r in m.roles:
+                    await m.remove_roles(r, reason=reason)
+            tr_list = db.data.get("temp_roles", [])
+            if isinstance(tr_list, list):
+                db.data["temp_roles"] = [e for e in tr_list if not (str(e.get("guild_id")) == str(g.id) and str(e.get("role_id")) == str(entry["role_id"]) and int(e.get("user_id", 0)) in entry.get("member_ids", []))]
+                db.save_data()
+            return discord.Embed(title=f"{EMOJI_OK} Undone", description="Removed timed role and cancelled its timer.", color=FRIDAY_SKIN_COLOR)
+        return discord.Embed(title=f"{EMOJI_WARN} Cannot Undo", description="Unsupported undo entry.", color=discord.Color.orange())
+
+    emb = discord.Embed(title=f"{EMOJI_TOOLS} Agent Beta — Confirm Undo", description=f"Are you sure you want to undo your last action?\n\n• {label}", color=FRIDAY_SKIN_COLOR, timestamp=discord.utils.utcnow())
+    view = AgentBetaActionView(guild=guild, author_id=message.author.id, lang=lang, on_confirm=_do_undo, confirm_label="Confirm Undo", confirm_style=discord.ButtonStyle.danger)
     view.message = await message.reply(embed=emb, view=view, mention_author=True, allowed_mentions=discord.AllowedMentions.none())
     return True
