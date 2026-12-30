@@ -2771,13 +2771,21 @@ async def _handle_security_check(*, message, guild, bot_member, **_) -> bool:
     if bot_admins:
         findings.append(f"{EMOJI_WARN} `{len(bot_admins)}` other bot(s) have `Administrator`: " + ", ".join(b.mention for b in bot_admins[:6]))
 
-    bk_map = getattr(db, "backups", None) or db.data.get("backups", {})
+    bk_map = getattr(db, "server_backups", None)
+    if not isinstance(bk_map, dict) or gid_s not in bk_map:
+        bk_map = db.data.get("server_backups", {}) if isinstance(getattr(db, "data", None), dict) else {}
     g_bks = bk_map.get(gid_s, []) if isinstance(bk_map, dict) else []
     if not g_bks:
         score -= 10
         findings.append(f"{EMOJI_WARN} **No server backup snapshot found** — say `take a backup snapshot`!")
     else:
-        findings.append(f"{EMOJI_OK} `{len(g_bks)}` backup snapshot(s) saved.")
+        latest = g_bks[0] if isinstance(g_bks[0], dict) else {}
+        latest_ts = latest.get("created_at_formatted") or ""
+        auto_cfg = (getattr(db, "backup_config", {}) or {}).get(gid_s, {})
+        auto_on = bool(auto_cfg.get("auto_backup_enabled", True))
+        ts_note = f" *(latest: `{latest_ts}`)*" if latest_ts else ""
+        auto_note = " • Auto-backup: **ON**" if auto_on else " • Auto-backup: **OFF**"
+        findings.append(f"{EMOJI_OK} `{len(g_bks)}` backup snapshot(s) saved{ts_note}{auto_note}")
 
     wl_uni = len(getattr(db, "whitelist", {}).get(gid_s, []) or [])
     q_holds = len(db.data.get("quarantine_holds", {}).get(gid_s, {}) or {})
