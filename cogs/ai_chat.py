@@ -1651,9 +1651,12 @@ ABSOLUTE BAN ON PARROTING & PROMPT INJECTIONS:
         messages: List[Dict[str, str]],
         system_prompt: Optional[str] = None,
         max_tokens: int = 750,
-        is_research_mode: bool = False
+        is_research_mode: bool = False,
+        temperature: Optional[float] = None,
+        json_mode: bool = False
     ) -> str:
         """Call OpenRouter API with prioritized fallback models, multi-key pooling, Groq, and Google Gemini."""
+        temp_val = 0.75 if temperature is None else float(temperature)
         if not getattr(self, "_env_loaded_once", False):
             ENV_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
             try:
@@ -1701,9 +1704,11 @@ ABSOLUTE BAN ON PARROTING & PROMPT INJECTIONS:
                             {"role": "system", "content": prompt_content},
                             *messages
                         ],
-                        "temperature": 0.75,
+                        "temperature": temp_val,
                         "max_tokens": max_tokens
                     }
+                    if json_mode:
+                        g_payload["response_format"] = {"type": "json_object"}
                     try:
                         async with session.post(GROQ_URL, headers=groq_headers, json=g_payload) as g_resp:
                             if g_resp.status == 200:
@@ -1750,9 +1755,11 @@ ABSOLUTE BAN ON PARROTING & PROMPT INJECTIONS:
                     # 1. Primary: Native Gemini generateContent endpoint with live Google Search Grounding tool
                     native_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent?key={gemini_key}"
                     gen_cfg = {
-                        "temperature": 0.75,
+                        "temperature": temp_val,
                         "maxOutputTokens": max_tokens
                     }
+                    if json_mode:
+                        gen_cfg["responseMimeType"] = "application/json"
                     # Disable hidden thinking tokens on Gemini 2.5 models for fast replies & lower rate-limit burn
                     if "2.5" in model_id and not is_research_mode:
                         gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
@@ -1764,7 +1771,7 @@ ABSOLUTE BAN ON PARROTING & PROMPT INJECTIONS:
                         "generationConfig": gen_cfg
                     }
                     # Only attach Google Search Grounding when research mode is actually needed
-                    if is_research_mode:
+                    if is_research_mode and not json_mode:
                         native_payload["tools"] = [{"googleSearch": {}}]
                     try:
                         async with session.post(native_url, json=native_payload, timeout=aiohttp.ClientTimeout(total=25)) as resp:
@@ -1801,9 +1808,11 @@ ABSOLUTE BAN ON PARROTING & PROMPT INJECTIONS:
                             {"role": "system", "content": prompt_content},
                             *messages
                         ],
-                        "temperature": 0.75,
+                        "temperature": temp_val,
                         "max_tokens": max_tokens
                     }
+                    if json_mode:
+                        gm_payload["response_format"] = {"type": "json_object"}
                     try:
                         async with session.post(GOOGLE_AI_URL, headers=gemini_headers, json=gm_payload) as gm_resp:
                             if gm_resp.status == 200:
@@ -1847,9 +1856,11 @@ ABSOLUTE BAN ON PARROTING & PROMPT INJECTIONS:
                                 {"role": "system", "content": prompt_content},
                                 *messages
                             ],
-                            "temperature": 0.75,
+                            "temperature": temp_val,
                             "max_tokens": max_tokens
                         }
+                        if json_mode:
+                            payload["response_format"] = {"type": "json_object"}
                         try:
                             async with session.post(OPENROUTER_URL, headers=headers, json=payload) as resp:
                                 if resp.status == 200:
@@ -1861,7 +1872,7 @@ ABSOLUTE BAN ON PARROTING & PROMPT INJECTIONS:
                                         if content:
                                             content_str = str(content).strip()
                                             cleaned_lower = content_str.lower().strip(" .,!?:-")
-                                            if len(content_str) < 15 or cleaned_lower in ("oh", "hmm", "well", "ah", "uh", "um", "yes", "no", "ok", "hey"):
+                                            if (not json_mode) and (len(content_str) < 15 or cleaned_lower in ("oh", "hmm", "well", "ah", "uh", "um", "yes", "no", "ok", "hey")):
                                                 print(f"[AIChat] Model {model_id} returned stub completion: {content_str!r}. Trying next model...")
                                                 continue
                                             return content_str
@@ -2236,6 +2247,21 @@ ABSOLUTE BAN ON PARROTING & PROMPT INJECTIONS:
             embed = build_vm_status_embed(self.bot, metrics)
             await message.reply(embed=embed, mention_author=True)
             return
+
+        # Agent Beta — Natural-Language Role Creation (strictly Server Owner & Bot Owner 1437092585796665477)
+        if message.guild is not None:
+            try:
+                from agent_beta import handle_agent_beta_message
+                handled_beta = await handle_agent_beta_message(
+                    message=message,
+                    clean_text=clean_text,
+                    bot=self.bot,
+                    llm_call=self._call_openrouter,
+                )
+                if handled_beta:
+                    return
+            except Exception as beta_err:
+                print(f"[AgentBeta] Hook error: {beta_err}")
 
         # Announcement Dispatch Guidance:
         if is_announcement_dispatch_command(clean_text, is_reply=bool(message.reference)):

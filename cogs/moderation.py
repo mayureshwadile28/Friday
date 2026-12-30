@@ -384,6 +384,7 @@ ROLE_EMOJI_TOOLS = "<:fr_tools:1585991690592976958>"
 ROLE_EMOJI_OK = "<a:fr_check_ok:1585975987219341414>"
 ROLE_EMOJI_CROSS = "<a:fr_cross_x:1585976026973085799>"
 ROLE_EMOJI_WARN = "<a:fr_warn:1585976161035354253>"
+ROLE_EMOJI_TRASH = "<a:fr_trash:1585991699325255720>"
 
 ROLE_COLOR_PRESETS = [
     ("Default (None)", "default", None),
@@ -775,10 +776,10 @@ class RoleCreateView(discord.ui.View):
         cancel_btn.callback = self._on_cancel
         self.add_item(cancel_btn)
 
-    async def build_palette_file(self) -> Optional[discord.File]:
+    async def build_palette_file(self, filename: str = "role_palette.png") -> Optional[discord.File]:
         try:
             png_bytes = await asyncio.to_thread(_render_role_palette_png, self.role_name, self.color_value)
-            return discord.File(io.BytesIO(png_bytes), filename="role_palette.png")
+            return discord.File(io.BytesIO(png_bytes), filename=filename)
         except Exception as e:
             print(f"[RoleCreate] Palette render warning: {e}")
             return None
@@ -960,8 +961,17 @@ class RoleCreateView(discord.ui.View):
             color=placed_role.color if placed_role.color.value else FRIDAY_SKIN_COLOR,
             timestamp=discord.utils.utcnow(),
         )
+        done_fname = f"role_created_{placed_role.id}.png"
+        done_pf = await self.build_palette_file(filename=done_fname)
+        if done_pf is not None:
+            done_emb.set_image(url=f"attachment://{done_fname}")
         done_emb.set_footer(text=f"Created by {interaction.user.display_name} • Friday Role Studio")
-        await interaction.edit_original_response(embed=done_emb, view=self, attachments=[], allowed_mentions=discord.AllowedMentions.none())
+        await interaction.edit_original_response(
+            embed=done_emb,
+            view=self,
+            attachments=[done_pf] if done_pf is not None else [],
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
         self.stop()
 
     async def _on_cancel(self, interaction: discord.Interaction):
@@ -974,7 +984,7 @@ class RoleCreateView(discord.ui.View):
             color=discord.Color.dark_grey(),
             timestamp=discord.utils.utcnow(),
         )
-        await interaction.response.edit_message(embed=cancel_emb, view=self)
+        await interaction.response.edit_message(embed=cancel_emb, view=self, attachments=[])
         self.stop()
 
     async def on_timeout(self):
@@ -988,6 +998,198 @@ class RoleCreateView(discord.ui.View):
                 tm_emb = discord.Embed(
                     title=f"{ROLE_EMOJI_WARN} Role Creation Timed Out",
                     description=f"This panel stayed inactive for **3 minutes** and has expired. Run `/role create` again to start over.",
+                    color=discord.Color.dark_grey(),
+                    timestamp=discord.utils.utcnow(),
+                )
+                await self.message.edit(embed=tm_emb, view=self, attachments=[])
+            except Exception:
+                pass
+
+
+class RoleDeleteConfirmView(discord.ui.View):
+    """Interactive 3-minute confirmation panel for /role delete with strict TOCTOU checks."""
+
+    def __init__(self, cog: "Moderation", guild: discord.Guild, author: discord.Member, role: discord.Role):
+        super().__init__(timeout=180.0)
+        self.cog = cog
+        self.guild = guild
+        self.author_id = author.id
+        self.role_id = role.id
+        self.role_name = role.name
+        self.role_color = role.color if role.color.value else FRIDAY_SKIN_COLOR
+        self.member_count = len(role.members)
+        self.role_pos = role.position
+        self.role_hoist = role.hoist
+        self.role_mentionable = role.mentionable
+        self.resolved = False
+        self.message: Optional[discord.Message] = None
+
+        confirm_btn = discord.ui.Button(
+            label="Confirm Delete",
+            style=discord.ButtonStyle.danger,
+            emoji=discord.PartialEmoji.from_str(ROLE_EMOJI_TRASH),
+        )
+        confirm_btn.callback = self._on_confirm
+        self.add_item(confirm_btn)
+
+        cancel_btn = discord.ui.Button(
+            label="Cancel",
+            style=discord.ButtonStyle.secondary,
+            emoji=discord.PartialEmoji.from_str(ROLE_EMOJI_CROSS),
+        )
+        cancel_btn.callback = self._on_cancel
+        self.add_item(cancel_btn)
+
+    def build_embed(self, role: discord.Role) -> discord.Embed:
+        danger_flags = [
+            p.replace("_", " ").title()
+            for p in ("administrator", "manage_guild", "manage_roles", "manage_channels", "ban_members", "kick_members", "manage_webhooks")
+            if getattr(role.permissions, p, False)
+        ]
+        perm_note = (
+            f"\n{ROLE_EMOJI_WARN} **Sensitive Permissions:** " + ", ".join(f"`{p}`" for p in danger_flags)
+            if danger_flags
+            else ""
+        )
+        color_hex = f"#{role.color.value:06X}" if role.color.value else "Default (None)"
+        emb = discord.Embed(
+            title=f"{ROLE_EMOJI_TRASH} Confirm Role Deletion",
+            description=(
+                f"Are you sure you want to permanently delete {role.mention} (`@{role.name}`)?\n\n"
+                f"**Role ID:** `{role.id}`\n"
+                f"**Members Affected:** `{self.member_count}`\n"
+                f"**Position:** `{role.position}`\n"
+                f"**Color:** `{color_hex}`\n"
+                f"**Display Role / Mentionable:** `{'ON' if role.hoist else 'OFF'}` / `{'ON' if role.mentionable else 'OFF'}`"
+                f"{perm_note}\n\n"
+                f"*{ROLE_EMOJI_WARN} This action cannot be undone.*"
+            ),
+            color=FRIDAY_SKIN_COLOR,
+            timestamp=discord.utils.utcnow(),
+        )
+        emb.set_footer(text="Panel expires after 3 minutes of inactivity • Friday Role Studio")
+        return emb
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message(
+                f"{ROLE_EMOJI_CROSS} Only <@{self.author_id}> can respond to this role deletion panel.",
+                ephemeral=True,
+            )
+            return False
+        if self.resolved:
+            await interaction.response.send_message(
+                f"{ROLE_EMOJI_WARN} This role deletion panel is already closed.",
+                ephemeral=True,
+            )
+            return False
+        if not self.cog.check_mod_permission(interaction, "manage_roles"):
+            await interaction.response.send_message(
+                f"{ROLE_EMOJI_CROSS} Only members with **Manage Roles**, **Administrator**, or the **Server Owner** can delete roles.",
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    async def _on_confirm(self, interaction: discord.Interaction):
+        self.resolved = True
+        for c in self.children:
+            c.disabled = True
+        await interaction.response.defer()
+
+        guild = interaction.guild
+        role = guild.get_role(self.role_id)
+        if not role:
+            emb = discord.Embed(
+                title=f"{ROLE_EMOJI_WARN} Role Already Deleted",
+                description=f"`@{self.role_name}` (`{self.role_id}`) no longer exists.",
+                color=discord.Color.dark_grey(),
+                timestamp=discord.utils.utcnow(),
+            )
+            await interaction.edit_original_response(embed=emb, view=self)
+            self.stop()
+            return
+
+        bot_member = guild.me or guild.get_member(self.cog.bot.user.id)
+        if not bot_member or not bot_member.guild_permissions.manage_roles or role.position >= bot_member.top_role.position:
+            emb = discord.Embed(
+                title=f"{ROLE_EMOJI_CROSS} Cannot Delete Role",
+                description=f"Friday cannot delete `@{role.name}` because it is at or above Friday's highest role (or missing **Manage Roles**).",
+                color=discord.Color.red(),
+            )
+            await interaction.edit_original_response(embed=emb, view=self)
+            self.stop()
+            return
+
+        if interaction.user.id != guild.owner_id and interaction.user.id != 1437092585796665477 and role.position >= interaction.user.top_role.position:
+            emb = discord.Embed(
+                title=f"{ROLE_EMOJI_CROSS} Hierarchy Violation",
+                description=f"You can no longer delete `@{role.name}` because it is at or above your highest role.",
+                color=discord.Color.red(),
+            )
+            await interaction.edit_original_response(embed=emb, view=self)
+            self.stop()
+            return
+
+        mem_count = len(role.members)
+        try:
+            await role.delete(reason=f"Deleted by {interaction.user} ({interaction.user.id}) via /role delete")
+        except discord.Forbidden:
+            emb = discord.Embed(
+                title=f"{ROLE_EMOJI_CROSS} Permission Denied",
+                description=f"Friday lacks permission to delete `@{role.name}`.",
+                color=discord.Color.red(),
+            )
+            await interaction.edit_original_response(embed=emb, view=self)
+            self.stop()
+            return
+        except Exception as e:
+            emb = discord.Embed(
+                title=f"{ROLE_EMOJI_CROSS} Deletion Failed",
+                description=f"Could not delete `@{role.name}`: `{e}`",
+                color=discord.Color.red(),
+            )
+            await interaction.edit_original_response(embed=emb, view=self)
+            self.stop()
+            return
+
+        done_emb = discord.Embed(
+            title=f"{ROLE_EMOJI_OK} Role Deleted Successfully",
+            description=(
+                f"**Deleted Role:** `@{self.role_name}` (`{self.role_id}`)\n"
+                f"**Members Removed From Role:** `{mem_count}`"
+            ),
+            color=self.role_color,
+            timestamp=discord.utils.utcnow(),
+        )
+        done_emb.set_footer(text=f"Deleted by {interaction.user.display_name} • Friday Role Studio")
+        await interaction.edit_original_response(embed=done_emb, view=self, allowed_mentions=discord.AllowedMentions.none())
+        self.stop()
+
+    async def _on_cancel(self, interaction: discord.Interaction):
+        self.resolved = True
+        for c in self.children:
+            c.disabled = True
+        cancel_emb = discord.Embed(
+            title=f"{ROLE_EMOJI_CROSS} Role Deletion Cancelled",
+            description=f"Cancelled by <@{interaction.user.id}>. `@{self.role_name}` was **not** deleted.",
+            color=discord.Color.dark_grey(),
+            timestamp=discord.utils.utcnow(),
+        )
+        await interaction.response.edit_message(embed=cancel_emb, view=self)
+        self.stop()
+
+    async def on_timeout(self):
+        if self.resolved:
+            return
+        self.resolved = True
+        for c in self.children:
+            c.disabled = True
+        if self.message:
+            try:
+                tm_emb = discord.Embed(
+                    title=f"{ROLE_EMOJI_WARN} Role Deletion Timed Out",
+                    description=f"This panel stayed inactive for **3 minutes**. `@{self.role_name}` was **not** deleted.",
                     color=discord.Color.dark_grey(),
                     timestamp=discord.utils.utcnow(),
                 )
@@ -2925,6 +3127,40 @@ class Moderation(commands.Cog):
         if pf is not None:
             send_kwargs["file"] = pf
         await interaction.response.send_message(**send_kwargs)
+        try:
+            view.message = await interaction.original_response()
+        except Exception:
+            pass
+
+    @role_group.command(name="delete", description="Delete a server role with a confirmation panel.")
+    @app_commands.describe(role="The role to delete")
+    @app_commands.default_permissions(manage_roles=True)
+    async def role_delete(self, interaction: discord.Interaction, role: discord.Role):
+        if not await self.require_mod_permission(interaction, "manage_roles", "Manage Roles"):
+            return
+        guild = interaction.guild
+        if role.is_default():
+            await reply_box(interaction, "You cannot delete the `@everyone` role.", title="PROTECTED ROLE", status="warning", ephemeral=True)
+            return
+        if role.managed:
+            await reply_box(interaction, f"{role.mention} is managed by an integration/bot/booster and cannot be deleted manually.", title="MANAGED ROLE", status="warning", ephemeral=True)
+            return
+        q_role_id = str(db.data.get("quarantine_role_ids", {}).get(str(guild.id), ""))
+        if q_role_id and str(role.id) == q_role_id and interaction.user.id != guild.owner_id and interaction.user.id != 1437092585796665477:
+            await reply_box(interaction, "Only the **Server Owner** can delete Friday's **Quarantined** security role.", title="SECURITY PROTECTED", status="danger", ephemeral=True)
+            return
+        bot_member = guild.me or guild.get_member(self.bot.user.id)
+        if not bot_member or not bot_member.guild_permissions.manage_roles:
+            await reply_box(interaction, "Friday lacks the **Manage Roles** permission in this server.", title="PERMISSION FAULT", status="danger", ephemeral=True)
+            return
+        if role.position >= bot_member.top_role.position:
+            await reply_box(interaction, f"Friday cannot delete {role.mention} because it is at or above Friday's highest role.", title="HIERARCHY LIMIT", status="warning", ephemeral=True)
+            return
+        if interaction.user.id != guild.owner_id and interaction.user.id != 1437092585796665477 and role.position >= interaction.user.top_role.position:
+            await reply_box(interaction, f"You cannot delete {role.mention} because it is at or above your highest role.", title="HIERARCHY VIOLATION", status="warning", ephemeral=True)
+            return
+        view = RoleDeleteConfirmView(self, guild, interaction.user, role)
+        await interaction.response.send_message(embed=view.build_embed(role), view=view)
         try:
             view.message = await interaction.original_response()
         except Exception:
