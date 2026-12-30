@@ -1332,6 +1332,13 @@ class Moderation(commands.Cog):
                 db.data["temp_roles"] = remaining
                 db.save_data()
 
+        # Friday Pilot v4: restart-safe, zero-duplicate scheduled tasks (piggybacks existing 60s loop)
+        try:
+            from agent_beta import execute_due_pilot_schedules
+            await execute_due_pilot_schedules(self.bot)
+        except Exception as ps_err:
+            print(f"⚠️ [PilotScheduler Loop] {ps_err}")
+
     @tempban_expiry_loop.before_loop
     async def _before_tempban_loop(self):
         await self.bot.wait_until_ready()

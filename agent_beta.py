@@ -97,6 +97,20 @@ def is_reply_to_pilot_session(message: discord.Message) -> bool:
     return sess.get("clarify_msg_id") == message.reference.message_id
 
 
+# ── Restart-Safe Scheduler Execution Lock (guarantees ZERO duplicate replies) ──
+_SCHED_LOCK = asyncio.Lock()
+_SCHED_MAX_STALE_SEC = 86400.0  # Drop missed tasks older than 24h on startup
+
+
+def _log_pilot(guild_id, title: str, detail: str = "", level: str = "info", actor: str = "") -> None:
+    """Appends one O(1) RAM event straight into the Dashboard Live Console under category 'pilot'."""
+    try:
+        import live_monitor
+        live_monitor.log_event(guild_id, "pilot", title, detail, level=level, actor=actor)
+    except Exception:
+        pass
+
+
 # ── Lightweight In-RAM Undo Stack (Zero Disk, 10-min TTL, max 50 entries) ──
 _UNDO_TTL_SEC = 600.0
 _UNDO_MAX_ENTRIES = 50
@@ -185,12 +199,16 @@ def build_agent_beta_guide_embed(authorized: bool, lang: str = "en") -> discord.
             "• `allow @Mod to send messages and attach files in #reports`\n\n"
             "**Security, Backups & Undo**\n"
             "• `do a quick security check` *(health score + risk scan)*\n"
+            "• `who can see #staff-info?` / `what happens if I move @Mod above @Helper?`\n"
             "• `undo that` *(reverts your last Friday Pilot action, 10m window)*\n"
             "• `take a backup snapshot` / `who has administrator?`\n"
             "• `whitelist @OwO for gif` *(or say 'universal' for full immunity)*\n\n"
-            "**Community**\n"
+            "**Bulk, Embeds, Schedules & Community**\n"
+            "• `give everyone in @OldVIP the @NewVIP role` / `remove @Testing from everyone`\n"
+            "• `send a clean rules embed in #rules` *(live preview first!)*\n"
+            "• `remind me in 2h to end the event` / `unlock #general in 30m` *(restart-safe!)*\n"
             "• `start a giveaway for 5000 coins 2h in #giveaways 1 winner`\n"
-            "• `draft an announcement about game night at 9pm` *(includes 1-click Copy button)*"
+            "• `draft an announcement about game night at 9pm` *(1-click Copy button)*"
         ),
         color=FRIDAY_SKIN_COLOR,
         timestamp=discord.utils.utcnow(),
@@ -408,13 +426,13 @@ MULTILINGUAL_COLOR_MAP = {
 
 # Fast zero-LLM pre-filter (only runs for Server Owner / Bot Owner!)
 _ACTION_NOUN_RE = re.compile(
-    r"(?:\b(?:role|roles|rol|pad|channel|channels|channal|channals|vc|voice|category|categories|blueprint|corner|section|setup|giveaway|gw|announcement|announcements|announcment|annoucement|elan|ghoshna|backup|snapshot|whitelist|wl|admin|admins|administrator|security|antinuke|anti-nuke|health|undo|revert|rollback|slowmode|lock|unlock|hide|unhide|clone)\b|"
-    r"रोल|पद|चॅनल|चैनल|कॅटेगरी|कैटेगरी|गिवअवे|घोषणा|अनाउंसमेंट|बॅकअप|बैकअप|व्हाइटलिस्ट|व्हाईटलिस्ट|एडमिन|सुरक्षा|वापस)",
+    r"(?:\b(?:role|roles|rol|pad|channel|channels|channal|channals|vc|voice|category|categories|blueprint|corner|section|setup|giveaway|gw|announcement|announcements|announcment|annoucement|elan|ghoshna|backup|snapshot|whitelist|wl|admin|admins|administrator|security|antinuke|anti-nuke|health|undo|revert|rollback|slowmode|lock|unlock|hide|unhide|clone|embed|card|notice|remind|reminder|reminders|schedule|schedules|scheduled|task|tasks|everyone|access|see|view)\b|"
+    r"रोल|पद|चॅनल|चैनल|कॅटेगरी|कैटेगरी|गिवअवे|घोषणा|अनाउंसमेंट|बॅकअप|बैकअप|व्हाइटलिस्ट|व्हाईटलिस्ट|एडमिन|सुरक्षा|वापस|रिमाइंड|याद|आठवण|एम्बेड)",
     re.IGNORECASE,
 )
 _ACTION_VERB_RE = re.compile(
-    r"(?:\b(?:create|make|new|add|build|setup|spawn|edit|change|update|modify|rename|move|set|color|colour|toggle|delete|remove|del|drop|give|assign|take|strip|start|launch|host|draft|write|compose|prepare|snapshot|save|capture|list|show|who|check|scan|audit|report|whitelist|unwhitelist|wl|allow|deny|exempt|lock|unlock|hide|unhide|clone|copy|undo|revert|rollback|temp|temporary|banao|bana|banado|banaye|banv|banva|banav|banava|tayar|taiyar|chahiye|chaiye|kardo|krdo|karna|karo|likh|likho|likhde|hatado|hata|hatao|nikalo|badlo|badal|dikhao|dakhva|kaun|kon|de|dedo|dya|kadha|kadh|ban|thoda|liye|saathi)\b|"
-    r"बनाओ|बनादो|बनाना|बनाये|बनवा|बनव|तयार|तैयार|नया|नवीन|चाहिए|हवा|पाहिजे|डिलीट|हटाओ|हटादो|काढ|बदल|बदलो|लिख|लिखो|लीहा|लिहा|दिखाओ|दाखवा|कौन|कोण|द्या|दे|दो|ले|काढा|कर|करा|जांच|तपासा|वापस)",
+    r"(?:\b(?:create|make|new|add|build|setup|spawn|edit|change|update|modify|rename|move|set|color|colour|toggle|delete|remove|del|drop|give|assign|take|strip|copy|post|send|publish|start|launch|host|draft|write|compose|prepare|snapshot|save|capture|list|show|who|check|scan|audit|simulate|report|whitelist|unwhitelist|wl|allow|deny|exempt|lock|unlock|hide|unhide|clone|undo|revert|rollback|temp|temporary|remind|schedule|cancel|banao|bana|banado|banaye|banv|banva|banav|banava|tayar|taiyar|chahiye|chaiye|kardo|krdo|karna|karo|likh|likho|likhde|hatado|hata|hatao|nikalo|badlo|badal|dikhao|dakhva|kaun|kon|de|dedo|dya|kadha|kadh|ban|thoda|liye|saathi|yaad|bhej|bhejo|sabko)\b|"
+    r"बनाओ|बनादो|बनाना|बनाये|बनवा|बनव|तयार|तैयार|नया|नवीन|चाहिए|हवा|पाहिजे|डिलीट|हटाओ|हटादो|काढ|बदल|बदलो|लिख|लिखो|लीहा|लिहा|दिखाओ|दाखवा|कौन|कोण|द्या|दे|दो|ले|काढा|कर|करा|जांच|तपासा|वापस|भेजो|पाठवा|दिलाओ)",
     re.IGNORECASE,
 )
 
@@ -604,19 +622,24 @@ _TEMP_ROLE_QUICK_RE = re.compile(
     re.IGNORECASE,
 )
 
+_DRY_RUN_QUICK_RE = re.compile(
+    r"(?:\bwhat\s+happens\s+if\s+i\s+move\b|\bwho\s+can\s+(?:see|view|access)\b)",
+    re.IGNORECASE,
+)
+
 
 def looks_like_agent_beta_request(text: str, has_active_session: bool = False) -> bool:
     """Ultra-fast (<0.03ms) pre-filter so normal owner chat never pays an extra LLM call."""
     if not text or len(text) < 2:
         return False
-    if _UNDO_QUICK_RE.search(text) or _SEC_CHECK_QUICK_RE.search(text) or _TEMP_ROLE_QUICK_RE.search(text):
+    if _UNDO_QUICK_RE.search(text) or _SEC_CHECK_QUICK_RE.search(text) or _TEMP_ROLE_QUICK_RE.search(text) or _DRY_RUN_QUICK_RE.search(text):
         return True
     if has_active_session and len(text) <= 160:
         return True
     # Avoid letting casual sentences about "announcement" trigger Friday Pilot
     has_ann = bool(_ANNOUNCE_NOUN_RE.search(text))
     has_other_noun = bool(re.search(
-        r"(?:\b(?:role|roles|rol|pad|channel|channels|channal|channals|vc|voice|category|categories|blueprint|giveaway|gw|backup|snapshot|whitelist|wl|admin|admins|administrator|security|undo|revert|lock|unlock|hide|unhide|clone)\b|रोल|पद|चॅनल|चैनल|कॅटेगरी|कैटेगरी|गिवअवे|बॅकअप|बैकअप|व्हाइटलिस्ट|व्हाईटलिस्ट|एडमिन|सुरक्षा)",
+        r"(?:\b(?:role|roles|rol|pad|channel|channels|channal|channals|vc|voice|category|categories|blueprint|giveaway|gw|backup|snapshot|whitelist|wl|admin|admins|administrator|security|undo|revert|lock|unlock|hide|unhide|clone|embed|remind|reminder|schedule|task)\b|रोल|पद|चॅनल|चैनल|कॅटेगरी|कैटेगरी|गिवअवे|बॅकअप|बैकअप|व्हाइटलिस्ट|व्हाईटलिस्ट|एडमिन|सुरक्षा|रिमाइंड|एम्बेड)",
         text,
         re.IGNORECASE,
     ))
@@ -651,6 +674,11 @@ RULES:
   - "security_check": read-only server health scan
   - "undo_last_action": revert last Pilot action
   - "whitelist_member": add/remove user/role on security whitelist. scope="universal" ONLY if user explicitly says universal/all/everything/sab/सगळ्या; else scope="feature" with features[]. If missing -> "clarify".
+  - "access_audit": read-only dry-run: mode="channel_access" ("who can see #ch?") OR mode="role_move_sim" ("what happens if I move @R1 above @R2?")
+  - "bulk_role": mode="copy_all"|"move_all"|"strip_all" (give/move everyone in source_role to target_role, OR remove target_role from everyone)
+  - "send_embed": post a clean styled embed card to a channel (title, description, color, footer, channel_id/name) — preview first!
+  - "schedule_task": action="reminder"|"unlock_channel"|"lock_channel" with duration (e.g. "30m", "2h") and text/channel
+  - "list_schedules" | "cancel_schedule": view or cancel pending scheduled tasks (task_id or "latest")
   - "multi_step": combine 2..5 steps in ONE message (e.g. create a role + assign @member + lock/allow channel for that new role!)
     Format: {"intent":"multi_step","language":"en","reply":"","steps":[<normal step dicts>]}
     In a follow-up step, set `"use_created_role": true` inside `channel_perms` (or `role_name` matching the newly created role) to target the role created in an earlier step.
@@ -687,6 +715,11 @@ MINIMAL JSON FORMATS (include only the matching object):
 - take_backup: {"intent":"take_backup","language":"en","reply":"","backup":{"name":null}}
 - role_audit: {"intent":"role_audit","language":"en","reply":"","audit":{"mode":"admins","role_id":null,"role_name":null}}
 - whitelist_member: {"intent":"whitelist_member","language":"en","reply":"","whitelist":{"action":"add","scope":null,"features":[],"target_member_ids":[],"target_role_ids":[],"target_role_names":[]}}
+- access_audit: {"intent":"access_audit","language":"en","reply":"","access":{"mode":"channel_access","target_channel_id":null,"target_channel_name":null,"role_name":null,"anchor_role_name":null}}
+- bulk_role: {"intent":"bulk_role","language":"en","reply":"","bulk":{"mode":"copy_all","source_role_id":null,"source_role_name":null,"target_role_id":null,"target_role_name":null}}
+- send_embed: {"intent":"send_embed","language":"en","reply":"","embed":{"title":null,"description":null,"color":null,"footer":null,"channel_id":null,"channel_name":null}}
+- schedule_task: {"intent":"schedule_task","language":"en","reply":"","schedule":{"action":"reminder","duration":null,"text":null,"channel_id":null,"channel_name":null}}
+- list_schedules / cancel_schedule: {"intent":"...","language":"en","reply":"","schedule":{"task_id":null}}
 - security_check / undo_last_action / clarify / unsupported / chat: {"intent":"...","language":"en","reply":"..."}
 
 PERMS: administrator, view_audit_log, manage_guild, manage_roles, manage_channels, kick_members, ban_members, create_instant_invite, change_nickname, manage_nicknames, manage_expressions, manage_webhooks, view_channel, send_messages, send_tts_messages, manage_messages, embed_links, attach_files, read_message_history, mention_everyone, use_external_emojis, connect, speak, mute_members, deafen_members, move_members, stream, add_reactions, use_external_stickers, manage_threads, moderate_members, use_application_commands, send_polls.
@@ -1156,6 +1189,7 @@ class AgentBetaActionView(discord.ui.View):
                 timestamp=discord.utils.utcnow(),
             )
         await interaction.edit_original_response(embed=done_emb, view=self, allowed_mentions=discord.AllowedMentions.none())
+        _log_pilot(self.guild.id, "Pilot action confirmed", done_emb.title or "Confirmed", level="ok", actor=f"{interaction.user.display_name} ({interaction.user.id})")
         self.stop()
 
     async def _handle_cancel(self, interaction: discord.Interaction):
@@ -1169,6 +1203,7 @@ class AgentBetaActionView(discord.ui.View):
             timestamp=discord.utils.utcnow(),
         )
         await interaction.response.edit_message(embed=emb, view=self, allowed_mentions=discord.AllowedMentions.none())
+        _log_pilot(self.guild.id, "Pilot action cancelled", self.title_cancelled, level="warn", actor=f"{interaction.user.display_name} ({interaction.user.id})")
         self.stop()
 
     async def on_timeout(self):
@@ -1497,10 +1532,17 @@ async def handle_agent_beta_message(
         "security_check": _handle_security_check,
         "undo_last_action": _handle_undo,
         "whitelist_member": _handle_whitelist,
+        "access_audit": _handle_access_audit,
+        "bulk_role": _handle_bulk_role,
+        "send_embed": _handle_send_embed,
+        "schedule_task": _handle_schedule_task,
+        "list_schedules": _handle_list_schedules,
+        "cancel_schedule": _handle_cancel_schedule,
     }
     handler = handlers.get(intent)
     if not handler:
         return False
+    _log_pilot(guild.id, f"Pilot intent: {intent}", clean_text[:120], level="info", actor=f"{message.author.display_name} ({message.author.id})")
     return await handler(
         message=message,
         guild=guild,
@@ -3210,3 +3252,422 @@ async def _handle_multi_step(
     view = AgentBetaActionView(guild=guild, author_id=message.author.id, lang=lang, on_confirm=_do_multi, confirm_label="Confirm All Steps")
     view.message = await message.reply(embed=emb, view=view, mention_author=True, allowed_mentions=discord.AllowedMentions.none())
     return True
+
+
+# ── 19. DRY-RUN / ACCESS AUDIT (read-only channel visibility & role move simulation) ──
+async def _handle_access_audit(*, message, guild, bot_member, plan, clean_text, **_) -> bool:
+    ac = plan.get("access") if isinstance(plan.get("access"), dict) else {}
+    mode = str(ac.get("mode") or "channel_access").lower()
+
+    if mode == "role_move_sim":
+        r1, e1 = _find_role_in_guild(guild, None, ac.get("role_name"))
+        r2, e2 = _find_role_in_guild(guild, None, ac.get("anchor_role_name"))
+        if e1 or not r1 or e2 or not r2:
+            return await _reply_clarify(message, "Clarify Roles", e1 or e2 or "Please specify both roles (e.g. `what happens if I move @Mod above @Helper?`).", guild.id, message.author.id, clean_text, "access_audit")
+        can_move = r1.position < bot_member.top_role.position and r2.position < bot_member.top_role.position
+        outranked = [r for r in guild.roles if not r.is_default() and r.id != r1.id and r1.position < r.position <= r2.position]
+        desc = (
+            f"**Simulation (no changes made):** Moving {r1.mention} (`pos {r1.position}`) above {r2.mention} (`pos {r2.position}`)\n\n"
+            f"• **Allowed by Friday's hierarchy?** {'YES ' + EMOJI_OK if can_move else 'NO — above Friday role ' + EMOJI_CROSS}\n"
+            f"• **Roles {r1.mention} would newly outrank ({len(outranked)}):** " + (", ".join(r.mention for r in outranked[:12]) or "`None (already higher)`")
+        )
+        emb = discord.Embed(title=f"{EMOJI_SHIELD} Role Move Simulation (Dry-Run)", description=desc, color=FRIDAY_SKIN_COLOR, timestamp=discord.utils.utcnow())
+        await message.reply(embed=emb, mention_author=True, allowed_mentions=discord.AllowedMentions.none())
+        return True
+
+    ch, cerr = _find_any_channel(guild, ac.get("target_channel_id"), ac.get("target_channel_name"))
+    if cerr or not ch:
+        return await _reply_clarify(message, "Clarify Channel", cerr or "Please `#mention` the channel to inspect.", guild.id, message.author.id, clean_text, "access_audit")
+
+    ev_ow = ch.overwrites_for(guild.default_role)
+    ev_can_view = ev_ow.view_channel is not False
+    allow_roles = []
+    deny_roles = []
+    allow_mems = []
+    for target, ow in getattr(ch, "overwrites", {}).items():
+        if isinstance(target, discord.Role):
+            if target.is_default():
+                continue
+            if ow.view_channel is True:
+                allow_roles.append(target.mention)
+            elif ow.view_channel is False:
+                deny_roles.append(target.mention)
+        elif isinstance(target, discord.Member) and ow.view_channel is True:
+            allow_mems.append(target.mention)
+
+    admin_roles = [r.mention for r in guild.roles if not r.is_default() and r.permissions.administrator]
+    looks_private = any(k in _normalize_for_match(ch.name) for k in ("staff", "mod", "admin", "owner", "log", "secret", "private"))
+    risk_warn = f"\n{EMOJI_WARN} **Warning:** `{ch.name}` looks private, yet **`@everyone` can view it!**" if (looks_private and ev_can_view) else ""
+
+    lines = [
+        f"**Channel:** {ch.mention} (`{ch.name}`)",
+        f"**`@everyone` Can View:** `{'YES' if ev_can_view else 'NO (Hidden)'}`",
+        f"**Explicitly Allowed Roles ({len(allow_roles)}):** " + (", ".join(allow_roles[:12]) or "`None`"),
+        f"**Explicitly Denied Roles ({len(deny_roles)}):** " + (", ".join(deny_roles[:10]) or "`None`"),
+        f"**Explicitly Allowed Members ({len(allow_mems)}):** " + (", ".join(allow_mems[:10]) or "`None`"),
+        f"**Admin Roles (always see):** " + (", ".join(admin_roles[:10]) or "`None`"),
+    ]
+    emb = discord.Embed(
+        title=f"{EMOJI_SHIELD} Channel Access Audit — {ch.name}",
+        description="\n".join(lines) + risk_warn,
+        color=FRIDAY_SKIN_COLOR,
+        timestamp=discord.utils.utcnow(),
+    )
+    emb.set_footer(text="Read-only dry-run • Friday Pilot")
+    await message.reply(embed=emb, mention_author=True, allowed_mentions=discord.AllowedMentions.none())
+    return True
+
+
+# ── 20. BULK ROLE OPERATIONS (paced, max 200 members, always Confirm) ──
+_BULK_ROLE_MAX = 200
+
+
+async def _handle_bulk_role(*, message, guild, bot_member, plan, lang, clean_text, **_) -> bool:
+    if not bot_member.guild_permissions.manage_roles:
+        await message.reply(embed=discord.Embed(title=f"{EMOJI_CROSS} Missing Permission", description="Friday lacks **Manage Roles** permission.", color=discord.Color.red()), mention_author=True)
+        return True
+    bs = plan.get("bulk") if isinstance(plan.get("bulk"), dict) else {}
+    mode = str(bs.get("mode") or "copy_all").lower()
+    if mode not in ("copy_all", "move_all", "strip_all"):
+        mode = "copy_all"
+
+    if mode == "strip_all":
+        t_role, terr = _find_role_in_guild(guild, bs.get("target_role_id"), bs.get("target_role_name") or bs.get("source_role_name"))
+        if terr or not t_role:
+            return await _reply_clarify(message, "Clarify Role", terr or "Which role should I remove from everyone?", guild.id, message.author.id, clean_text, "bulk_role")
+        if t_role.managed or t_role.position >= bot_member.top_role.position:
+            await message.reply(embed=discord.Embed(title=f"{EMOJI_CROSS} Hierarchy Limit", description=f"Friday cannot modify {t_role.mention}.", color=discord.Color.red()), mention_author=True)
+            return True
+        targets = list(t_role.members)[:_BULK_ROLE_MAX]
+        summary = f"Remove {t_role.mention} from **`{len(targets)}`** member(s)"
+        if len(t_role.members) > _BULK_ROLE_MAX:
+            summary += f" *(capped at {_BULK_ROLE_MAX} per run)*"
+        s_role = None
+    else:
+        s_role, serr = _find_role_in_guild(guild, bs.get("source_role_id"), bs.get("source_role_name"))
+        t_role, terr = _find_role_in_guild(guild, bs.get("target_role_id"), bs.get("target_role_name"))
+        if serr or not s_role or terr or not t_role:
+            return await _reply_clarify(message, "Clarify Roles", serr or terr or "Please specify both the **source** role and **target** role.", guild.id, message.author.id, clean_text, "bulk_role")
+        if t_role.managed or t_role.position >= bot_member.top_role.position or (mode == "move_all" and (s_role.managed or s_role.position >= bot_member.top_role.position)):
+            await message.reply(embed=discord.Embed(title=f"{EMOJI_CROSS} Hierarchy Limit", description="One of those roles is managed or at/above Friday's highest role.", color=discord.Color.red()), mention_author=True)
+            return True
+        targets = list(s_role.members)[:_BULK_ROLE_MAX]
+        verb = "Move" if mode == "move_all" else "Copy"
+        summary = f"{verb} **`{len(targets)}`** member(s): {s_role.mention} → {t_role.mention}"
+        if mode == "move_all":
+            summary += f"\n*(Removes {s_role.mention} after adding {t_role.mention})*"
+
+    if not targets:
+        await message.reply(embed=discord.Embed(title=f"{EMOJI_WARN} No Members Found", description="0 members currently match that role.", color=FRIDAY_SKIN_COLOR), mention_author=True)
+        return True
+
+    async def _do_bulk(interaction: discord.Interaction) -> discord.Embed:
+        g = interaction.guild
+        live_t = g.get_role(t_role.id)
+        live_s = g.get_role(s_role.id) if s_role else None
+        if not live_t:
+            return discord.Embed(title=f"{EMOJI_CROSS} Role Missing", description="Target role no longer exists.", color=discord.Color.red())
+        reason = f"Friday Pilot bulk ({mode}) by {interaction.user} ({interaction.user.id})"
+        ok_cnt = skip_cnt = fail_cnt = 0
+        for m in targets:
+            live_m = g.get_member(m.id)
+            if not live_m:
+                skip_cnt += 1
+                continue
+            try:
+                if mode == "strip_all":
+                    if live_t in live_m.roles:
+                        await live_m.remove_roles(live_t, reason=reason)
+                        ok_cnt += 1
+                    else:
+                        skip_cnt += 1
+                else:
+                    changed = False
+                    if live_t not in live_m.roles:
+                        await live_m.add_roles(live_t, reason=reason)
+                        changed = True
+                    if mode == "move_all" and live_s and live_s in live_m.roles:
+                        await live_m.remove_roles(live_s, reason=reason)
+                        changed = True
+                    if changed:
+                        ok_cnt += 1
+                    else:
+                        skip_cnt += 1
+                await asyncio.sleep(0.35)
+            except Exception:
+                fail_cnt += 1
+        _log_pilot(g.id, f"Bulk role {mode}", f"ok={ok_cnt} skip={skip_cnt} fail={fail_cnt}", level="ok" if fail_cnt == 0 else "warn", actor=interaction.user.display_name)
+        return discord.Embed(
+            title=f"{EMOJI_OK} Friday Pilot — Bulk Role Complete",
+            description=f"{summary}\n\n• **Updated:** `{ok_cnt}`\n• **Skipped:** `{skip_cnt}`\n• **Failed:** `{fail_cnt}`",
+            color=FRIDAY_SKIN_COLOR,
+            timestamp=discord.utils.utcnow(),
+        )
+
+    emb = discord.Embed(
+        title=f"{EMOJI_TOOLS} Friday Pilot — Confirm Bulk Role Operation",
+        description=f"{summary}\n\n*{EMOJI_WARN} Paced safely (`0.35s`/member) to protect rate limits.*",
+        color=FRIDAY_SKIN_COLOR,
+        timestamp=discord.utils.utcnow(),
+    )
+    view = AgentBetaActionView(guild=guild, author_id=message.author.id, lang=lang, on_confirm=_do_bulk, confirm_label=f"Run on {len(targets)} Member(s)")
+    view.message = await message.reply(embed=emb, view=view, mention_author=True, allowed_mentions=discord.AllowedMentions.none())
+    return True
+
+
+# ── 21. CLEAN EMBED SENDER (preview first, then post to #channel!) ──
+async def _handle_send_embed(*, message, guild, plan, lang, clean_text, **_) -> bool:
+    es = plan.get("embed") if isinstance(plan.get("embed"), dict) else {}
+    title = str(es.get("title") or "").strip()[:256]
+    desc = str(es.get("description") or "").strip()[:4000]
+    footer = str(es.get("footer") or "").strip()[:200]
+    if not title and not desc:
+        return await _reply_clarify(message, "Embed Content Needed", "Please provide a **title** or **message** for the embed card!", guild.id, message.author.id, clean_text, "send_embed")
+
+    cval, _, cok = _resolve_color_multilingual(es.get("color"))
+    emb_col = discord.Color(cval) if (cok and cval is not None) else FRIDAY_SKIN_COLOR
+
+    target_ch = None
+    if es.get("channel_id") or es.get("channel_name"):
+        cand, cerr = _find_any_channel(guild, es.get("channel_id"), es.get("channel_name"))
+        if cerr or not isinstance(cand, discord.TextChannel):
+            return await _reply_clarify(message, "Clarify Channel", cerr or "Please `#mention` a valid text channel.", guild.id, message.author.id, clean_text, "send_embed")
+        target_ch = cand
+    else:
+        target_ch = message.channel if isinstance(message.channel, discord.TextChannel) else None
+    if not target_ch:
+        return await _reply_clarify(message, "Need Channel", "Please `#mention` the channel where I should send this embed.", guild.id, message.author.id, clean_text, "send_embed")
+
+    out_emb = discord.Embed(title=title or None, description=desc or None, color=emb_col)
+    if footer:
+        out_emb.set_footer(text=footer)
+
+    async def _do_send(interaction: discord.Interaction) -> discord.Embed:
+        ch = interaction.guild.get_channel(target_ch.id)
+        if not ch:
+            return discord.Embed(title=f"{EMOJI_CROSS} Channel Missing", description="Target channel no longer exists.", color=discord.Color.red())
+        await ch.send(embed=out_emb, allowed_mentions=discord.AllowedMentions.none())
+        _log_pilot(interaction.guild.id, "Sent embed card", f"Posted to #{ch.name}", level="ok", actor=interaction.user.display_name)
+        return discord.Embed(title=f"{EMOJI_OK} Embed Sent", description=f"Posted your card to {ch.mention}!", color=FRIDAY_SKIN_COLOR, timestamp=discord.utils.utcnow())
+
+    view = AgentBetaActionView(guild=guild, author_id=message.author.id, lang=lang, on_confirm=_do_send, confirm_label=f"Send to #{target_ch.name}"[:80])
+    view.message = await message.reply(
+        content=f"**Preview** (will post to {target_ch.mention} — click below to send):",
+        embed=out_emb,
+        view=view,
+        mention_author=True,
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+    return True
+
+
+# ── 22. RESTART-SAFE, ZERO-DUPLICATE SCHEDULED TASKS ──
+async def _handle_schedule_task(*, message, guild, plan, lang, clean_text, **_) -> bool:
+    ss = plan.get("schedule") if isinstance(plan.get("schedule"), dict) else {}
+    action = str(ss.get("action") or "reminder").strip().lower()
+    if action not in ("reminder", "unlock_channel", "lock_channel"):
+        action = "reminder"
+
+    raw_dur = str(ss.get("duration") or "").strip()
+    from cogs.giveaways import format_duration, parse_duration
+    norm_dur = _normalize_duration_multilingual(raw_dur)
+    dur_sec = parse_duration(norm_dur) if norm_dur else None
+    if not dur_sec or dur_sec < 60 or dur_sec > 30 * 86400:
+        return await _reply_clarify(message, "Clarify Time", "Please specify a valid delay between `1m` and `30d` (e.g. `30m`, `2 hours`, `1 day`).", guild.id, message.author.id, clean_text, "schedule_task")
+
+    text = str(ss.get("text") or "").strip()[:400]
+    if action == "reminder" and not text:
+        return await _reply_clarify(message, "Clarify Reminder", "What should I remind you about?", guild.id, message.author.id, clean_text, "schedule_task")
+
+    target_ch = None
+    if ss.get("channel_id") or ss.get("channel_name"):
+        cand, cerr = _find_any_channel(guild, ss.get("channel_id"), ss.get("channel_name"))
+        if cerr or not isinstance(cand, (discord.TextChannel, discord.VoiceChannel)):
+            return await _reply_clarify(message, "Clarify Channel", cerr or "Please `#mention` the channel.", guild.id, message.author.id, clean_text, "schedule_task")
+        target_ch = cand
+    else:
+        target_ch = message.channel if isinstance(message.channel, discord.TextChannel) else None
+    if not target_ch:
+        return await _reply_clarify(message, "Need Channel", "Please `#mention` the channel for this scheduled task.", guild.id, message.author.id, clean_text, "schedule_task")
+
+    exec_at = time.time() + dur_sec
+    exec_ts = int(exec_at)
+    task_id = uuid.uuid4().hex[:8]
+
+    async def _do_schedule(interaction: discord.Interaction) -> discord.Embed:
+        from database import db
+        scheds = db.data.setdefault("pilot_schedules", [])
+        scheds.append({
+            "task_id": task_id,
+            "guild_id": str(guild.id),
+            "channel_id": str(target_ch.id),
+            "author_id": str(interaction.user.id),
+            "action": action,
+            "text": text,
+            "execute_at": exec_at,
+            "status": "pending",
+        })
+        db.save_data()
+        _log_pilot(guild.id, f"Scheduled {action}", f"id={task_id} in {format_duration(dur_sec)} (#{target_ch.name})", level="ok", actor=interaction.user.display_name)
+        return discord.Embed(
+            title=f"{EMOJI_OK} Scheduled Task Saved (Restart-Safe)",
+            description=(
+                f"**ID:** `{task_id}`\n"
+                f"**Action:** `{action}`\n"
+                f"**Channel:** {target_ch.mention}\n"
+                + (f"**Message:** {text}\n" if text else "")
+                + f"**Runs:** <t:{exec_ts}:R> (<t:{exec_ts}:f>)\n\n"
+                "*Saved to disk — survives bot restarts and fires strictly **once**.*"
+            ),
+            color=FRIDAY_SKIN_COLOR,
+            timestamp=discord.utils.utcnow(),
+        )
+
+    emb = discord.Embed(
+        title=f"{EMOJI_TOOLS} Friday Pilot — Confirm Schedule",
+        description=(
+            f"**Action:** `{action}`\n"
+            f"**Channel:** {target_ch.mention}\n"
+            + (f"**Message:** {text}\n" if text else "")
+            + f"**Delay:** `{format_duration(dur_sec)}` (<t:{exec_ts}:R>)"
+        ),
+        color=FRIDAY_SKIN_COLOR,
+        timestamp=discord.utils.utcnow(),
+    )
+    view = AgentBetaActionView(guild=guild, author_id=message.author.id, lang=lang, on_confirm=_do_schedule, confirm_label="Confirm Schedule")
+    view.message = await message.reply(embed=emb, view=view, mention_author=True, allowed_mentions=discord.AllowedMentions.none())
+    return True
+
+
+async def _handle_list_schedules(*, message, guild, **_) -> bool:
+    from database import db
+    items = [e for e in (db.data.get("pilot_schedules") or []) if str(e.get("guild_id")) == str(guild.id) and e.get("status") == "pending"]
+    if not items:
+        await message.reply(embed=discord.Embed(title=f"{EMOJI_TOOLS} Pending Schedules", description="No pending Friday Pilot scheduled tasks in this server.", color=FRIDAY_SKIN_COLOR), mention_author=True)
+        return True
+    lines = []
+    for e in sorted(items, key=lambda x: float(x.get("execute_at", 0)))[:15]:
+        ts = int(float(e.get("execute_at", 0)))
+        lines.append(f"• `{e.get('task_id')}` — **{e.get('action')}** in <#{e.get('channel_id')}> • <t:{ts}:R>" + (f" — *{e.get('text')[:60]}*" if e.get("text") else ""))
+    await message.reply(embed=discord.Embed(title=f"{EMOJI_TOOLS} Pending Schedules ({len(items)})", description="\n".join(lines), color=FRIDAY_SKIN_COLOR), mention_author=True, allowed_mentions=discord.AllowedMentions.none())
+    return True
+
+
+async def _handle_cancel_schedule(*, message, guild, plan, **_) -> bool:
+    from database import db
+    ss = plan.get("schedule") if isinstance(plan.get("schedule"), dict) else {}
+    tid = str(ss.get("task_id") or "").strip().lower()
+    scheds = db.data.get("pilot_schedules")
+    if not isinstance(scheds, list):
+        scheds = []
+    guild_pending = [e for e in scheds if str(e.get("guild_id")) == str(guild.id) and e.get("status") == "pending"]
+    if not guild_pending:
+        await message.reply(embed=discord.Embed(title=f"{EMOJI_WARN} Nothing to Cancel", description="No pending scheduled tasks found.", color=FRIDAY_SKIN_COLOR), mention_author=True)
+        return True
+    target = None
+    if not tid or tid == "latest":
+        target = guild_pending[-1]
+    else:
+        target = next((e for e in guild_pending if str(e.get("task_id", "")).lower() == tid), None)
+    if not target:
+        await message.reply(embed=discord.Embed(title=f"{EMOJI_WARN} Task Not Found", description=f"No pending task with ID `{tid}`.", color=FRIDAY_SKIN_COLOR), mention_author=True)
+        return True
+    scheds.remove(target)
+    db.data["pilot_schedules"] = scheds
+    db.save_data()
+    _log_pilot(guild.id, "Cancelled schedule", f"id={target.get('task_id')} ({target.get('action')})", level="warn", actor=message.author.display_name)
+    await message.reply(embed=discord.Embed(title=f"{EMOJI_OK} Schedule Cancelled", description=f"Removed task `{target.get('task_id')}` (`{target.get('action')}`).", color=FRIDAY_SKIN_COLOR), mention_author=True)
+    return True
+
+
+async def execute_due_pilot_schedules(bot: discord.Client) -> int:
+    """
+    Runs inside Moderation's existing 60-second loop.
+    GUARANTEES zero duplicate executions:
+      1. Protected by module-level asyncio.Lock (_SCHED_LOCK).
+      2. Claims & persists removal to disk BEFORE sending the Discord message / running the action.
+      3. Drops missed tasks older than 24 hours so old reminders never spam after long downtime.
+    """
+    if _SCHED_LOCK.locked():
+        return 0
+    async with _SCHED_LOCK:
+        from database import db
+        scheds = db.data.get("pilot_schedules") if isinstance(getattr(db, "data", None), dict) else None
+        if not isinstance(scheds, list) or not scheds:
+            return 0
+
+        now_ts = time.time()
+        due: List[Dict[str, Any]] = []
+        remaining: List[Dict[str, Any]] = []
+        changed = False
+
+        for entry in scheds:
+            if entry.get("status") != "pending":
+                changed = True
+                continue
+            exp = float(entry.get("execute_at", 0))
+            if exp > now_ts:
+                remaining.append(entry)
+                continue
+            # Due! Claim atomically BEFORE running any Discord API call
+            changed = True
+            if now_ts - exp > _SCHED_MAX_STALE_SEC:
+                _log_pilot(entry.get("guild_id"), "Dropped stale schedule", f"id={entry.get('task_id')} (>24h late)", level="warn", actor="Friday Pilot")
+                continue
+            entry_claimed = dict(entry)
+            entry_claimed["status"] = "executing"
+            entry_claimed["delay_sec"] = max(0.0, now_ts - exp)
+            due.append(entry_claimed)
+
+        if not changed:
+            return 0
+
+        # Persist removal FIRST -> even if bot crashes/restarts mid-send, it can NEVER double-fire!
+        db.data["pilot_schedules"] = remaining
+        db.save_data()
+
+        fired = 0
+        for task in due:
+            try:
+                gid_s = str(task.get("guild_id", ""))
+                cid_s = str(task.get("channel_id", ""))
+                uid_s = str(task.get("author_id", ""))
+                if not (gid_s.isdigit() and cid_s.isdigit()):
+                    continue
+                guild = bot.get_guild(int(gid_s))
+                if not guild:
+                    continue
+                ch = guild.get_channel(int(cid_s))
+                if not ch:
+                    continue
+                action = task.get("action")
+                if action == "reminder":
+                    delayed_note = "\n*(Delayed slightly after bot restart)*" if task.get("delay_sec", 0) > 150 else ""
+                    emb = discord.Embed(
+                        title=f"{EMOJI_TOOLS} Scheduled Reminder",
+                        description=f"{task.get('text')}{delayed_note}",
+                        color=FRIDAY_SKIN_COLOR,
+                        timestamp=discord.utils.utcnow(),
+                    )
+                    emb.set_footer(text=f"Task ID: {task.get('task_id')} • Friday Pilot")
+                    await ch.send(content=f"<@{uid_s}>" if uid_s.isdigit() else None, embed=emb)
+                elif action in ("unlock_channel", "lock_channel"):
+                    lock_flag = (action == "lock_channel")
+                    ow = ch.overwrites_for(guild.default_role)
+                    if isinstance(ch, discord.VoiceChannel):
+                        ow.connect = False if lock_flag else None
+                    else:
+                        ow.send_messages = False if lock_flag else None
+                    await ch.set_permissions(guild.default_role, overwrite=ow, reason=f"Friday Pilot scheduled {action} (id={task.get('task_id')})")
+                    emb = discord.Embed(
+                        title=f"{EMOJI_OK} Channel {'Locked' if lock_flag else 'Unlocked'} (Scheduled)",
+                        description=f"{ch.mention} has been automatically **{'locked' if lock_flag else 'unlocked'}**.",
+                        color=FRIDAY_SKIN_COLOR,
+                    )
+                    await ch.send(embed=emb)
+                fired += 1
+                _log_pilot(gid_s, f"Fired schedule: {action}", f"id={task.get('task_id')} in #{ch.name}", level="ok", actor="Friday Pilot")
+            except Exception as exc:
+                print(f"⚠️ [PilotScheduler Execute] {exc}")
+                _log_pilot(task.get("guild_id"), "Schedule error", f"id={task.get('task_id')}: {exc}", level="error", actor="Friday Pilot")
+        return fired
