@@ -203,12 +203,18 @@ def build_agent_beta_guide_embed(authorized: bool, lang: str = "en") -> discord.
             "• `undo that` *(reverts your last Friday Pilot action, 10m window)*\n"
             "• `take a backup snapshot` / `who has administrator?`\n"
             "• `whitelist @OwO for gif` *(or say 'universal' for full immunity)*\n\n"
-            "**Bulk, Embeds, Schedules & Community**\n"
+            "**Bulk, Embeds, Events & Schedules**\n"
             "• `give everyone in @OldVIP the @NewVIP role` / `remove @Testing from everyone`\n"
-            "• `send a clean rules embed in #rules` *(live preview first!)*\n"
+            "• `send a clean rules embed in #rules` *(live preview + Edit button!)*\n"
+            "• `start event mode for Movie Night` / `end event mode`\n"
             "• `remind me in 2h to end the event` / `unlock #general in 30m` *(restart-safe!)*\n"
             "• `start a giveaway for 5000 coins 2h in #giveaways 1 winner`\n"
-            "• `draft an announcement about game night at 9pm` *(1-click Copy button)*"
+            "• `draft an announcement about game night at 9pm` *(1-click Copy button)*\n\n"
+            "**Analytics, Macros, Backups & Slots**\n"
+            "• `how active was the server today?` / `top channels and commands`\n"
+            "• `compare server with latest backup` / `list my backups`\n"
+            "• `show my role ladder` / `how many emoji and sticker slots are left?`\n"
+            "• `save macro scrims: ...` / `run macro scrims` / `list macros`"
         ),
         color=FRIDAY_SKIN_COLOR,
         timestamp=discord.utils.utcnow(),
@@ -426,13 +432,13 @@ MULTILINGUAL_COLOR_MAP = {
 
 # Fast zero-LLM pre-filter (only runs for Server Owner / Bot Owner!)
 _ACTION_NOUN_RE = re.compile(
-    r"(?:\b(?:role|roles|rol|pad|channel|channels|channal|channals|vc|voice|category|categories|blueprint|corner|section|setup|giveaway|gw|announcement|announcements|announcment|annoucement|elan|ghoshna|backup|snapshot|whitelist|wl|admin|admins|administrator|security|antinuke|anti-nuke|health|undo|revert|rollback|slowmode|lock|unlock|hide|unhide|clone|embed|card|notice|remind|reminder|reminders|schedule|schedules|scheduled|task|tasks|everyone|access|see|view)\b|"
-    r"रोल|पद|चॅनल|चैनल|कॅटेगरी|कैटेगरी|गिवअवे|घोषणा|अनाउंसमेंट|बॅकअप|बैकअप|व्हाइटलिस्ट|व्हाईटलिस्ट|एडमिन|सुरक्षा|वापस|रिमाइंड|याद|आठवण|एम्बेड)",
+    r"(?:\b(?:role|roles|rol|pad|channel|channels|channal|channals|vc|voice|category|categories|blueprint|corner|section|setup|giveaway|gw|announcement|announcements|announcment|annoucement|elan|ghoshna|backup|backups|snapshot|snapshots|whitelist|wl|admin|admins|administrator|security|antinuke|anti-nuke|health|undo|revert|rollback|slowmode|lock|unlock|hide|unhide|clone|embed|card|notice|remind|reminder|reminders|schedule|schedules|scheduled|task|tasks|everyone|access|see|view|event|analytics|activity|active|stats|stat|emoji|emojis|sticker|stickers|slots?|macro|macros|ladder|hierarchy|diff|compare)\b|"
+    r"रोल|पद|चॅनल|चैनल|कॅटेगरी|कैटेगरी|गिवअवे|घोषणा|अनाउंसमेंट|बॅकअप|बैकअप|व्हाइटलिस्ट|व्हाईटलिस्ट|एडमिन|सुरक्षा|वापस|रिमाइंड|याद|आठवण|एम्बेड|इवेंट|इमोजी|स्टीकर|मॅक्रो|मैक्रो)",
     re.IGNORECASE,
 )
 _ACTION_VERB_RE = re.compile(
-    r"(?:\b(?:create|make|new|add|build|setup|spawn|edit|change|update|modify|rename|move|set|color|colour|toggle|delete|remove|del|drop|give|assign|take|strip|copy|post|send|publish|start|launch|host|draft|write|compose|prepare|snapshot|save|capture|list|show|who|check|scan|audit|simulate|report|whitelist|unwhitelist|wl|allow|deny|exempt|lock|unlock|hide|unhide|clone|undo|revert|rollback|temp|temporary|remind|schedule|cancel|banao|bana|banado|banaye|banv|banva|banav|banava|tayar|taiyar|chahiye|chaiye|kardo|krdo|karna|karo|likh|likho|likhde|hatado|hata|hatao|nikalo|badlo|badal|dikhao|dakhva|kaun|kon|de|dedo|dya|kadha|kadh|ban|thoda|liye|saathi|yaad|bhej|bhejo|sabko)\b|"
-    r"बनाओ|बनादो|बनाना|बनाये|बनवा|बनव|तयार|तैयार|नया|नवीन|चाहिए|हवा|पाहिजे|डिलीट|हटाओ|हटादो|काढ|बदल|बदलो|लिख|लिखो|लीहा|लिहा|दिखाओ|दाखवा|कौन|कोण|द्या|दे|दो|ले|काढा|कर|करा|जांच|तपासा|वापस|भेजो|पाठवा|दिलाओ)",
+    r"(?:\b(?:create|make|new|add|build|setup|spawn|edit|change|update|modify|rename|move|set|color|colour|toggle|delete|remove|del|drop|give|assign|take|strip|copy|post|send|publish|start|end|stop|launch|host|draft|write|compose|prepare|snapshot|save|run|capture|list|show|who|how|check|scan|audit|simulate|report|compare|diff|find|search|whitelist|unwhitelist|wl|allow|deny|exempt|lock|unlock|hide|unhide|clone|undo|revert|rollback|temp|temporary|remind|schedule|cancel|banao|bana|banado|banaye|banv|banva|banav|banava|tayar|taiyar|chahiye|chaiye|kardo|krdo|karna|karo|likh|likho|likhde|hatado|hata|hatao|nikalo|badlo|badal|dikhao|dakhva|kaun|kon|de|dedo|dya|kadha|kadh|ban|thoda|liye|saathi|yaad|bhej|bhejo|sabko|kitne|kitna|batao|bata)\b|"
+    r"बनाओ|बनादो|बनाना|बनाये|बनवा|बनव|तयार|तैयार|नया|नवीन|चाहिए|हवा|पाहिजे|डिलीट|हटाओ|हटादो|काढ|बदल|बदलो|लिख|लिखो|लीहा|लिहा|दिखाओ|दाखवा|कौन|कोण|द्या|दे|दो|ले|काढा|कर|करा|जांच|तपासा|वापस|भेजो|पाठवा|दिलाओ|कितने|बताओ)",
     re.IGNORECASE,
 )
 
@@ -679,6 +685,12 @@ RULES:
   - "send_embed": post a clean styled embed card to a channel (title, description, color, footer, channel_id/name) — preview first!
   - "schedule_task": action="reminder"|"unlock_channel"|"lock_channel" with duration (e.g. "30m", "2h") and text/channel
   - "list_schedules" | "cancel_schedule": view or cancel pending scheduled tasks (task_id or "latest")
+  - "event_mode": action="start"|"end"|"status" (name, slowmode_channel_name/id, slowmode_seconds, lock_channel_names, vc_name, vc_limit, role_name, assign_member_ids)
+  - "analytics_qa": read-only live server stats today (messages, commands, joins, leaves, top channels/commands, VC peak)
+  - "emoji_audit": mode="slots"|"search"|"delete" (query, emoji_name)
+  - "macro_action": mode="save"|"run"|"list"|"delete" (name, command)
+  - "backup_diff": mode="list"|"diff" (list backups or compare live server vs latest snapshot)
+  - "role_ladder": read-only top-to-bottom role hierarchy ladder showing Friday's position
   - "multi_step": combine 2..5 steps in ONE message (e.g. create a role + assign @member + lock/allow channel for that new role!)
     Format: {"intent":"multi_step","language":"en","reply":"","steps":[<normal step dicts>]}
     In a follow-up step, set `"use_created_role": true` inside `channel_perms` (or `role_name` matching the newly created role) to target the role created in an earlier step.
@@ -720,7 +732,11 @@ MINIMAL JSON FORMATS (include only the matching object):
 - send_embed: {"intent":"send_embed","language":"en","reply":"","embed":{"title":null,"description":null,"color":null,"footer":null,"channel_id":null,"channel_name":null}}
 - schedule_task: {"intent":"schedule_task","language":"en","reply":"","schedule":{"action":"reminder","duration":null,"text":null,"channel_id":null,"channel_name":null}}
 - list_schedules / cancel_schedule: {"intent":"...","language":"en","reply":"","schedule":{"task_id":null}}
-- security_check / undo_last_action / clarify / unsupported / chat: {"intent":"...","language":"en","reply":"..."}
+- event_mode: {"intent":"event_mode","language":"en","reply":"","event":{"action":"start","name":null,"slowmode_channel_name":null,"slowmode_seconds":10,"lock_channel_names":[],"vc_name":null,"vc_limit":0,"role_name":null}}
+- emoji_audit: {"intent":"emoji_audit","language":"en","reply":"","emoji":{"mode":"slots","query":null,"emoji_name":null}}
+- macro_action: {"intent":"macro_action","language":"en","reply":"","macro":{"mode":"save","name":null,"command":null}}
+- backup_diff: {"intent":"backup_diff","language":"en","reply":"","backup":{"mode":"diff"}}
+- analytics_qa / role_ladder / security_check / undo_last_action / clarify / unsupported / chat: {"intent":"...","language":"en","reply":"..."}
 
 PERMS: administrator, view_audit_log, manage_guild, manage_roles, manage_channels, kick_members, ban_members, create_instant_invite, change_nickname, manage_nicknames, manage_expressions, manage_webhooks, view_channel, send_messages, send_tts_messages, manage_messages, embed_links, attach_files, read_message_history, mention_everyone, use_external_emojis, connect, speak, mute_members, deafen_members, move_members, stream, add_reactions, use_external_stickers, manage_threads, moderate_members, use_application_commands, send_polls.
 WHITELIST: anti_gif, anti_link, antispam, ban, bot_add, channel_create, channel_delete, channel_rename, dangerous_perms, dangerous_role_add, emoji_delete, emoji_rename, invite_delete, invite_link, kick, mention, message_bulk_delete, prune, role_create, role_delete, role_rename, server_icon, server_rename, vanity_change, webhook_create.
@@ -1126,12 +1142,15 @@ class AgentBetaActionView(discord.ui.View):
         confirm_emoji: str = EMOJI_OK,
         cancel_text_key: str = "cancelled",
         title_cancelled: str = f"{EMOJI_CROSS} Friday Pilot — Cancelled",
+        on_edit: Optional[Callable[[discord.Interaction], Awaitable[None]]] = None,
+        edit_label: str = "Edit",
     ):
         super().__init__(timeout=180.0)
         self.guild = guild
         self.author_id = author_id
         self.lang = lang
         self._on_confirm_cb = on_confirm
+        self._on_edit_cb = on_edit
         self.cancel_text_key = cancel_text_key
         self.title_cancelled = title_cancelled
         self.resolved = False
@@ -1145,6 +1164,15 @@ class AgentBetaActionView(discord.ui.View):
         c_btn.callback = self._handle_confirm
         self.add_item(c_btn)
 
+        if on_edit is not None:
+            e_btn = discord.ui.Button(
+                label=edit_label,
+                style=discord.ButtonStyle.secondary,
+                emoji="✏️",
+            )
+            e_btn.callback = self._handle_edit
+            self.add_item(e_btn)
+
         x_btn = discord.ui.Button(
             label=_localize(lang, "cancel_btn"),
             style=discord.ButtonStyle.secondary,
@@ -1152,6 +1180,10 @@ class AgentBetaActionView(discord.ui.View):
         )
         x_btn.callback = self._handle_cancel
         self.add_item(x_btn)
+
+    async def _handle_edit(self, interaction: discord.Interaction):
+        if self._on_edit_cb is not None:
+            await self._on_edit_cb(interaction)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if not is_agent_beta_authorized(interaction.user, interaction.guild):
@@ -1418,6 +1450,7 @@ async def handle_agent_beta_message(
     clean_text: str,
     bot: discord.Client,
     llm_call: Callable[..., Awaitable[str]],
+    _from_macro: bool = False,
 ) -> bool:
     """
     Attempts to handle an owner message via Friday Pilot.
@@ -1538,7 +1571,15 @@ async def handle_agent_beta_message(
         "schedule_task": _handle_schedule_task,
         "list_schedules": _handle_list_schedules,
         "cancel_schedule": _handle_cancel_schedule,
+        "event_mode": _handle_event_mode,
+        "analytics_qa": _handle_analytics_qa,
+        "emoji_audit": _handle_emoji_audit,
+        "macro_action": _handle_macro_action,
+        "backup_diff": _handle_backup_diff,
+        "role_ladder": _handle_role_ladder,
     }
+    if _from_macro and intent == "macro_action":
+        return False
     handler = handlers.get(intent)
     if not handler:
         return False
@@ -1554,6 +1595,7 @@ async def handle_agent_beta_message(
         lang=lang,
         clean_text=clean_text,
         reply_msg=reply_msg,
+        llm_call=llm_call,
         _build_role_positions_map=_build_role_positions_map,
         _compute_role_target_position=_compute_role_target_position,
     )
@@ -2005,26 +2047,42 @@ async def _handle_create_channel(*, message, guild, bot, bot_member, plan, lang,
         )
     aesthetic_tag = "`ON (blended)`" if want_aesthetic else "`OFF (simple text)`"
 
+    ch_state = {"name": raw_name, "topic": topic}
+
+    async def _on_edit_ch(interaction: discord.Interaction):
+        class _ChEditModal(discord.ui.Modal, title="Edit Channel Details"):
+            n_in = discord.ui.TextInput(label="Channel Name", default=ch_state["name"][:100], required=True, max_length=100)
+            t_in = discord.ui.TextInput(label="Topic (text channels only)", default=(ch_state["topic"] or "")[:200], required=False, max_length=500)
+            async def on_submit(self, minter: discord.Interaction):
+                ch_state["name"] = str(self.n_in.value or "").strip()[:100] or ch_state["name"]
+                ch_state["topic"] = str(self.t_in.value or "").strip()[:1024] or None
+                lines[0] = f"**Name:** `{ch_state['name']}`"
+                emb.description = "\n".join(lines)
+                await minter.response.edit_message(embed=emb, view=view)
+        await interaction.response.send_modal(_ChEditModal())
+
     async def _do_create_ch(interaction: discord.Interaction) -> discord.Embed:
         g = interaction.guild
+        cur_name = ch_state["name"]
+        cur_topic = ch_state["topic"]
         reason = f"Friday Pilot created by {interaction.user} ({interaction.user.id})"
         if ch_type == "category":
-            ch = await g.create_category(name=raw_name, overwrites=overwrites or discord.utils.MISSING, reason=reason)
+            ch = await g.create_category(name=cur_name, overwrites=overwrites or discord.utils.MISSING, reason=reason)
         elif ch_type == "voice":
-            kw: Dict[str, Any] = {"name": raw_name, "category": category, "reason": reason}
+            kw: Dict[str, Any] = {"name": cur_name, "category": category, "reason": reason}
             if overwrites:
                 kw["overwrites"] = overwrites
             if user_limit is not None:
                 kw["user_limit"] = user_limit
             ch = await g.create_voice_channel(**kw)
         else:
-            kw = {"name": raw_name, "category": category, "nsfw": nsfw, "reason": reason}
+            kw = {"name": cur_name, "category": category, "nsfw": nsfw, "reason": reason}
             if overwrites:
                 kw["overwrites"] = overwrites
             if slowmode is not None:
                 kw["slowmode_delay"] = slowmode
-            if topic:
-                kw["topic"] = topic
+            if cur_topic:
+                kw["topic"] = cur_topic
             ch = await g.create_text_channel(**kw)
         _push_undo(guild.id, message.author.id, {"type": "delete_created_channels", "channel_ids": [ch.id], "label": f"Delete newly created `{ch.name}`"})
         return discord.Embed(
@@ -2057,7 +2115,7 @@ async def _handle_create_channel(*, message, guild, bot, bot_member, plan, lang,
         color=FRIDAY_SKIN_COLOR,
         timestamp=discord.utils.utcnow(),
     )
-    view = AgentBetaActionView(guild=guild, author_id=message.author.id, lang=lang, on_confirm=_do_create_ch)
+    view = AgentBetaActionView(guild=guild, author_id=message.author.id, lang=lang, on_confirm=_do_create_ch, on_edit=_on_edit_ch, edit_label="Edit Name")
     view.message = await message.reply(embed=emb, view=view, mention_author=True, allowed_mentions=discord.AllowedMentions.none())
     return True
 
@@ -3442,6 +3500,22 @@ async def _handle_send_embed(*, message, guild, plan, lang, clean_text, **_) -> 
     if footer:
         out_emb.set_footer(text=footer)
 
+    async def _on_edit_embed(interaction: discord.Interaction):
+        class _EmbedEditModal(discord.ui.Modal, title="Edit Embed Card"):
+            t_in = discord.ui.TextInput(label="Title", default=title[:256], required=False, max_length=256)
+            d_in = discord.ui.TextInput(label="Description", default=desc[:1000], style=discord.TextStyle.paragraph, required=False, max_length=2000)
+            f_in = discord.ui.TextInput(label="Footer", default=footer[:200], required=False, max_length=200)
+            async def on_submit(self, minter: discord.Interaction):
+                out_emb.title = str(self.t_in.value or "").strip() or None
+                out_emb.description = str(self.d_in.value or "").strip() or None
+                ft = str(self.f_in.value or "").strip()
+                if ft:
+                    out_emb.set_footer(text=ft)
+                else:
+                    out_emb.set_footer(text=None)
+                await minter.response.edit_message(embed=out_emb, view=view)
+        await interaction.response.send_modal(_EmbedEditModal())
+
     async def _do_send(interaction: discord.Interaction) -> discord.Embed:
         ch = interaction.guild.get_channel(target_ch.id)
         if not ch:
@@ -3450,7 +3524,7 @@ async def _handle_send_embed(*, message, guild, plan, lang, clean_text, **_) -> 
         _log_pilot(interaction.guild.id, "Sent embed card", f"Posted to #{ch.name}", level="ok", actor=interaction.user.display_name)
         return discord.Embed(title=f"{EMOJI_OK} Embed Sent", description=f"Posted your card to {ch.mention}!", color=FRIDAY_SKIN_COLOR, timestamp=discord.utils.utcnow())
 
-    view = AgentBetaActionView(guild=guild, author_id=message.author.id, lang=lang, on_confirm=_do_send, confirm_label=f"Send to #{target_ch.name}"[:80])
+    view = AgentBetaActionView(guild=guild, author_id=message.author.id, lang=lang, on_confirm=_do_send, confirm_label=f"Send to #{target_ch.name}"[:80], on_edit=_on_edit_embed, edit_label="Edit Card")
     view.message = await message.reply(
         content=f"**Preview** (will post to {target_ch.mention} — click below to send):",
         embed=out_emb,
@@ -3671,3 +3745,358 @@ async def execute_due_pilot_schedules(bot: discord.Client) -> int:
                 print(f"⚠️ [PilotScheduler Execute] {exc}")
                 _log_pilot(task.get("guild_id"), "Schedule error", f"id={task.get('task_id')}: {exc}", level="error", actor="Friday Pilot")
         return fired
+
+
+# ── 23. EVENT MODE (Start / End / Status — simple, reversible, optional VC & slowmode) ──
+async def _handle_event_mode(*, message, guild, bot_member, plan, lang, clean_text, **_) -> bool:
+    from database import db
+    ev = plan.get("event") if isinstance(plan.get("event"), dict) else {}
+    action = str(ev.get("action") or "start").strip().lower()
+    gid_s = str(guild.id)
+    events_map = db.data.setdefault("pilot_events", {})
+    active = events_map.get(gid_s)
+
+    if action == "status":
+        if not active:
+            await message.reply(embed=discord.Embed(title=f"{EMOJI_TOOLS} Event Mode", description="No active event right now.", color=FRIDAY_SKIN_COLOR), mention_author=True)
+            return True
+        lines = [f"**Event:** {active.get('name', 'Active Event')}"]
+        if active.get("vc_id"):
+            lines.append(f"**Event VC:** <#{active['vc_id']}>")
+        if active.get("slowmode_channels"):
+            lines.append("**Slowmode Changed:** " + ", ".join(f"<#{cid}>" for cid in active["slowmode_channels"]))
+        if active.get("locked_channels"):
+            lines.append("**Locked Channels:** " + ", ".join(f"<#{cid}>" for cid in active["locked_channels"]))
+        await message.reply(embed=discord.Embed(title=f"{EMOJI_TOOLS} Active Event Status", description="\n".join(lines), color=FRIDAY_SKIN_COLOR), mention_author=True)
+        return True
+
+    if action == "end":
+        if not active:
+            await message.reply(embed=discord.Embed(title=f"{EMOJI_WARN} No Active Event", description="There's no active Event Mode to end.", color=FRIDAY_SKIN_COLOR), mention_author=True)
+            return True
+
+        async def _do_end_event(interaction: discord.Interaction) -> discord.Embed:
+            g = interaction.guild
+            reason = f"Friday Pilot Event Mode ended by {interaction.user}"
+            done = []
+            for cid_s, prev_sm in (active.get("slowmode_channels") or {}).items():
+                ch = g.get_channel(int(cid_s)) if str(cid_s).isdigit() else None
+                if ch and isinstance(ch, discord.TextChannel):
+                    try:
+                        await ch.edit(slowmode_delay=int(prev_sm), reason=reason)
+                        done.append(f"Restored slowmode on {ch.mention} (`{prev_sm}s`)")
+                    except Exception:
+                        pass
+            for cid_s, prev_send in (active.get("locked_channels") or {}).items():
+                ch = g.get_channel(int(cid_s)) if str(cid_s).isdigit() else None
+                if ch:
+                    try:
+                        ow = ch.overwrites_for(g.default_role)
+                        ow.send_messages = prev_send
+                        await ch.set_permissions(g.default_role, overwrite=ow, reason=reason)
+                        done.append(f"Unlocked {ch.mention}")
+                    except Exception:
+                        pass
+            if active.get("vc_id"):
+                vc = g.get_channel(int(active["vc_id"]))
+                if vc:
+                    try:
+                        await vc.delete(reason=reason)
+                        done.append(f"Deleted event VC `{vc.name}`")
+                    except Exception:
+                        pass
+            events_map.pop(gid_s, None)
+            db.save_data()
+            _log_pilot(g.id, "Ended Event Mode", active.get("name", "Event"), level="ok", actor=interaction.user.display_name)
+            return discord.Embed(title=f"{EMOJI_OK} Event Mode Ended", description="\n".join(done) or "All event settings cleaned up!", color=FRIDAY_SKIN_COLOR, timestamp=discord.utils.utcnow())
+
+        emb = discord.Embed(
+            title=f"{EMOJI_TOOLS} Confirm End Event Mode",
+            description=f"End **{active.get('name', 'Event')}** and restore all saved slowmodes, channel locks, and remove the event VC?",
+            color=FRIDAY_SKIN_COLOR,
+        )
+        view = AgentBetaActionView(guild=guild, author_id=message.author.id, lang=lang, on_confirm=_do_end_event, confirm_label="End Event & Restore")
+        view.message = await message.reply(embed=emb, view=view, mention_author=True)
+        return True
+
+    # Start Event Mode
+    ev_name = str(ev.get("name") or "Community Event").strip()[:80]
+    sm_secs = max(0, min(21600, int(ev.get("slowmode_seconds") or 10)))
+    sm_ch = None
+    if ev.get("slowmode_channel_name"):
+        cand, _ = _find_any_channel(guild, None, ev.get("slowmode_channel_name"))
+        if isinstance(cand, discord.TextChannel):
+            sm_ch = cand
+    lock_chs: List[discord.TextChannel] = []
+    for ln in (ev.get("lock_channel_names") or [])[:5]:
+        cand, _ = _find_any_channel(guild, None, ln)
+        if isinstance(cand, discord.TextChannel) and cand not in lock_chs:
+            lock_chs.append(cand)
+    vc_name = str(ev.get("vc_name") or f"{ev_name} VC").strip()[:95]
+    vc_limit = max(0, min(99, int(ev.get("vc_limit") or 0)))
+
+    async def _do_start_event(interaction: discord.Interaction) -> discord.Embed:
+        g = interaction.guild
+        reason = f"Friday Pilot Event Mode ({ev_name}) by {interaction.user}"
+        saved: Dict[str, Any] = {"name": ev_name, "slowmode_channels": {}, "locked_channels": {}, "vc_id": None}
+        lines = [f"**Event:** {ev_name}"]
+        if sm_ch:
+            live_sm = g.get_channel(sm_ch.id)
+            if live_sm and isinstance(live_sm, discord.TextChannel):
+                saved["slowmode_channels"][str(live_sm.id)] = int(live_sm.slowmode_delay)
+                await live_sm.edit(slowmode_delay=sm_secs, reason=reason)
+                lines.append(f"• Slowmode `{sm_secs}s` on {live_sm.mention}")
+        for lch in lock_chs:
+            live_l = g.get_channel(lch.id)
+            if live_l:
+                ow = live_l.overwrites_for(g.default_role)
+                saved["locked_channels"][str(live_l.id)] = ow.send_messages
+                ow.send_messages = False
+                await live_l.set_permissions(g.default_role, overwrite=ow, reason=reason)
+                lines.append(f"• Locked {live_l.mention}")
+        if bot_member.guild_permissions.manage_channels:
+            vc = await g.create_voice_channel(name=vc_name, user_limit=vc_limit, reason=reason)
+            saved["vc_id"] = str(vc.id)
+            lines.append(f"• Created VC {vc.mention}" + (f" *(limit {vc_limit})*" if vc_limit else ""))
+        events_map[gid_s] = saved
+        db.save_data()
+        _log_pilot(g.id, "Started Event Mode", ev_name, level="ok", actor=interaction.user.display_name)
+        lines.append("\n*Say `end event mode` anytime to restore everything automatically.*")
+        return discord.Embed(title=f"{EMOJI_OK} Event Mode Active", description="\n".join(lines), color=FRIDAY_SKIN_COLOR, timestamp=discord.utils.utcnow())
+
+    preview = [f"**Event:** `{ev_name}`", f"• Create Voice Room: `{vc_name}`" + (f" *(limit {vc_limit})*" if vc_limit else "")]
+    if sm_ch:
+        preview.append(f"• Slowmode on {sm_ch.mention}: `{sm_secs}s`")
+    if lock_chs:
+        preview.append("• Lock channels: " + ", ".join(c.mention for c in lock_chs))
+    preview.append("\n*All changes are saved so `end event mode` reverses them cleanly.*")
+    emb = discord.Embed(title=f"{EMOJI_TOOLS} Confirm Start Event Mode", description="\n".join(preview), color=FRIDAY_SKIN_COLOR)
+    view = AgentBetaActionView(guild=guild, author_id=message.author.id, lang=lang, on_confirm=_do_start_event, confirm_label="Start Event Mode")
+    view.message = await message.reply(embed=emb, view=view, mention_author=True, allowed_mentions=discord.AllowedMentions.none())
+    return True
+
+
+# ── 24. LIVE ANALYTICS Q&A (straight from live_monitor RAM buffer) ──
+async def _handle_analytics_qa(*, message, guild, **_) -> bool:
+    try:
+        import live_monitor
+        snap = live_monitor.get_snapshot(str(guild.id))
+    except Exception as e:
+        await message.reply(embed=discord.Embed(title=f"{EMOJI_WARN} Analytics Unavailable", description=f"Could not read live stats: `{e}`", color=FRIDAY_SKIN_COLOR), mention_author=True)
+        return True
+
+    an = snap.get("analytics") or {}
+    totals = an.get("totals") or {}
+    top_ch = an.get("top_channels") or []
+    top_cmd = an.get("top_commands") or []
+
+    def _fmt_top(items):
+        if not items:
+            return "`None yet today`"
+        if isinstance(items, dict) and "labels" in items and "values" in items:
+            pairs = list(zip(items.get("labels") or [], items.get("values") or []))
+            return ", ".join(f"`{k}` ({v})" for k, v in pairs[:5]) or "`None yet today`"
+        if isinstance(items, dict):
+            items = sorted(items.items(), key=lambda kv: kv[1] if isinstance(kv[1], (int, float)) else 0, reverse=True)
+        rows = []
+        for it in list(items)[:5]:
+            if isinstance(it, dict):
+                rows.append(f"`{it.get('name', '?')}` ({it.get('count', 0)})")
+            elif isinstance(it, (list, tuple)) and len(it) == 2:
+                rows.append(f"`{it[0]}` ({it[1]})")
+        return ", ".join(rows) or "`None yet today`"
+
+    desc = (
+        f"**Messages Today:** `{totals.get('messages', 0)}` • **Commands:** `{totals.get('commands', 0)}`\n"
+        f"**Joins (Humans / Bots):** `{totals.get('human_joins', 0)}` / `{totals.get('bot_joins', 0)}` • **Leaves:** `{totals.get('leaves', 0)}`\n"
+        f"**Security Actions:** `{totals.get('security', 0)}` • **Errors:** `{totals.get('errors', 0)}`\n\n"
+        f"**Top Channels:** {_fmt_top(top_ch)}\n"
+        f"**Top Commands:** {_fmt_top(top_cmd)}"
+    )
+    emb = discord.Embed(title=f"{EMOJI_SHIELD} Live Server Analytics (Today)", description=desc, color=FRIDAY_SKIN_COLOR, timestamp=discord.utils.utcnow())
+    emb.set_footer(text="Read-only live RAM stats (auto-resets midnight IST) • Friday Pilot")
+    await message.reply(embed=emb, mention_author=True, allowed_mentions=discord.AllowedMentions.none())
+    return True
+
+
+# ── 25. EMOJI & STICKER INSPECTOR (slots, search, optional delete) ──
+async def _handle_emoji_audit(*, message, guild, bot_member, plan, lang, clean_text, **_) -> bool:
+    es = plan.get("emoji") if isinstance(plan.get("emoji"), dict) else {}
+    mode = str(es.get("mode") or "slots").strip().lower()
+
+    if mode == "delete" and es.get("emoji_name"):
+        if not bot_member.guild_permissions.manage_expressions:
+            await message.reply(embed=discord.Embed(title=f"{EMOJI_CROSS} Missing Permission", description="Friday lacks **Manage Expressions** permission.", color=discord.Color.red()), mention_author=True)
+            return True
+        q = str(es["emoji_name"]).strip().strip(":").lower()
+        target_e = next((e for e in guild.emojis if e.name.lower() == q or str(e.id) == q), None)
+        if not target_e:
+            return await _reply_clarify(message, "Emoji Not Found", f"Couldn't find server emoji `:{q}:`.", guild.id, message.author.id, clean_text, "emoji_audit")
+
+        async def _do_del_e(interaction: discord.Interaction) -> discord.Embed:
+            await target_e.delete(reason=f"Friday Pilot emoji delete by {interaction.user}")
+            _log_pilot(guild.id, "Deleted server emoji", f":{target_e.name}:", level="warn", actor=interaction.user.display_name)
+            return discord.Embed(title=f"{EMOJI_OK} Emoji Deleted", description=f"Deleted `:{target_e.name}:` (`{target_e.id}`).", color=FRIDAY_SKIN_COLOR)
+
+        emb = discord.Embed(title=f"{EMOJI_TRASH} Confirm Delete Emoji", description=f"Permanently delete {target_e} (`:{target_e.name}:`) from this server?", color=FRIDAY_SKIN_COLOR)
+        view = AgentBetaActionView(guild=guild, author_id=message.author.id, lang=lang, on_confirm=_do_del_e, confirm_label="Delete Emoji", confirm_style=discord.ButtonStyle.danger, confirm_emoji=EMOJI_TRASH)
+        view.message = await message.reply(embed=emb, view=view, mention_author=True)
+        return True
+
+    static_e = [e for e in guild.emojis if not e.animated]
+    anim_e = [e for e in guild.emojis if e.animated]
+    e_lim = int(getattr(guild, "emoji_limit", 50))
+    s_lim = int(getattr(guild, "sticker_limit", 5))
+    stickers = list(getattr(guild, "stickers", []))
+
+    lines = [
+        f"**Static Emojis:** `{len(static_e)} / {e_lim}` *(`{max(0, e_lim - len(static_e))}` free)*",
+        f"**Animated Emojis:** `{len(anim_e)} / {e_lim}` *(`{max(0, e_lim - len(anim_e))}` free)*",
+        f"**Stickers:** `{len(stickers)} / {s_lim}` *(`{max(0, s_lim - len(stickers))}` free)*",
+    ]
+    q = str(es.get("query") or "").strip().lower()
+    if mode == "search" and q:
+        hits = [e for e in guild.emojis if q in e.name.lower()][:20]
+        if hits:
+            lines.append(f"\n**Matches for `{q}` ({len(hits)}):** " + " ".join(str(e) for e in hits))
+        else:
+            lines.append(f"\n*No emojis matched `{q}`.*")
+
+    emb = discord.Embed(title=f"{EMOJI_TOOLS} Emoji & Sticker Slots — {guild.name}", description="\n".join(lines), color=FRIDAY_SKIN_COLOR, timestamp=discord.utils.utcnow())
+    await message.reply(embed=emb, mention_author=True, allowed_mentions=discord.AllowedMentions.none())
+    return True
+
+
+# ── 26. SAVED CUSTOM MACROS (<=15/guild, <3 KB JSON) ──
+_MACRO_MAX_PER_GUILD = 15
+
+
+async def _handle_macro_action(*, message, guild, bot, llm_call=None, plan, clean_text, **_) -> bool:
+    from database import db
+    ms = plan.get("macro") if isinstance(plan.get("macro"), dict) else {}
+    mode = str(ms.get("mode") or "list").strip().lower()
+    gid_s = str(guild.id)
+    macros = db.data.setdefault("pilot_macros", {}).setdefault(gid_s, {})
+
+    if mode == "list":
+        if not macros:
+            await message.reply(embed=discord.Embed(title=f"{EMOJI_TOOLS} Saved Macros", description="No macros saved yet. Try: `save macro scrims: build a Scrims category with chat and 2 voice rooms`.", color=FRIDAY_SKIN_COLOR), mention_author=True)
+            return True
+        lines = [f"• **`{k}`** — *{v[:90]}*" for k, v in list(macros.items())[:15]]
+        await message.reply(embed=discord.Embed(title=f"{EMOJI_TOOLS} Saved Macros ({len(macros)}/{_MACRO_MAX_PER_GUILD})", description="\n".join(lines), color=FRIDAY_SKIN_COLOR), mention_author=True)
+        return True
+
+    mname = re.sub(r"[^a-z0-9_\-]", "", str(ms.get("name") or "").strip().lower())[:24]
+    if mode == "save":
+        cmd = str(ms.get("command") or "").strip()[:300]
+        if not mname or not cmd:
+            return await _reply_clarify(message, "Macro Details Needed", "Use: `save macro <name>: <command>` (e.g. `save macro scrims: build Scrims category with chat and vc`).", guild.id, message.author.id, clean_text, "macro_action")
+        if mname not in macros and len(macros) >= _MACRO_MAX_PER_GUILD:
+            await message.reply(embed=discord.Embed(title=f"{EMOJI_WARN} Macro Limit Reached", description=f"Max `{_MACRO_MAX_PER_GUILD}` macros per server. Delete one first.", color=FRIDAY_SKIN_COLOR), mention_author=True)
+            return True
+        macros[mname] = cmd
+        db.save_data()
+        _log_pilot(guild.id, "Saved macro", f"{mname}: {cmd[:80]}", level="ok", actor=message.author.display_name)
+        await message.reply(embed=discord.Embed(title=f"{EMOJI_OK} Macro Saved", description=f"**Name:** `{mname}`\n**Command:** `{cmd}`\n\n*Run it anytime by saying `run macro {mname}`.*", color=FRIDAY_SKIN_COLOR), mention_author=True)
+        return True
+
+    if mode == "delete":
+        if not mname or mname not in macros:
+            await message.reply(embed=discord.Embed(title=f"{EMOJI_WARN} Macro Not Found", description=f"No macro named `{mname}`.", color=FRIDAY_SKIN_COLOR), mention_author=True)
+            return True
+        macros.pop(mname, None)
+        db.save_data()
+        await message.reply(embed=discord.Embed(title=f"{EMOJI_OK} Macro Deleted", description=f"Removed macro `{mname}`.", color=FRIDAY_SKIN_COLOR), mention_author=True)
+        return True
+
+    if mode == "run":
+        if not mname or mname not in macros:
+            await message.reply(embed=discord.Embed(title=f"{EMOJI_WARN} Macro Not Found", description=f"No macro named `{mname}`. Say `list macros` to view saved ones.", color=FRIDAY_SKIN_COLOR), mention_author=True)
+            return True
+        saved_cmd = macros[mname]
+        _log_pilot(guild.id, "Ran macro", f"{mname}", level="info", actor=message.author.display_name)
+        if llm_call is None:
+            await message.reply(embed=discord.Embed(title=f"{EMOJI_TOOLS} Macro `{mname}`", description=f"Command: `{saved_cmd}`", color=FRIDAY_SKIN_COLOR), mention_author=True)
+            return True
+        return await handle_agent_beta_message(message=message, clean_text=saved_cmd, bot=bot, llm_call=llm_call, _from_macro=True)
+
+    return False
+
+
+# ── 27. BACKUP BROWSER & DIFF PREVIEW (read-only) ──
+async def _handle_backup_diff(*, message, guild, plan, **_) -> bool:
+    from database import db
+    bk = plan.get("backup") if isinstance(plan.get("backup"), dict) else {}
+    mode = str(bk.get("mode") or "diff").lower()
+    gid_s = str(guild.id)
+    bk_map = getattr(db, "server_backups", None)
+    if not isinstance(bk_map, dict) or gid_s not in bk_map:
+        bk_map = db.data.get("server_backups", {}) if isinstance(getattr(db, "data", None), dict) else {}
+    bks = bk_map.get(gid_s, []) if isinstance(bk_map, dict) else []
+    if not bks:
+        await message.reply(embed=discord.Embed(title=f"{EMOJI_WARN} No Backups Found", description="No snapshots saved yet. Say `take a backup snapshot` to create one!", color=FRIDAY_SKIN_COLOR), mention_author=True)
+        return True
+
+    if mode == "list":
+        lines = [f"• **`{b.get('id')}`** — {b.get('name', 'Snapshot')} *(roles: `{len(b.get('roles', []))}`, channels: `{len(b.get('channels', []))}`, `{b.get('created_at_formatted', '')}`)*" for b in bks[:10]]
+        await message.reply(embed=discord.Embed(title=f"{EMOJI_SHIELD} Saved Backups ({len(bks)})", description="\n".join(lines), color=FRIDAY_SKIN_COLOR), mention_author=True)
+        return True
+
+    snap = bks[0]
+    snap_r_ids = {str(r.get("id")) for r in snap.get("roles", [])}
+    snap_r_names = {str(r.get("id")): r.get("name", "") for r in snap.get("roles", [])}
+    live_r_ids = {str(r.id) for r in guild.roles if not r.is_default()}
+    live_r_names = {str(r.id): r.name for r in guild.roles if not r.is_default()}
+
+    added_roles = [live_r_names[i] for i in (live_r_ids - snap_r_ids)][:10]
+    deleted_roles = [snap_r_names[i] for i in (snap_r_ids - live_r_ids) if snap_r_names[i] != "@everyone"][:10]
+    renamed_roles = [f"`{snap_r_names[i]}` → `{live_r_names[i]}`" for i in (snap_r_ids & live_r_ids) if snap_r_names[i] != live_r_names[i]][:8]
+
+    snap_c_ids = {str(c.get("id")) for c in snap.get("channels", [])}
+    snap_c_names = {str(c.get("id")): c.get("name", "") for c in snap.get("channels", [])}
+    live_chs = [c for c in guild.channels if not isinstance(c, discord.CategoryChannel)]
+    live_c_ids = {str(c.id) for c in live_chs}
+    live_c_names = {str(c.id): c.name for c in live_chs}
+
+    added_chs = [live_c_names[i] for i in (live_c_ids - snap_c_ids)][:10]
+    deleted_chs = [snap_c_names[i] for i in (snap_c_ids - live_c_ids)][:10]
+    renamed_chs = [f"`{snap_c_names[i]}` → `{live_c_names[i]}`" for i in (snap_c_ids & live_c_ids) if snap_c_names[i] != live_c_names[i]][:8]
+
+    desc = (
+        f"**Compared against:** `{snap.get('name', 'Snapshot')}` (`{snap.get('id')}` • `{snap.get('created_at_formatted', '')}`)\n\n"
+        f"**Roles Added ({len(added_roles)}):** " + (", ".join(f"`{x}`" for x in added_roles) or "`None`") + "\n"
+        f"**Roles Deleted ({len(deleted_roles)}):** " + (", ".join(f"`{x}`" for x in deleted_roles) or "`None`") + "\n"
+        f"**Roles Renamed ({len(renamed_roles)}):** " + (", ".join(renamed_roles) or "`None`") + "\n\n"
+        f"**Channels Added ({len(added_chs)}):** " + (", ".join(f"`{x}`" for x in added_chs) or "`None`") + "\n"
+        f"**Channels Deleted ({len(deleted_chs)}):** " + (", ".join(f"`{x}`" for x in deleted_chs) or "`None`") + "\n"
+        f"**Channels Renamed ({len(renamed_chs)}):** " + (", ".join(renamed_chs) or "`None`")
+    )
+    emb = discord.Embed(title=f"{EMOJI_SHIELD} Backup Diff Preview (Read-Only)", description=desc, color=FRIDAY_SKIN_COLOR, timestamp=discord.utils.utcnow())
+    await message.reply(embed=emb, mention_author=True, allowed_mentions=discord.AllowedMentions.none())
+    return True
+
+
+# ── 28. ROLE-HIERARCHY LADDER CHECK (read-only) ──
+async def _handle_role_ladder(*, message, guild, bot_member, **_) -> bool:
+    roles_sorted = sorted([r for r in guild.roles if not r.is_default()], key=lambda r: r.position, reverse=True)
+    lines = []
+    for r in roles_sorted[:30]:
+        tags = []
+        if r.id == bot_member.top_role.id:
+            tags.append("◀ FRIDAY")
+        if r.permissions.administrator:
+            tags.append("ADMIN")
+        if r.hoist:
+            tags.append("HOIST")
+        if r.managed:
+            tags.append("MANAGED")
+        badge = f" `[{' • '.join(tags)}]`" if tags else ""
+        lines.append(f"`#{r.position:02d}` {r.mention} ({len(r.members)}){badge}")
+    if len(roles_sorted) > 30:
+        lines.append(f"*…and {len(roles_sorted) - 30} lower role(s).*")
+    above_cnt = sum(1 for r in roles_sorted if r.position > bot_member.top_role.position)
+    footer_note = f"Roles above Friday: {above_cnt} (cannot edit) • Friday Pilot"
+    emb = discord.Embed(title=f"{EMOJI_SHIELD} Role Hierarchy Ladder — {guild.name}", description="\n".join(lines) or "`No roles`", color=FRIDAY_SKIN_COLOR, timestamp=discord.utils.utcnow())
+    emb.set_footer(text=footer_note)
+    await message.reply(embed=emb, mention_author=True, allowed_mentions=discord.AllowedMentions.none())
+    return True
