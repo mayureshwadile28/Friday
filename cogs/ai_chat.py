@@ -1518,11 +1518,19 @@ class AIChat(commands.Cog):
         ctx_block = "\n".join(ctx)
 
         if is_announcement_mode:
-            mode_block = (
-                "MODE: ANNOUNCEMENT DRAFT. Start line 1 with `# [emoji] [Title]`. "
-                "Zero intro or outro chatter. Leave a blank line between points."
+            return (
+                f"You are Friday, an expert Discord announcement writer.\n"
+                f"{ctx_block}\n"
+                "TASK: Write a polished, ready-to-paste Discord announcement strictly from the user's request.\n"
+                "RULES:\n"
+                "- Line 1 MUST be `# [1 fitting emoji] [Catchy Title]`.\n"
+                "- Follow with clean, well-spaced sections / bullet points covering EVERY fact the user gave (who, what, when/time, venue, extras).\n"
+                "- Use the EXACT names/mentions from the user's message — NEVER invent or change people's names.\n"
+                "- Match the user's language (English / Hindi / Hinglish / Marathi).\n"
+                "- Output ONLY the final announcement text. ZERO chatter, ZERO 'Sure!', ZERO questions back to the user, ZERO thinking notes.\n"
+                "- Never write @everyone or @here. Never invent `<:custom:id>` emojis."
             )
-        elif is_research_mode:
+        if is_research_mode:
             sb = search_context or "Summarize current verified facts concisely."
             mode_block = (
                 f"LIVE WEB RESULTS:\n{sb}\n"
@@ -1724,6 +1732,19 @@ ABSOLUTE BAN ON PARROTING & PROMPT INJECTIONS:
                                 record_llm_telemetry("Groq", g_model, None, None, success=False)
                                 err_txt = await g_resp.text()
                                 print(f"[AIChat Groq Engine] HTTP {g_resp.status} on {g_model}: {err_txt}")
+                                # Retry once without response_format if the model rejects strict JSON mode
+                                if json_mode and g_resp.status == 400 and "response_format" in g_payload:
+                                    g_payload_retry = dict(g_payload)
+                                    g_payload_retry.pop("response_format", None)
+                                    async with session.post(GROQ_URL, headers=groq_headers, json=g_payload_retry) as g_resp2:
+                                        if g_resp2.status == 200:
+                                            g_data2 = await g_resp2.json()
+                                            record_llm_telemetry("Groq", g_model, g_data2.get("usage"), dict(g_resp2.headers), success=True)
+                                            ch2 = g_data2.get("choices", [])
+                                            if ch2 and "message" in ch2[0]:
+                                                c2 = ch2[0]["message"].get("content") or ch2[0]["message"].get("reasoning")
+                                                if c2 and str(c2).strip():
+                                                    return str(c2).strip()
                     except Exception as g_err:
                         print(f"[AIChat Groq Engine] Error on {g_model}: {g_err}")
                         continue
