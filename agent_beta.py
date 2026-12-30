@@ -201,6 +201,7 @@ SECURITY & ANTI-INJECTION RULES:
 - NEVER invent permission flags. If the user asks for a vague/unclear permission, return `"intent": "clarify"`.
 - DEFAULT PERMISSIONS RULE: If the user did NOT explicitly request any permissions, set `"permissions": []` and `"permissions_explicitly_requested": false` (0 permissions). ONLY populate `"permissions"` when the user explicitly asks for specific permissions (e.g. "give manage messages", "admin perms", "send messages allow karo", "मॅनेज रोल परमिशन द्या").
 - MULTILINGUAL SUPPORT: Understand English, Hindi (Devanagari & Roman), Hinglish, Marathi (Devanagari & Roman), and any other language seamlessly. Always write `"reply"` in the SAME language/style as the user!
+- STRICT `"language"` RULE: Classify `"language"` strictly from the VERBS & GRAMMAR of the request — ignore isolated Indian honorifics/names/nicknames (like "paaji", "bhai", "ji", "yaar", "didi", "anna", "sir", or @mentions). If the instruction uses English grammar/verbs (e.g. "Create a role... give that role to @user paaji"), set `"language": "en"`. Only set `"hinglish"` when it actually uses Hindi/Urdu verbs or grammar in Latin script (e.g. "banao", "kar do", "mere role ke neeche", "de do", "rakho", "dikhao"). Set `"hi"` for Devanagari Hindi and `"mr"` for Marathi (Devanagari or Roman like "banava", "majhya role chya khali", "dakhva").
 
 LANGUAGE HINTS:
 - Hindi/Hinglish: "banao/bana do/बनाओ" = create, "naam/name/नाम" = name, "dikhao/visible/display on/sidebar me dikhe/दाखवा" = hoist:true, "hide/visible off/display off" = hoist:false, "mention mat karo/don't mentionable/ping off/mention nahi" = mentionable:false, "mention on/ping allow" = mentionable:true, "mere role ke neeche/माझ्या रोलच्या खाली" = position_mode:"below_caller", "top pe/सबसे ऊपर/वरती" = position_mode:"top", "bottom/neeche/सबसे नीचे/खाली" = position_mode:"bottom", "<role> ke neeche/<role> च्या खाली" = position_mode:"below_role", "<role> ke upar/<role> च्या वर" = position_mode:"above_role", "add karo/de do/को दो/ला द्या" = assign member.
@@ -330,6 +331,27 @@ def _normalize_permissions(raw_perms: Any) -> Tuple[List[str], List[str]]:
 
 def _pretty_perm(flag: str) -> str:
     return flag.replace("_", " ").title()
+
+
+_DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+_MARATHI_DEV_HINTS = re.compile(r"(?:बनव|तयार|माझ्या|खाली|वरती|दाखवा|द्या|पाहिजे|नको|करा|नाव|निळा|हिरवा|पिवळा|काळा|पांढरा|तपकिरी|जांभळा|केशरी|रोलच्या)")
+_MARATHI_ROMAN_RE = re.compile(r"\b(?:banav|banava|banva|majhya|mazhya|majha|maza|chya|khali|varti|dakhva|dakhav|dya|pahije|nako|naav|tapkiri|hirva|hirwa|pivla|jambhla|pandhra|keshari)\b", re.IGNORECASE)
+_HINGLISH_GRAMMAR_RE = re.compile(r"\b(?:banao|bana|banado|banaye|banayiye|karo|kardo|krdo|karna|chahiye|chaiye|dedo|dede|de\s+do|de\s+de|neeche|niche|upar|mera|mere|meri|naam|rang|rakho|rakhna|dikhao|dikhaye|dikhe|mat|nahi|nhi|ka|ki|ke|ko|me|mein|pe|par|aur|wala|wali|kaala|kala|laal|lal|hara|nila|neela|peela|pila|safed|gulabi|narangi|bhura|baingani|sunahra|ek|mujhe|humko|isme|usme|uska|uski|usko|isko|iske|ye|yeh|vo|woh)\b", re.IGNORECASE)
+
+
+def _refine_detected_language(text: str, llm_lang: str) -> str:
+    """Prevents English instructions containing names/honorifics (e.g. 'paaji', 'bhai') from flipping to Hinglish."""
+    t = re.sub(r"<@!?\d+>|<@&\d+>|<#\d+>", "", text or "").strip()
+    l = (llm_lang or "en").strip().lower()
+    if _DEVANAGARI_RE.search(t):
+        return "mr" if _MARATHI_DEV_HINTS.search(t) else "hi"
+    if _MARATHI_ROMAN_RE.search(t):
+        return "mr"
+    if l in ("hi", "hinglish", "mr"):
+        if _HINGLISH_GRAMMAR_RE.search(t):
+            return "hinglish"
+        return "en"
+    return l or "en"
 
 
 def _localize(lang: str, key: str, **kw) -> str:
@@ -776,7 +798,7 @@ async def handle_agent_beta_message(
         return False
 
     intent = str(plan.get("intent") or "chat").strip().lower()
-    lang = str(plan.get("language") or "en").strip().lower()
+    lang = _refine_detected_language(clean_text, str(plan.get("language") or "en"))
     reply_msg = str(plan.get("reply") or "").strip()
 
     if intent == "chat":
