@@ -242,6 +242,32 @@ def _normalize_duration_multilingual(raw: str) -> str:
     return s
 
 
+# Curated 2-color gradient presets for "gradient surprise me" / "random gradient" requests
+_GRADIENT_PRESETS: List[Tuple[str, int, int]] = [
+    ("Friday Sunset", 0xF2C9B2, 0xF43F5E),
+    ("Neon Cyber", 0xEC4899, 0x06B6D4),
+    ("Aurora Borealis", 0x10B981, 0x38BDF8),
+    ("Royal Velvet", 0x8B5CF6, 0xEC4899),
+    ("Golden Flame", 0xF97316, 0xFACC15),
+    ("Deep Ocean", 0x3B82F6, 0x14B8A6),
+    ("Cotton Candy", 0xC4B5FD, 0xF9A8D4),
+    ("Midnight Pulse", 0x6366F1, 0x22D3EE),
+    ("Crimson Berry", 0xEF4444, 0xA855F7),
+    ("Mint Breeze", 0x6EE7B7, 0x3B82F6),
+]
+
+_GRADIENT_WORD_RE = re.compile(r"\b(?:gradient|graident|grad|two[\s\-]?colou?r|2[\s\-]?colou?r|dual[\s\-]?colou?r)\b", re.IGNORECASE)
+_SURPRISE_COLOR_RE = re.compile(
+    r"\b(?:surprise|surprice|surpise|random|any|anything|cool|nice|best|pretty|good|pick|choose|your\s+choice|apne|pasand|mast|achha|badiya|tumhara|tumhari)\b",
+    re.IGNORECASE,
+)
+
+
+def _pick_surprise_gradient() -> Tuple[str, int, int]:
+    import random
+    return random.choice(_GRADIENT_PRESETS)
+
+
 # Dangerous permissions ALWAYS gated behind final human confirmation button
 DANGEROUS_PERMS = {
     "administrator",
@@ -1636,6 +1662,16 @@ async def _handle_create_role(*, message, guild, bot, bot_member, ceiling, plan,
     if not color_ok:
         return await _reply_clarify(message, "Clarify Color", f"I couldn't recognize the color `{color_label}`. Try a name like `red`, `pink`, `cyan`, or `#F2C9B2`.", guild.id, message.author.id, clean_text, "create_role")
 
+    # Handle "gradient surprise me" / "random gradient" deterministically so it never falls back to default no-color!
+    sec_raw = role_spec.get("secondary_color")
+    ter_raw = role_spec.get("tertiary_color")
+    if (not role_spec.get("holographic")) and _GRADIENT_WORD_RE.search(clean_text) and (color_val is None or sec_raw is None):
+        if _SURPRISE_COLOR_RE.search(clean_text) or (color_val is None and sec_raw is None):
+            g_name, g_c1, g_c2 = _pick_surprise_gradient()
+            color_val = g_c1
+            color_label = f"{g_name} (#{g_c1:06X}"
+            sec_raw = f"#{g_c2:06X}"
+
     hoist = bool(role_spec.get("hoist")) if role_spec.get("hoist") is not None else False
     mentionable = bool(role_spec.get("mentionable")) if role_spec.get("mentionable") is not None else False
 
@@ -1693,23 +1729,23 @@ async def _handle_create_role(*, message, guild, bot, bot_member, ceiling, plan,
         "permissions": initial_perms,
         "reason": f"Friday Pilot created by {message.author} ({message.author.id})",
     }
-    sec_raw = role_spec.get("secondary_color")
-    ter_raw = role_spec.get("tertiary_color")
+    sec_raw_local = sec_raw
+    ter_raw_local = ter_raw
     if role_spec.get("holographic"):
         # Discord's built-in Enhanced Role Style holographic preset
         create_kw["color"] = discord.Color(11127295)
         create_kw["secondary_color"] = discord.Color(16759788)
         create_kw["tertiary_color"] = discord.Color(16761760)
         color_label = "Holographic (Enhanced Style)"
-    elif sec_raw is not None:
-        sval, slbl, sok = _resolve_color_multilingual(sec_raw)
+    elif sec_raw_local is not None:
+        sval, slbl, sok = _resolve_color_multilingual(sec_raw_local)
         if not sok:
             return await _reply_clarify(message, "Clarify Secondary Color", f"I couldn't recognize secondary color `{slbl}`.", guild.id, message.author.id, clean_text, "create_role")
         if sval is not None:
             create_kw["secondary_color"] = discord.Color(sval)
-            color_label = f"{color_label} → {slbl}"
-        if ter_raw is not None:
-            tval, tlbl, tok = _resolve_color_multilingual(ter_raw)
+            color_label = f"{color_label} → {slbl}" + (")" if "(" in color_label and not color_label.endswith(")") else "")
+        if ter_raw_local is not None:
+            tval, tlbl, tok = _resolve_color_multilingual(ter_raw_local)
             if tok and tval is not None:
                 create_kw["tertiary_color"] = discord.Color(tval)
                 color_label = f"{color_label} → {tlbl}"
@@ -1795,6 +1831,11 @@ async def _handle_edit_role(*, message, guild, bot_member, ceiling, plan, lang, 
         edit_kwargs["secondary_color"] = discord.Color(16759788)
         edit_kwargs["tertiary_color"] = discord.Color(16761760)
         changes.append("• **Color Style:** `Holographic (Enhanced 3-Color Style)`")
+    elif (not role_spec.get("holographic")) and _GRADIENT_WORD_RE.search(clean_text) and role_spec.get("color") is None and role_spec.get("secondary_color") is None:
+        g_name, g_c1, g_c2 = _pick_surprise_gradient()
+        edit_kwargs["color"] = discord.Color(g_c1)
+        edit_kwargs["secondary_color"] = discord.Color(g_c2)
+        changes.append(f"• **Gradient Color:** `{g_name}` (`#{g_c1:06X}` → `#{g_c2:06X}`)")
     else:
         if role_spec.get("color") is not None:
             cval, clbl, cok = _resolve_color_multilingual(role_spec.get("color"))
