@@ -8,6 +8,7 @@ import re
 import copy
 import difflib
 from collections import deque
+from typing import Optional
 from database import db
 import live_monitor
 try:
@@ -843,6 +844,17 @@ class Security(commands.Cog):
             if isinstance(ch, discord.TextChannel):
                 return ch
         existing = discord.utils.get(guild.text_channels, name="quarantine")
+        if not existing:
+            # Match styled/symbol-decorated channels like #﹏-+-𐙚・QUARANTINE・୨୧-+-
+            for ch in guild.text_channels:
+                try:
+                    from agent_beta import _normalize_for_match
+                    ch_norm = _normalize_for_match(ch.name)
+                except Exception:
+                    ch_norm = re.sub(r"[^a-z0-9]+", " ", ch.name.lower()).strip()
+                if "quarantine" in ch_norm:
+                    existing = ch
+                    break
         if existing:
             qc_map[gid] = str(existing.id)
             db.save_data()
@@ -1056,7 +1068,7 @@ class Security(commands.Cog):
         q_ch_txt = f" • Room: <#{q_cid}>" if q_cid and str(q_cid).isdigit() else ""
         await ctx.reply(f"Placed {member.mention} under **Quarantine Hold**{case_bit}{q_ch_txt}. Their roles are saved and protected from unauthorized tampering.", mention_author=False)
 
-    @commands.command(name="quarantinechannel", aliases=["qchannel", "setquarantine"])
+    @commands.command(name="quarantinechannel", aliases=["qchannel", "qchannal", "setquarantine"])
     async def prefix_quarantine_channel(self, ctx: commands.Context, target: str = "auto"):
         """Set or auto-create the private #quarantine room visible only to Quarantined members & staff."""
         if not ctx.guild:
