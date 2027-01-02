@@ -5,6 +5,7 @@ import asyncio
 import yt_dlp
 import urllib.request
 import urllib.parse
+import urllib.error
 import json
 import os
 import io
@@ -343,8 +344,7 @@ def is_safe_public_url(raw_url: str) -> Tuple[bool, str]:
             if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved or ip_obj.is_multicast or ip_obj.is_unspecified:
                 return False, "Private, loopback, or metadata IP targets are blocked."
     except socket.gaierror:
-        # Unresolvable host; let extractor/HTTP client fail safely without touching internal interfaces
-        pass
+        return False, "Could not resolve host address."
     except Exception as e:
         return False, f"Invalid host address: {e}"
     return True, ""
@@ -418,10 +418,31 @@ def resolve_spotify_url(url: str) -> Optional[dict]:
         short_host = ""
     if short_host in ("spotify.link", "spoti.fi"):
         try:
-            req = urllib.request.Request(clean_url, headers=DEFAULT_HEADERS)
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                expanded = resp.geturl()
-            if is_spotify_url(expanded) and is_safe_public_url(expanded)[0]:
+            class _SafeNoRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, req, fp, code, msg, headers, newurl):
+                    return None
+            opener = urllib.request.build_opener(_SafeNoRedirect)
+            cur_u = clean_url
+            expanded = None
+            for _ in range(4):
+                ok_h, _ = is_safe_public_url(cur_u)
+                if not ok_h:
+                    return None
+                req = urllib.request.Request(cur_u, headers=DEFAULT_HEADERS)
+                try:
+                    with opener.open(req, timeout=5) as resp:
+                        expanded = resp.geturl()
+                        break
+                except urllib.error.HTTPError as he:
+                    if he.code in (301, 302, 303, 307, 308):
+                        loc = he.headers.get("Location")
+                        if not loc:
+                            return None
+                        cur_u = urllib.parse.urljoin(cur_u, loc)
+                        expanded = cur_u
+                        continue
+                    return None
+            if expanded and is_spotify_url(expanded) and is_safe_public_url(expanded)[0]:
                 clean_url = expanded
             else:
                 return None
@@ -1852,7 +1873,7 @@ class Music(commands.Cog):
             host = (urllib.parse.urlparse(stream_url).hostname or "").strip().lower()
         except Exception:
             host = ""
-        trusted_suffixes = (".googlevideo.com", ".saavncdn.com", ".sndcdn.com", ".jiosaavn.com", ".soundcloud.com", ".youtube.com")
+        trusted_suffixes = (".googlevideo.com", ".saavncdn.com", ".sndcdn.com")
         if any(host == s.lstrip(".") or host.endswith(s) for s in trusted_suffixes):
             return stream_url
         cur_url = stream_url
