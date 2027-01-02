@@ -206,6 +206,12 @@ class ReactionRoles(commands.Cog):
                 await reply(f"❌ Error: Friday's highest role is not high enough to assign **{target_role.name}**. Please move Friday's role higher in Server Settings > Roles.")
                 return
 
+            # Block self-assigning dangerous/privileged roles via reaction panels
+            _dp = target_role.permissions
+            if any(getattr(_dp, f, False) for f in ("administrator", "manage_guild", "manage_roles", "manage_channels", "ban_members", "kick_members", "manage_webhooks", "moderate_members", "mention_everyone")):
+                await reply("🛡️ For security reasons, roles with dangerous/moderation permissions cannot be self-assigned via panels.")
+                return
+
             if target_role in member.roles:
                 await reply(f"ℹ️ You already have the **@{target_role.name}** role.")
                 return
@@ -319,14 +325,31 @@ class ReactionRoles(commands.Cog):
         thumbnail: app_commands.Choice[str] = None
     ):
         await interaction.response.defer(ephemeral=True)
+        if not interaction.guild:
+            await interaction.followup.send("❌ This command can only be used inside a server.", ephemeral=True)
+            return
         if not (interaction.user.guild_permissions.manage_roles or interaction.user.guild_permissions.administrator or interaction.user.id == interaction.guild.owner_id):
             await interaction.followup.send("❌ You need **Manage Roles** or **Administrator** permissions to create a reaction role panel.", ephemeral=True)
             return
-        
-        bot_role = interaction.guild.me.top_role
+
+        bot_member = interaction.guild.me or interaction.guild.get_member(self.bot.user.id)
+        if not bot_member:
+            await interaction.followup.send("❌ Could not resolve Friday's server permissions.", ephemeral=True)
+            return
+        bot_role = bot_member.top_role
+        is_owner = (interaction.user.id == interaction.guild.owner_id)
+        _danger_flags = ("administrator", "manage_guild", "manage_roles", "manage_channels", "ban_members", "kick_members", "manage_webhooks", "moderate_members", "mention_everyone")
         for role in [role1, role2, role3]:
-            if role and role >= bot_role:
+            if not role:
+                continue
+            if role >= bot_role:
                 await interaction.followup.send(f"❌ Error: My role must be physically higher than {role.name} to assign it.")
+                return
+            if not is_owner and role >= interaction.user.top_role:
+                await interaction.followup.send(f"❌ You cannot add **@{role.name}** because it is at or above your highest role.")
+                return
+            if any(getattr(role.permissions, f, False) for f in _danger_flags):
+                await interaction.followup.send(f"🛡️ For security reasons, **@{role.name}** holds dangerous/moderation permissions and cannot be added to a self-role panel.")
                 return
 
         def parse_emoji(input_str):
@@ -513,12 +536,13 @@ class ReactionRoles(commands.Cog):
 
         try:
             if is_exclusive:
-                # 1. Remove any other roles granted by this panel from the member
+                # 1. Remove any other roles granted by this panel from the member (respect bot hierarchy)
+                bot_member_rx = guild.me or guild.get_member(self.bot.user.id)
                 roles_to_remove = []
                 for other_k, other_r_id in panel_roles.items():
                     if str(other_r_id).isdigit() and int(other_r_id) != target_role.id:
                         other_r = guild.get_role(int(other_r_id))
-                        if other_r and other_r in member.roles:
+                        if other_r and other_r in member.roles and (not bot_member_rx or other_r < bot_member_rx.top_role):
                             roles_to_remove.append(other_r)
 
                 if roles_to_remove:

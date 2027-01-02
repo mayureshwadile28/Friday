@@ -288,6 +288,49 @@ class EconomyDB:
             ).fetchone()
             return row["wallet"] if row else 0
 
+    def try_debit_wallet(self, gid: str, uid: str, amount: int) -> Optional[int]:
+        """Atomically debits `amount` (>0) only if wallet >= amount. Returns new wallet balance, or None if insufficient."""
+        if amount <= 0:
+            return None
+        with self.get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.execute("""
+                UPDATE economy_users
+                SET wallet = wallet - ?,
+                    net_spent = net_spent + ?
+                WHERE guild_id=? AND user_id=? AND wallet >= ?
+            """, (amount, amount, gid, uid, amount))
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute(
+                "SELECT wallet FROM economy_users WHERE guild_id=? AND user_id=?", (gid, uid)
+            ).fetchone()
+            return row["wallet"] if row else 0
+
+    def transfer_wallet_to_wallet(self, gid: str, src_uid: str, dst_uid: str, gross: int, net: int) -> Optional[tuple]:
+        """Atomically transfers gross from src_uid and credits net to dst_uid inside one BEGIN IMMEDIATE tx. Returns (src_wallet, dst_wallet) or None if insufficient."""
+        if gross <= 0 or net < 0:
+            return None
+        with self.get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.execute("""
+                UPDATE economy_users
+                SET wallet = wallet - ?,
+                    net_spent = net_spent + ?
+                WHERE guild_id=? AND user_id=? AND wallet >= ?
+            """, (gross, gross, gid, src_uid, gross))
+            if cur.rowcount == 0:
+                return None
+            conn.execute("""
+                UPDATE economy_users
+                SET wallet = wallet + ?,
+                    net_earned = net_earned + ?
+                WHERE guild_id=? AND user_id=?
+            """, (net, net, gid, dst_uid))
+            s_row = conn.execute("SELECT wallet FROM economy_users WHERE guild_id=? AND user_id=?", (gid, src_uid)).fetchone()
+            t_row = conn.execute("SELECT wallet FROM economy_users WHERE guild_id=? AND user_id=?", (gid, dst_uid)).fetchone()
+            return (s_row["wallet"] if s_row else 0, t_row["wallet"] if t_row else 0)
+
     def deduct_total(self, gid: str, uid: str, amount: int) -> tuple:
         """
         Deduct `amount` from wallet first, then bank as fallback.
@@ -936,23 +979,23 @@ class PayConfirmView(discord.ui.View):
                 return
             self.processed = True
 
-            # Re-check sender balance & ensure recipient profile exists
-            sender_profile = self.cog.db.get_or_init_user(self.gid, str(self.sender.id))
-            if sender_profile["wallet"] < self.gross:
-                self.disable_all_items()
-                self.stop()
-                msg = f"❌ Transfer cancelled: You no longer have **{self.gross:,} {self.currency_name}** in your wallet."
-                await self._safe_update(interaction, content=msg, embed=None, view=None)
-                return
+            async with self.cog._get_lock(self.gid, str(self.sender.id)):
+                # Ensure both profiles exist before atomic transfer
+                self.cog.db.get_or_init_user(self.gid, str(self.sender.id))
+                self.cog.db.get_or_init_user(self.gid, str(self.target.id))
 
-            self.cog.db.get_or_init_user(self.gid, str(self.target.id))
+                # Atomic single-transaction debit (checks wallet >= gross) + credit
+                res = self.cog.db.transfer_wallet_to_wallet(self.gid, str(self.sender.id), str(self.target.id), self.gross, self.net)
+                if res is None:
+                    self.disable_all_items()
+                    self.stop()
+                    msg = f"❌ Transfer cancelled: You no longer have **{self.gross:,} {self.currency_name}** in your wallet."
+                    await self._safe_update(interaction, content=msg, embed=None, view=None)
+                    return
+                s_wallet, t_wallet = res
 
-            # Atomic deduction and credit
-            s_wallet = self.cog.db.delta_wallet(self.gid, str(self.sender.id), -self.gross)
-            t_wallet = self.cog.db.delta_wallet(self.gid, str(self.target.id), self.net)
-
-            self.cog.db.log_tx(self.gid, str(self.sender.id), "pay_send", -self.gross, s_wallet, related_uid=str(self.target.id), note=f"Tax: {self.tax}")
-            self.cog.db.log_tx(self.gid, str(self.target.id), "pay_receive", self.net, t_wallet, related_uid=str(self.sender.id), note=f"Gross: {self.gross}")
+                self.cog.db.log_tx(self.gid, str(self.sender.id), "pay_send", -self.gross, s_wallet, related_uid=str(self.target.id), note=f"Tax: {self.tax}")
+                self.cog.db.log_tx(self.gid, str(self.target.id), "pay_receive", self.net, t_wallet, related_uid=str(self.sender.id), note=f"Gross: {self.gross}")
 
             self.disable_all_items()
             self.stop()
@@ -3063,7 +3106,6 @@ class Economy(commands.Cog):
         file = await self.generate_economy_leaderboard_file(interaction.guild, page=1)
         view = EconomyLeaderboardView(self, interaction.guild, current_page=1)
         await interaction.followup.send(file=file, view=view)
-        await interaction.response.send_message(embed=embed)
 
     # ───────────────────── Gambling & Mini-Games ─────────────────────
 
@@ -3474,11 +3516,14 @@ class Economy(commands.Cog):
         if not target_or_emoji:
             return await ctx.send(f"🥷 **Usage:** `{p}rob @user`")
 
-        # If user passed custom emojis or Discord CDN links to .steal, gracefully delegate to Expressions cog
+        # Block unprivileged emoji stealing via !rob; require explicit Manage Expressions / Admin / Owner
         if re.search(r'<a?:\w+:\d+>', target_or_emoji) or "cdn.discordapp.com/emojis/" in target_or_emoji:
-            expr_cog = self.bot.get_cog("Expressions")
-            if expr_cog and hasattr(expr_cog, "prefix_steal"):
-                return await expr_cog.prefix_steal(ctx, emojis=target_or_emoji)
+            perms = getattr(ctx.author, "guild_permissions", None)
+            if ctx.author.id == ctx.guild.owner_id or (perms and (perms.manage_expressions or perms.administrator)):
+                expr_cog = self.bot.get_cog("Expressions")
+                if expr_cog and hasattr(expr_cog, "prefix_steal"):
+                    return await expr_cog.prefix_steal(ctx, emojis=target_or_emoji)
+            return await ctx.send(f"🥷 **Usage:** `{p}rob @user`")
 
         target = None
         if ctx.message.mentions:
@@ -3647,7 +3692,7 @@ class Economy(commands.Cog):
         target = member or ctx.author
         gid = str(ctx.guild.id)
         uid = str(target.id)
-        items = self.db.get_user_inventory(gid, uid)
+        items = self.db.get_inventory(gid, uid)
         
         if not items:
             p = ctx.prefix or "!"

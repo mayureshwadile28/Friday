@@ -78,7 +78,16 @@ async def close_ticket_internal(bot, channel: discord.TextChannel, guild: discor
                         if log_cat and isinstance(log_cat, discord.CategoryChannel):
                             log_channel = discord.utils.get(log_cat.text_channels, name="ticket-transcripts")
                             if not log_channel:
-                                log_channel = await log_cat.create_text_channel("ticket-transcripts")
+                                t_ows = {
+                                    guild.default_role: discord.PermissionOverwrite(view_channel=False),
+                                    guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, attach_files=True),
+                                }
+                                _srid = settings.get("support_role_id")
+                                if _srid and str(_srid).isdigit():
+                                    _sr = guild.get_role(int(_srid))
+                                    if _sr:
+                                        t_ows[_sr] = discord.PermissionOverwrite(view_channel=True, send_messages=True)
+                                log_channel = await log_cat.create_text_channel("ticket-transcripts", overwrites=t_ows)
                     if not log_channel:
                         audit_log_id = db.server_logs.get(gid, {}).get("audit-antinuke") or db.server_logs.get(gid, {}).get("audit-abuse")
                         if audit_log_id:
@@ -313,10 +322,13 @@ class TicketActiveView(discord.ui.View):
                 active_ticket["claimed_by"] = None
                 db.save_data()
 
-                button.label = "Claim Ticket"
-                button.emoji = "📜"
-                button.style = discord.ButtonStyle.secondary
-                await interaction.response.edit_message(view=self)
+                fresh_unclaim = TicketActiveView(self.bot)
+                for _c in fresh_unclaim.children:
+                    if getattr(_c, "custom_id", None) == "claim_ticket_btn":
+                        _c.label = "Claim Ticket"
+                        _c.emoji = "📜"
+                        _c.style = discord.ButtonStyle.secondary
+                await interaction.response.edit_message(view=fresh_unclaim)
 
                 embed = discord.Embed(
                     title="🔓 Ticket Unclaimed",
@@ -331,10 +343,13 @@ class TicketActiveView(discord.ui.View):
             active_ticket["claimed_by"] = interaction.user.id
             db.save_data()
 
-            button.label = "Unclaim Ticket"
-            button.emoji = "🔓"
-            button.style = discord.ButtonStyle.secondary
-            await interaction.response.edit_message(view=self)
+            fresh_claim = TicketActiveView(self.bot)
+            for _c in fresh_claim.children:
+                if getattr(_c, "custom_id", None) == "claim_ticket_btn":
+                    _c.label = "Unclaim Ticket"
+                    _c.emoji = "🔓"
+                    _c.style = discord.ButtonStyle.secondary
+            await interaction.response.edit_message(view=fresh_claim)
 
             embed = discord.Embed(
                 title="📜 Ticket Claimed",
@@ -469,10 +484,15 @@ class Tickets(commands.Cog):
         self.bot.add_view(TicketActiveView(self.bot))
         
         # Restore panels
-        for gid_str, data in db.tickets.items():
-            panels = data.get("panels", {})
-            for pid_str, pdata in panels.items():
-                panel_id = int(pid_str)
+        for gid_str, data in list(db.tickets.items()):
+            panels = data.get("panels", {}) if isinstance(data, dict) else {}
+            for pid_str, pdata in list(panels.items()):
+                try:
+                    if not str(pid_str).isdigit():
+                        continue
+                    panel_id = int(pid_str)
+                except Exception:
+                    continue
                 view = TicketPanelView(self.bot, panel_id)
                 
                 # Re-add buttons
@@ -584,10 +604,25 @@ class Tickets(commands.Cog):
         )
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
+    def _is_ticket_staff(self, interaction: discord.Interaction, gid: str) -> bool:
+        if not interaction.guild:
+            return False
+        if interaction.user.id == interaction.guild.owner_id or interaction.user.guild_permissions.administrator:
+            return True
+        srid = db.tickets.get(gid, {}).get("support_role_id")
+        if srid and str(srid).isdigit():
+            target_rid = int(srid)
+            return any(r.id == target_rid for r in interaction.user.roles)
+        return False
+
     @ticket_group.command(name="add", description="Add a user to the current ticket")
     async def add_user(self, interaction: discord.Interaction, user: discord.Member):
+        if not interaction.guild:
+            return await interaction.response.send_message("❌ Server only.", ephemeral=True)
         gid = str(interaction.guild.id)
         cid = str(interaction.channel.id)
+        if not self._is_ticket_staff(interaction, gid):
+            return await interaction.response.send_message("❌ Only support staff or administrators can add users to a ticket.", ephemeral=True)
         if cid not in db.tickets.get(gid, {}).get("active_tickets", {}):
             embed = discord.Embed(
                 title="✖ Invalid Channel",
@@ -615,8 +650,12 @@ class Tickets(commands.Cog):
 
     @ticket_group.command(name="remove", description="Remove a user from the current ticket")
     async def remove_user(self, interaction: discord.Interaction, user: discord.Member):
+        if not interaction.guild:
+            return await interaction.response.send_message("❌ Server only.", ephemeral=True)
         gid = str(interaction.guild.id)
         cid = str(interaction.channel.id)
+        if not self._is_ticket_staff(interaction, gid):
+            return await interaction.response.send_message("❌ Only support staff or administrators can remove users from a ticket.", ephemeral=True)
         if cid not in db.tickets.get(gid, {}).get("active_tickets", {}):
             embed = discord.Embed(
                 title="✖ Invalid Channel",

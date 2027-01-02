@@ -1536,6 +1536,10 @@ class LudoLobbyView(discord.ui.View):
             await interaction.response.edit_message(embed=self.build_lobby_embed(), view=self)
 
     async def handle_add_ai(self, interaction: discord.Interaction):
+        if interaction.user.id != self.host.id:
+            return await interaction.response.send_message("❌ Only the lobby host can add Friday (AI)!", ephemeral=True)
+        if self.launching:
+            return await interaction.response.send_message("⏳ Match is already launching, please wait...", ephemeral=True)
         open_col = next((c for c in COLOR_CLOCKWISE if self.slots[c] is None), None)
         if not open_col:
             return await interaction.response.send_message("❌ No open slots remaining for AI!", ephemeral=True)
@@ -1599,10 +1603,23 @@ class LudoLobbyView(discord.ui.View):
                     if self.channel and self.message_id:
                         await self.channel.get_partial_message(self.message_id).edit(content=cancel_msg, embed=None, view=None)
                     return
+                debited_players: List[Tuple[str, int]] = []
                 for p in active_configs:
                     if not p["is_ai"] and p["member"]:
                         uid = str(p["member"].id)
-                        new_w = eco_db.delta_wallet(gid, uid, -self.bet)
+                        eco_db.get_or_init_user(gid, uid)
+                        new_w = eco_db.try_debit_wallet(gid, uid, self.bet)
+                        if new_w is None:
+                            # Refund everyone already debited so escrow stays 100% atomic
+                            for ref_uid, ref_amt in debited_players:
+                                eco_db.delta_wallet(gid, ref_uid, ref_amt)
+                            cancel_msg = f"❌ **Match Cancelled:** {p['member'].display_name} no longer has **{self.bet:,} {cur_name}** in their wallet."
+                            self.launching = False
+                            self.stop()
+                            if self.channel and self.message_id:
+                                await self.channel.get_partial_message(self.message_id).edit(content=cancel_msg, embed=None, view=None)
+                            return
+                        debited_players.append((uid, self.bet))
                         eco_db.log_tx(gid, uid, "ludo_escrow", -self.bet, new_w, note=f"Ludo Royale Wager Escrow ({self.bet} coins)")
                         bet_pot += self.bet
                         bet_participants.append(p["member"].id)
@@ -1715,18 +1732,19 @@ class Ludo(commands.Cog, name="Ludo"):
             if bet is not None:
                 if bet <= 0:
                     return await interaction.followup.send("❌ Wager amount must be greater than 0!", ephemeral=True)
-                if gid:
-                    cfg = getattr(db, "economy_config", {}).get(gid, {})
-                    if cfg.get("paused", False):
-                        return await interaction.followup.send("⏸️ The server economy is currently paused.", ephemeral=True)
-                    max_bet = int(cfg.get("minigame_max_bet", 50000))
-                    cur_name = cfg.get("currency_name", "Coins")
-                    if bet > max_bet:
-                        return await interaction.followup.send(f"❌ Maximum wager limit is **{max_bet:,} {cur_name}**!", ephemeral=True)
-                    from cogs.economy import get_economy_db
-                    prof = get_economy_db().get_or_init_user(gid, str(author.id))
-                    if prof.get("wallet", 0) < bet:
-                        return await interaction.followup.send(f"❌ Insufficient wallet balance (**{prof.get('wallet', 0):,} {cur_name}**).", ephemeral=True)
+                if not gid:
+                    return await interaction.followup.send("❌ Wagered Ludo matches can only be played inside a server!", ephemeral=True)
+                cfg = getattr(db, "economy_config", {}).get(gid, {})
+                if cfg.get("paused", False):
+                    return await interaction.followup.send("⏸️ The server economy is currently paused.", ephemeral=True)
+                max_bet = int(cfg.get("minigame_max_bet", 50000))
+                cur_name = cfg.get("currency_name", "Coins")
+                if bet > max_bet:
+                    return await interaction.followup.send(f"❌ Maximum wager limit is **{max_bet:,} {cur_name}**!", ephemeral=True)
+                from cogs.economy import get_economy_db
+                prof = get_economy_db().get_or_init_user(gid, str(author.id))
+                if prof.get("wallet", 0) < bet:
+                    return await interaction.followup.send(f"❌ Insufficient wallet balance (**{prof.get('wallet', 0):,} {cur_name}**).", ephemeral=True)
 
             active_game = ACTIVE_LUDO_GAMES.get(author.id)
             if active_game and not active_game.is_expired():

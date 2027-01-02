@@ -1105,8 +1105,8 @@ class Applications(commands.Cog):
         discord_file = None
         if banner_url:
             if banner_url.startswith("/static/"):
-                fname = os.path.basename(banner_url)
                 import os
+                fname = os.path.basename(banner_url)
                 fpath = os.path.join(os.path.dirname(__file__), "..", "dashboard", "static", "uploads", "application_banners", fname)
                 if not os.path.exists(fpath):
                     fpath = os.path.join("dashboard", "static", "uploads", "application_banners", fname)

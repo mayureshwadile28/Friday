@@ -309,13 +309,18 @@ def resolve_giveaway(guild_id: int, query: str) -> tuple[Optional[str], Optional
     all_gw = getattr(db, "giveaways", {})
     gid_str = str(guild_id)
 
-    # 1. Exact key match
-    if clean in all_gw and isinstance(all_gw[clean], dict):
-        return clean, all_gw[clean]
+    # 1. Exact key match (strictly scoped to caller's guild, never req_ records)
+    if not clean.startswith("req_") and clean in all_gw and isinstance(all_gw[clean], dict):
+        g_obj = all_gw[clean]
+        g_id = str(g_obj.get("guild_id") or "")
+        if not g_id and "_" in clean:
+            g_id = clean.split("_")[0]
+        if g_id == gid_str:
+            return clean, g_obj
 
     # 2. Canonical key: {gid}_{query}
     key_cand = f"{gid_str}_{clean}"
-    if key_cand in all_gw and isinstance(all_gw[key_cand], dict):
+    if key_cand in all_gw and isinstance(all_gw[key_cand], dict) and not key_cand.startswith("req_"):
         return key_cand, all_gw[key_cand]
 
     # 3. Match by giveaway_id (e.g. GW-4829 or 4829) or message_id
@@ -549,24 +554,32 @@ def resolve_giveaway_banner_file(image_url: Optional[str]) -> tuple[Optional[str
     else:
         candidate_names.append(f"giveaway_banner_{banner_name}")
 
+    allowed_roots = [
+        os.path.realpath(os.path.join(base_dir, "dashboard", "static", "uploads", "giveaway_banners")),
+        os.path.realpath(os.path.join(os.getcwd(), "dashboard", "static", "uploads", "giveaway_banners")),
+        os.path.realpath(os.path.join(base_dir, "dashboard", "static", "uploads")),
+        os.path.realpath(os.path.join(os.getcwd(), "dashboard", "static", "uploads")),
+    ]
     candidate_paths = []
     for b_name in candidate_names:
+        safe_b = os.path.basename(b_name)
+        if not safe_b:
+            continue
         candidate_paths.extend([
-            os.path.join(base_dir, "dashboard", "static", "uploads", "giveaway_banners", b_name),
-            os.path.join(os.getcwd(), "dashboard", "static", "uploads", "giveaway_banners", b_name),
-            os.path.join(base_dir, "dashboard", "static", "uploads", b_name),
-            os.path.join(os.getcwd(), "dashboard", "static", "uploads", b_name),
+            os.path.join(base_dir, "dashboard", "static", "uploads", "giveaway_banners", safe_b),
+            os.path.join(os.getcwd(), "dashboard", "static", "uploads", "giveaway_banners", safe_b),
+            os.path.join(base_dir, "dashboard", "static", "uploads", safe_b),
+            os.path.join(os.getcwd(), "dashboard", "static", "uploads", safe_b),
         ])
-    candidate_paths.extend([
-        clean_url if os.path.isabs(clean_url) else None,
-        url if os.path.isabs(url) else None
-    ])
 
     for p in candidate_paths:
         if p and os.path.isfile(p):
-            actual_basename = os.path.basename(p)
+            rp = os.path.realpath(p)
+            if not any(rp.startswith(root + os.sep) for root in allowed_roots):
+                continue
+            actual_basename = os.path.basename(rp)
             safe_filename = actual_basename if actual_basename.startswith("giveaway_banner_") else f"giveaway_banner_{actual_basename}"
-            return f"attachment://{safe_filename}", discord.File(p, filename=safe_filename)
+            return f"attachment://{safe_filename}", discord.File(rp, filename=safe_filename)
 
     valid_url = validate_image_url(url)
     if valid_url and not valid_url.startswith("attachment://"):
@@ -851,6 +864,8 @@ class GiveawayApprovalView(discord.ui.View):
         if not req or req.get("status") != "pending":
             await interaction.response.send_message("⚠️ This giveaway request has already been processed.", ephemeral=True)
             return
+        # Mark processing synchronously BEFORE any await to prevent double-launch races
+        req["status"] = "processing"
 
         if not interaction.response.is_done():
             try:
@@ -865,6 +880,7 @@ class GiveawayApprovalView(discord.ui.View):
         gw_channel = await resolve_channel(guild, bot, gw_channel_id, ("giveaways", "giveaway", "gw", "announcements", "gw-announcements", "giveaway-announcements"))
 
         if not gw_channel:
+            req["status"] = "pending"
             await interaction.followup.send("❌ Configured giveaway channel not found. Please re-run `/gsetup` or configure it in the dashboard.", ephemeral=True)
             return
 
@@ -1542,9 +1558,25 @@ class Giveaways(commands.Cog):
         # ─────────────────────────────────────────────────────────────
     # Reaction Listeners: React with emoji to enter / unenter
     # ─────────────────────────────────────────────────────────────
+    def _matches_gw_reaction(self, payload: discord.RawReactionActionEvent, gw: dict) -> bool:
+        """Strictly verify reaction mode and matching configured emoji (ignoring bots)."""
+        if str(gw.get("entry_method", "button")).lower() != "reaction":
+            return False
+        if payload.member and payload.member.bot:
+            return False
+        cfg = get_giveaway_config(payload.guild_id)
+        target_emoji = str(cfg.get("emoji_prize", "🎁")).strip()
+        p_id = str(getattr(payload.emoji, "id", "") or "")
+        p_str = str(payload.emoji)
+        if target_emoji.startswith("<") and target_emoji.endswith(">"):
+            m = re.search(r":(\d+)>$", target_emoji)
+            if m:
+                return p_id == m.group(1) or p_str == "🎁"
+        return p_str == target_emoji or p_str == "🎁"
+
     @commands.Cog.listener()
     async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent):
-        """Allow members to enter the giveaway by reacting to the giveaway card."""
+        """Allow members to enter reaction-mode giveaways by reacting with the prize emoji."""
         if payload.user_id == self.bot.user.id or not payload.guild_id:
             return
 
@@ -1552,32 +1584,22 @@ class Giveaways(commands.Cog):
         gw = db.giveaways.get(key)
         if not gw or gw.get("status") != "active":
             return
+        if not self._matches_gw_reaction(payload, gw):
+            return
+        if payload.member is None:
+            guild = self.bot.get_guild(payload.guild_id)
+            mem = guild.get_member(payload.user_id) if guild else None
+            if mem and mem.bot:
+                return
 
         entries = gw.setdefault("entries", [])
         if payload.user_id not in entries:
             entries.append(payload.user_id)
             db.save_data()
 
-            # Update button entry counter on the message (debounced to protect Discord API rate limits)
-            now = time.time()
-            if not hasattr(self, "_last_reaction_edit"):
-                self._last_reaction_edit = {}
-            if (now - self._last_reaction_edit.get(key, 0)) >= 3.0:
-                self._last_reaction_edit[key] = now
-                try:
-                    channel = self.bot.get_channel(payload.channel_id) or await self.bot.fetch_channel(payload.channel_id)
-                    msg = await channel.fetch_message(payload.message_id)
-                    cfg = get_giveaway_config(payload.guild_id)
-                    emoji_prize = cfg.get("emoji_prize", "🎁")
-                    emoji_parts = cfg.get("emoji_participants", "👥")
-                    view = GiveawayEnterView(giveaway_key=key, entry_count=len(entries), emoji=emoji_prize, emoji_participants=emoji_parts)
-                    await msg.edit(view=view)
-                except Exception:
-                    pass
-
     @commands.Cog.listener()
     async def on_raw_reaction_remove(self, payload: discord.RawReactionActionEvent):
-        """Allow members to leave the giveaway by removing their reaction."""
+        """Allow members to leave reaction-mode giveaways by removing their reaction."""
         if payload.user_id == self.bot.user.id or not payload.guild_id:
             return
 
@@ -1585,27 +1607,13 @@ class Giveaways(commands.Cog):
         gw = db.giveaways.get(key)
         if not gw or gw.get("status") != "active":
             return
+        if not self._matches_gw_reaction(payload, gw):
+            return
 
         entries = gw.setdefault("entries", [])
         if payload.user_id in entries:
             entries.remove(payload.user_id)
             db.save_data()
-
-            now = time.time()
-            if not hasattr(self, "_last_reaction_edit"):
-                self._last_reaction_edit = {}
-            if (now - self._last_reaction_edit.get(key, 0)) >= 3.0:
-                self._last_reaction_edit[key] = now
-                try:
-                    channel = self.bot.get_channel(payload.channel_id) or await self.bot.fetch_channel(payload.channel_id)
-                    msg = await channel.fetch_message(payload.message_id)
-                    cfg = get_giveaway_config(payload.guild_id)
-                    emoji_prize = cfg.get("emoji_prize", "🎁")
-                    emoji_parts = cfg.get("emoji_participants", "👥")
-                    view = GiveawayEnterView(giveaway_key=key, entry_count=len(entries), emoji=emoji_prize, emoji_participants=emoji_parts)
-                    await msg.edit(view=view)
-                except Exception:
-                    pass
 
     @tasks.loop(seconds=10)
     async def giveaway_checker(self):

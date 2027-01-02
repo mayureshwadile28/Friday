@@ -61,7 +61,7 @@ def is_announcement_dispatch_command(text: str, is_reply: bool = False) -> bool:
 
     return False
 
-def format_announcement_broadcast_text(raw_text: str, guild: discord.Guild, bot: commands.Bot, force_everyone: bool = True) -> str:
+def format_announcement_broadcast_text(raw_text: str, guild: discord.Guild, bot: commands.Bot, force_everyone: bool = False) -> str:
     """Prepare and format announcement text for broadcast with @everyone and custom emojis."""
     if not raw_text:
         return ""
@@ -263,7 +263,7 @@ def parse_future_datetime(input_str: str, tz_name: str = "Asia/Kolkata"):
     parsed_dt = None
     for fmt in date_formats:
         try:
-            parsed_dt = datetime.datetime.strptime(clean, fmt.lower())
+            parsed_dt = datetime.datetime.strptime(clean, fmt)
             break
         except ValueError:
             pass
@@ -573,14 +573,22 @@ class AnnouncementConfirmView(discord.ui.View):
         new_content = format_announcement_broadcast_text(raw_content, interaction.guild, self.bot)
 
         try:
+            can_ping_all = bool(
+                interaction.user.id == interaction.guild.owner_id
+                or interaction.user.guild_permissions.administrator
+                or interaction.user.guild_permissions.mention_everyone
+            )
+            safe_mentions = discord.AllowedMentions(everyone=can_ping_all, roles=can_ping_all, users=True)
             if self.format_mode == "embed":
                 # Rich Embed Box format
                 lines = [l for l in new_content.split('\n')]
                 embed_title = None
                 embed_desc = new_content
                 if lines and lines[0].startswith('# '):
-                    embed_title = lines[0].replace('# ', '').strip()
-                    embed_desc = '\n'.join(lines[1:]).strip()
+                    embed_title = lines[0].replace('# ', '').strip()[:256]
+                    embed_desc = '\n'.join(lines[1:]).strip()[:4096]
+                else:
+                    embed_desc = (embed_desc or "")[:4096]
 
                 embed = discord.Embed(
                     title=embed_title,
@@ -591,13 +599,13 @@ class AnnouncementConfirmView(discord.ui.View):
                     embed.set_author(name=interaction.guild.name, icon_url=interaction.guild.icon.url)
                 if self.bot.user and self.bot.user.display_avatar:
                     embed.set_thumbnail(url=self.bot.user.display_avatar.url)
-                embed.set_footer(text=f"Official Server Announcement • Initiated by {self.initiator.display_name}")
+                embed.set_footer(text=f"Official Server Announcement • Initiated by {self.initiator.display_name}"[:2048])
 
                 broadcasted = await target.send(
-                    content="@everyone" if "@everyone" in new_content and embed_title else None,
+                    content="@everyone" if (can_ping_all and "@everyone" in new_content and embed_title) else None,
                     embed=embed,
                     files=files if files else [],
-                    allowed_mentions=discord.AllowedMentions(everyone=True, roles=True, users=True)
+                    allowed_mentions=safe_mentions
                 )
             else:
                 # Normal Clean Chat Message format (as seen in screenshot, no embed box)
@@ -605,16 +613,17 @@ class AnnouncementConfirmView(discord.ui.View):
                 for em in self.source_msg.embeds:
                     e = em.copy()
                     if e.title:
-                        e.title = replace_plain_emojis(e.title, self.bot, guild=interaction.guild)
+                        e.title = replace_plain_emojis(e.title, self.bot, guild=interaction.guild)[:256]
                     if e.description:
-                        e.description = replace_plain_emojis(e.description, self.bot, guild=interaction.guild)
+                        e.description = replace_plain_emojis(e.description, self.bot, guild=interaction.guild)[:4096]
                     source_embeds.append(e)
 
+                safe_content = (new_content[:1997] + "...") if (new_content and len(new_content) > 2000) else new_content
                 broadcasted = await target.send(
-                    content=new_content if new_content else None,
+                    content=safe_content if safe_content else None,
                     embeds=source_embeds if source_embeds else None,
                     files=files if files else [],
-                    allowed_mentions=discord.AllowedMentions(everyone=True, roles=True, users=True)
+                    allowed_mentions=safe_mentions
                 )
 
             success_embed = make_box_embed(
@@ -723,7 +732,10 @@ class Announcements(commands.Cog):
 
             remaining = []
             for item in queue:
-                sched_ts = float(item.get("scheduled_ts", 0))
+                try:
+                    sched_ts = float(item.get("scheduled_ts", 0))
+                except (ValueError, TypeError):
+                    continue
                 if now_ts >= sched_ts:
                     try:
                         await self._dispatch_scheduled_item(gid, item)
@@ -735,6 +747,10 @@ class Announcements(commands.Cog):
             if len(remaining) != len(queue):
                 db.scheduled_announcements[gid] = remaining
                 db.save_data()
+
+    @announcement_scheduler_task.error
+    async def _announcement_scheduler_error(self, error: Exception):
+        print(f"[Announcement Scheduler Loop Error] {error}")
 
     async def _dispatch_scheduled_item(self, gid: str, item: dict):
         guild = self.bot.get_guild(int(gid))
@@ -760,17 +776,28 @@ class Announcements(commands.Cog):
         formatted_content = format_announcement_broadcast_text(content, guild, self.bot, force_everyone=force_everyone)
         processed_title = replace_plain_emojis(item.get("title", ""), self.bot, guild=guild) if item.get("title") else ""
 
-        # Download external scheduled attachments if any
+        # Download external scheduled attachments safely (HTTPS Discord CDN allowlist, timeout + 8 MB cap, no redirects)
         files = []
+        _allowed_att_hosts = ("cdn.discordapp.com", "media.discordapp.net")
+        _max_att_bytes = 8 * 1024 * 1024
         for att in item.get("attachments", []):
             try:
-                url = att.get("url")
-                filename = att.get("filename", "attachment")
-                if url:
-                    async with aiohttp.ClientSession() as session:
-                        async with session.get(url) as resp:
-                            if resp.status == 200:
-                                data = await resp.read()
+                url = str(att.get("url") or "").strip()
+                filename = os.path.basename(str(att.get("filename") or "attachment")) or "attachment"
+                if not url:
+                    continue
+                parsed_att = urllib.parse.urlparse(url) if "urllib" in globals() else __import__("urllib.parse").parse.urlparse(url)
+                if parsed_att.scheme != "https" or (parsed_att.hostname or "").lower() not in _allowed_att_hosts:
+                    print(f"[Scheduled Attachment Blocked] Disallowed URL host: {url[:80]}")
+                    continue
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+                    async with session.get(url, allow_redirects=False) as resp:
+                        if resp.status == 200:
+                            cl = resp.headers.get("Content-Length")
+                            if cl and cl.isdigit() and int(cl) > _max_att_bytes:
+                                continue
+                            data = await resp.content.read(_max_att_bytes + 1)
+                            if len(data) <= _max_att_bytes:
                                 files.append(discord.File(io.BytesIO(data), filename=filename))
             except Exception as e:
                 print(f"[Scheduled Attachment Fetch Error] {e}")
@@ -842,7 +869,7 @@ class Announcements(commands.Cog):
                 content=mention_str if mention_str else None,
                 embed=embed,
                 files=files if files else [],
-                allowed_mentions=discord.AllowedMentions(everyone=True, roles=True, users=True)
+                allowed_mentions=discord.AllowedMentions(everyone=should_ping_everyone, roles=False, users=True)
             )
         else:
             msg_parts = []
@@ -856,10 +883,12 @@ class Announcements(commands.Cog):
                 msg_parts.append(normal_append_url)
 
             full_msg = "\n\n".join(msg_parts) if msg_parts else formatted_content
+            if full_msg and len(full_msg) > 2000:
+                full_msg = full_msg[:1997] + "..."
             await channel.send(
                 content=full_msg if full_msg else None,
                 files=files if files else [],
-                allowed_mentions=discord.AllowedMentions(everyone=True, roles=True, users=True)
+                allowed_mentions=discord.AllowedMentions(everyone=should_ping_everyone, roles=False, users=True)
             )
 
     @app_commands.default_permissions(manage_messages=True)

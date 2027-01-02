@@ -788,6 +788,8 @@ class ChallengeInviteView(discord.ui.View):
         self.bet = bet
         self.guild_id = guild_id
         self.message: Optional[discord.Message] = None
+        self._lock = asyncio.Lock()
+        self.resolved = False
 
         set_player_active(self.challenger.id)
         set_player_active(self.target.id)
@@ -815,41 +817,59 @@ class ChallengeInviteView(discord.ui.View):
                     ephemeral=True
                 )
 
-            # If wager is set, verify cash balances and lock escrow
-            bet_pot = 0
-            bet_per_player = 0
-            cur_name = "Coins"
-            cur_emoji = "🪙"
-            if self.bet > 0:
-                gid = str(self.guild_id or (self.challenger.guild.id if hasattr(self.challenger, "guild") else ""))
-                if gid:
+            async with self._lock:
+                if self.resolved:
+                    return await interaction.response.send_message("ℹ️ This invitation has already been processed.", ephemeral=True)
+                self.resolved = True
+
+                # If wager is set, verify cash balances and lock escrow atomically
+                bet_pot = 0
+                bet_per_player = 0
+                cur_name = "Coins"
+                cur_emoji = "🪙"
+                if self.bet > 0:
+                    gid = str(self.guild_id or (self.challenger.guild.id if hasattr(self.challenger, "guild") and self.challenger.guild else ""))
+                    if not gid:
+                        self.resolved = False
+                        self.cleanup()
+                        self.stop()
+                        return await interaction.response.send_message("❌ Wagered matches can only be played inside a server.", ephemeral=True)
                     from cogs.economy import get_economy_db
                     eco_db = get_economy_db()
                     cfg = getattr(db, "economy_config", {}).get(gid, {})
+                    if cfg.get("paused", False):
+                        self.cleanup()
+                        self.stop()
+                        return await interaction.response.send_message("⏸️ The server economy is currently paused.", ephemeral=True)
                     cur_name = cfg.get("currency_name", "Coins")
                     cur_emoji = cfg.get("currency_emoji", "🪙")
 
-                    p1_prof = eco_db.get_or_init_user(gid, str(self.challenger.id))
-                    p2_prof = eco_db.get_or_init_user(gid, str(self.target.id))
+                    eco_db.get_or_init_user(gid, str(self.challenger.id))
+                    eco_db.get_or_init_user(gid, str(self.target.id))
 
-                    if p1_prof["wallet"] < self.bet:
+                    p1_after = eco_db.try_debit_wallet(gid, str(self.challenger.id), self.bet)
+                    if p1_after is None:
                         self.cleanup()
+                        self.stop()
+                        p1_bal = eco_db.get_or_init_user(gid, str(self.challenger.id))["wallet"]
                         return await interaction.response.send_message(
-                            f"❌ {self.challenger.mention} no longer has enough {cur_name} in their wallet ({p1_prof['wallet']:,} / {self.bet:,})!",
+                            f"❌ {self.challenger.mention} no longer has enough {cur_name} in their wallet ({p1_bal:,} / {self.bet:,})!",
                             ephemeral=True
                         )
-                    if p2_prof["wallet"] < self.bet:
+                    p2_after = eco_db.try_debit_wallet(gid, str(self.target.id), self.bet)
+                    if p2_after is None:
+                        # Refund player 1 cleanly
+                        eco_db.delta_wallet(gid, str(self.challenger.id), self.bet)
                         self.cleanup()
+                        self.stop()
+                        p2_bal = eco_db.get_or_init_user(gid, str(self.target.id))["wallet"]
                         return await interaction.response.send_message(
-                            f"❌ You do not have enough {cur_name} in your cash wallet to accept this wager ({p2_prof['wallet']:,} / {self.bet:,})!",
+                            f"❌ You do not have enough {cur_name} in your cash wallet to accept this wager ({p2_bal:,} / {self.bet:,})!",
                             ephemeral=True
                         )
 
-                    # Deduct from both into escrow
-                    eco_db.delta_wallet(gid, str(self.challenger.id), -self.bet)
-                    eco_db.delta_wallet(gid, str(self.target.id), -self.bet)
-                    eco_db.log_tx(gid, str(self.challenger.id), "tictactoe_escrow", -self.bet, p1_prof["wallet"] - self.bet, related_uid=str(self.target.id), note="Tic-Tac-Toe Wager Escrow")
-                    eco_db.log_tx(gid, str(self.target.id), "tictactoe_escrow", -self.bet, p2_prof["wallet"] - self.bet, related_uid=str(self.challenger.id), note="Tic-Tac-Toe Wager Escrow")
+                    eco_db.log_tx(gid, str(self.challenger.id), "tictactoe_escrow", -self.bet, p1_after, related_uid=str(self.target.id), note="Tic-Tac-Toe Wager Escrow")
+                    eco_db.log_tx(gid, str(self.target.id), "tictactoe_escrow", -self.bet, p2_after, related_uid=str(self.challenger.id), note="Tic-Tac-Toe Wager Escrow")
 
                     bet_pot = self.bet * 2
                     bet_per_player = self.bet
@@ -905,9 +925,13 @@ class ChallengeInviteView(discord.ui.View):
                     ephemeral=True
                 )
 
-            self.cleanup()
-            for item in self.children:
-                item.disabled = True
+            async with self._lock:
+                if self.resolved:
+                    return await interaction.response.send_message("ℹ️ This invitation has already been processed.", ephemeral=True)
+                self.resolved = True
+                self.cleanup()
+                for item in self.children:
+                    item.disabled = True
 
             embed = discord.Embed(
                 title="🎮  Tic-Tac-Toe • Challenge Declined",
@@ -1092,7 +1116,11 @@ class TicTacToe(commands.Cog, name="Games"):
             )
 
         # Wager pre-flight validation
-        if bet and bet > 0:
+        if bet is not None and bet != 0:
+            if bet < 0:
+                return await interaction.response.send_message("❌ Wager amount must be positive.", ephemeral=True)
+            if not gid:
+                return await interaction.response.send_message("❌ Wagered matches can only be played inside a server.", ephemeral=True)
             if cfg.get("paused", False):
                 return await interaction.response.send_message("⚠️ The server economy is currently paused by administrators.", ephemeral=True)
             if bet < 10:

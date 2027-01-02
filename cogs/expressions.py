@@ -628,7 +628,7 @@ class Expressions(commands.Cog):
                                         break
                                     else:
                                         fail_reasons.append(f"`{name}`: Discord HTTP error ({http_err.text if hasattr(http_err, 'text') else http_err})")
-                                except discord.InvalidArgument as arg_err:
+                                except (ValueError, TypeError) as arg_err:
                                     failed += 1
                                     fail_reasons.append(f"`{name}`: Invalid name ({arg_err})")
                                 except Exception as inner_e:
@@ -876,6 +876,12 @@ class Expressions(commands.Cog):
     @commands.has_permissions(manage_expressions=True)
     async def prefix_steal(self, ctx: commands.Context, *, emojis: str):
         """Prefix command to steal custom emojis or Discord emoji CDN links (.steal <:emoji:id>)."""
+        if not ctx.guild:
+            return
+        perms = getattr(ctx.author, "guild_permissions", None)
+        if not (ctx.author.id == ctx.guild.owner_id or (perms and (perms.manage_expressions or perms.administrator))):
+            await ctx.send("❌ You need the **Manage Expressions** permission to steal emojis.")
+            return
         if not self._check_bot_permissions(ctx.guild):
             await ctx.send("❌ Friday lacks the **Manage Expressions** permission in this server.")
             return
