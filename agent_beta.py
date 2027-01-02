@@ -24,6 +24,7 @@ Memory:
 from __future__ import annotations
 
 import asyncio
+import difflib
 import json
 import re
 import time
@@ -747,7 +748,7 @@ RULES:
 - ROLES IN CONTEXT: `roles` contains query-matched roles (including exact matches for words in USER_MESSAGE) PLUS top roles by position. If a role exists in `roles`, ALWAYS use its exact `id` and `name`. Only say a role is missing if it truly is absent from `roles` (and check `total_roles`).
 - Intents:
   - "create_role": new role (name, color, secondary_color, tertiary_color, hoist, mentionable, position_mode, position_anchor_role_id/name, permissions, permissions_explicitly_requested, aesthetic, assign_member_ids)
-  - "edit_role": modify existing role (target_role_id/name, name, color, secondary_color, tertiary_color, hoist, mentionable, position_mode, add_permissions, remove_permissions)
+  - "edit_role": modify existing role (target_role_id/name, name, color, secondary_color, tertiary_color, hoist, mentionable, position_mode, add_permissions, remove_permissions, icon_emoji — Unicode emoji, <:name:id>, :name:, or "remove")
   - "assign_role" | "remove_role": add/remove existing role on @mentioned members
   - "temp_role": timed role assignment with duration (e.g. "3h", "30m", "2d")
   - "delete_role": delete existing role
@@ -796,7 +797,7 @@ OTHER RULES:
 
 MINIMAL JSON FORMATS (include only the matching object):
 - create_role/edit_role/temp_role/assign_role/remove_role/delete_role:
-  {"intent":"...","language":"en","reply":"","role":{"target_role_id":null,"target_role_name":null,"name":null,"color":null,"secondary_color":null,"tertiary_color":null,"holographic":false,"hoist":null,"mentionable":null,"position_mode":null,"position_anchor_role_id":null,"position_anchor_name":null,"permissions":[],"add_permissions":[],"remove_permissions":[],"permissions_explicitly_requested":false,"aesthetic":false,"duration":null},"assign_member_ids":[],"unresolved_members":[]}
+  {"intent":"...","language":"en","reply":"","role":{"target_role_id":null,"target_role_name":null,"name":null,"color":null,"secondary_color":null,"tertiary_color":null,"holographic":false,"hoist":null,"mentionable":null,"icon_emoji":null,"position_mode":null,"position_anchor_role_id":null,"position_anchor_name":null,"permissions":[],"add_permissions":[],"remove_permissions":[],"permissions_explicitly_requested":false,"aesthetic":false,"duration":null},"assign_member_ids":[],"unresolved_members":[]}
 - create_channel/edit_channel/clone_channel:
   {"intent":"...","language":"en","reply":"","channel":{"target_channel_id":null,"target_channel_name":null,"name":null,"channel_type":"text","category_id":null,"category_name":null,"private":false,"locked":null,"hidden":null,"allowed_role_ids":[],"allowed_role_names":[],"allowed_member_ids":[],"user_limit":null,"slowmode_seconds":null,"topic":null,"nsfw":null,"aesthetic":false}}
 - create_blueprint:
@@ -1011,6 +1012,32 @@ def _find_role_in_guild(guild: discord.Guild, role_id: Optional[str], role_name:
     if len(partial) > 1:
         opts = ", ".join(f"`@{r.name}`" for r in partial[:5])
         return None, f"Multiple roles matched `{role_name}`: {opts}. Please be more specific!"
+    # 4. Typo-tolerant fuzzy match across full name, font-normalized name, compact name, and individual tokens
+    q_comp = qn.replace(" ", "").replace("-", "")
+    scored = []
+    for r in roles:
+        rn = _normalize_for_match(r.name)
+        rn_comp = rn.replace(" ", "").replace("-", "")
+        best = max(
+            difflib.SequenceMatcher(None, q, r.name.lower()).ratio(),
+            difflib.SequenceMatcher(None, qn, rn).ratio() if (qn and rn) else 0.0,
+            difflib.SequenceMatcher(None, q_comp, rn_comp).ratio() if (q_comp and rn_comp) else 0.0,
+        )
+        if qn and rn:
+            for tok in rn.replace("-", " ").split():
+                best = max(best, difflib.SequenceMatcher(None, qn, tok).ratio())
+                if q_comp:
+                    best = max(best, difflib.SequenceMatcher(None, q_comp, tok).ratio())
+        if best >= 0.72:
+            scored.append((best, r))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    if scored:
+        top_sc, top_r = scored[0]
+        sec_sc = scored[1][0] if len(scored) > 1 else 0.0
+        if len(scored) == 1 or (top_sc - sec_sc) >= 0.12:
+            return top_r, None
+        opts = ", ".join(f"`@{r.name}`" for _, r in scored[:5])
+        return None, f"Multiple roles closely matched `{role_name}`: {opts}. Please be more specific!"
     return None, f"I couldn't find a role matching `{role_name}` in this server."
 
 
@@ -2052,7 +2079,7 @@ async def _handle_create_role(*, message, guild, bot, bot_member, ceiling, plan,
 
 
 # ── 2. EDIT ROLE (always behind Confirm card showing exact changes) ──
-async def _handle_edit_role(*, message, guild, bot_member, ceiling, plan, lang, clean_text, _build_role_positions_map, **_) -> bool:
+async def _handle_edit_role(*, message, guild, bot, bot_member, ceiling, plan, lang, clean_text, _build_role_positions_map, **_) -> bool:
     role_spec = plan.get("role") if isinstance(plan.get("role"), dict) else {}
     target_role, err = _find_role_in_guild(guild, role_spec.get("target_role_id"), role_spec.get("target_role_name"))
     if err or not target_role:
@@ -2118,6 +2145,20 @@ async def _handle_edit_role(*, message, guild, bot_member, ceiling, plan, lang, 
         edit_kwargs["mentionable"] = mt
         changes.append(f"• **Mentionable:** `{'ON' if target_role.mentionable else 'OFF'}` → `{'ON' if mt else 'OFF'}`")
 
+    if role_spec.get("icon_emoji") is not None:
+        from cogs.moderation import resolve_role_icon_input
+        mod_cog = message.guild and getattr(bot, "get_cog", None) and bot.get_cog("Moderation")
+        http_sess = await mod_cog._get_http_session() if (mod_cog and hasattr(mod_cog, "_get_http_session")) else None
+        icon_val, icon_disp, icon_err = await resolve_role_icon_input(guild, bot, http_sess, str(role_spec.get("icon_emoji")))
+        if icon_err:
+            return await _reply_clarify(message, "Clarify Role Emoji", icon_err, guild.id, message.author.id, clean_text, "edit_role")
+        if icon_disp == "removed":
+            edit_kwargs["display_icon"] = None
+            changes.append("• **Role Emoji / Icon:** `Removed`")
+        else:
+            edit_kwargs["display_icon"] = icon_val
+            changes.append(f"• **Role Emoji / Icon:** {icon_disp}")
+
     add_p, bad_add = _normalize_permissions(role_spec.get("add_permissions"))
     rem_p, bad_rem = _normalize_permissions(role_spec.get("remove_permissions"))
     if bad_add or bad_rem:
@@ -2165,6 +2206,8 @@ async def _handle_edit_role(*, message, guild, bot_member, ceiling, plan, lang, 
             try:
                 await r.edit(**edit_kwargs, reason=f"Friday Pilot edited by {interaction.user} ({interaction.user.id})")
             except discord.HTTPException as he:
+                if "ROLE_ICONS" in str(he) or "feature" in str(he).lower():
+                    return discord.Embed(title=f"{EMOJI_WARN} Role Icons Not Unlocked", description="This server needs **Server Boost Level 2** to unlock **Role Icons**!", color=FRIDAY_SKIN_COLOR)
                 if "secondary_color" in edit_kwargs or "tertiary_color" in edit_kwargs:
                     return discord.Embed(title=f"{EMOJI_WARN} Gradient Colors Not Unlocked", description=f"Discord rejected the gradient/holographic style (`{he}`). Make sure **Enhanced Role Styles** is unlocked via Server Boosts!", color=FRIDAY_SKIN_COLOR)
                 raise

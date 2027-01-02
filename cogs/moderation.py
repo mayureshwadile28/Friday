@@ -1198,6 +1198,136 @@ class RoleDeleteConfirmView(discord.ui.View):
                 pass
 
 
+def _normalize_role_text(text: str) -> str:
+    """Normalizes fancy Unicode fonts, decorative symbols, and zero-width chars to plain ASCII tokens."""
+    if not text:
+        return ""
+    try:
+        from agent_beta import _normalize_for_match
+        return _normalize_for_match(text)
+    except Exception:
+        s = re.sub(r"[^a-zA-Z0-9\s\-]+", " ", str(text).lower())
+        return re.sub(r"\s+", " ", s).strip()
+
+
+def _fuzzy_match_roles(roles: list, query: str) -> tuple:
+    """
+    Matches a role query against `roles` handling:
+      - Exact raw / normalized font-stripped matches
+      - Whole-word boundary matches (so 'male' strictly beats 'female')
+      - Typos, missing/swapped symbols, missing spaces, and extra letters via SequenceMatcher
+    Returns (exact_role_or_None, sorted_candidates[(score, role), ...]).
+    """
+    q_raw = (query or "").strip().lstrip("@")
+    q_low = q_raw.lower()
+    q_norm = _normalize_role_text(q_raw)
+    q_compact = q_norm.replace(" ", "").replace("-", "")
+    if not q_low:
+        return None, []
+
+    exact_hits = [r for r in roles if r.name.lower() == q_low or (q_norm and _normalize_role_text(r.name) == q_norm)]
+    if len(exact_hits) == 1:
+        return exact_hits[0], [(1.0, exact_hits[0])]
+    if len(exact_hits) > 1:
+        return None, [(1.0, r) for r in exact_hits]
+
+    candidates = []
+    seen_ids = set()
+    if q_norm:
+        wb_pat = re.compile(rf"(?<![a-z0-9]){re.escape(q_norm)}(?![a-z0-9])")
+        for r in roles:
+            rn = _normalize_role_text(r.name)
+            if rn and wb_pat.search(rn):
+                sc = 0.94 if len(rn.split()) == len(q_norm.split()) else 0.89
+                candidates.append((sc, r))
+                seen_ids.add(r.id)
+
+    for r in roles:
+        if r.id in seen_ids:
+            continue
+        rl = r.name.lower()
+        rn = _normalize_role_text(r.name)
+        rn_compact = rn.replace(" ", "").replace("-", "")
+        best = max(
+            difflib.SequenceMatcher(None, q_low, rl).ratio(),
+            difflib.SequenceMatcher(None, q_norm, rn).ratio() if (q_norm and rn) else 0.0,
+            difflib.SequenceMatcher(None, q_compact, rn_compact).ratio() if (q_compact and rn_compact) else 0.0,
+        )
+        if q_norm and rn:
+            r_tokens = [t for t in rn.replace("-", " ").split() if t]
+            for tok in r_tokens:
+                best = max(best, difflib.SequenceMatcher(None, q_norm, tok).ratio())
+                if q_compact:
+                    best = max(best, difflib.SequenceMatcher(None, q_compact, tok).ratio())
+            if q_norm in rn:
+                best = max(best, 0.82 if rn.startswith(q_norm) else 0.72)
+            elif q_compact and len(q_compact) >= 3 and q_compact in rn_compact:
+                best = max(best, 0.80)
+        elif q_low in rl:
+            best = max(best, 0.82 if rl.startswith(q_low) else 0.72)
+
+        if best >= 0.45:
+            candidates.append((best, r))
+
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    return None, candidates
+
+
+async def resolve_role_icon_input(guild: discord.Guild, bot, http_session, raw_emoji: str) -> tuple:
+    """
+    Resolves a role icon input into `(icon_val_or_None, display_label, error_or_None)`.
+    Supports removal keywords, `<:name:id>` / `<a:name:id>` custom emojis (4 MB cap),
+    `:name:` shorthand, and standard Unicode emojis.
+    """
+    clean = (raw_emoji or "").strip()
+    if not clean:
+        return None, "", "Please provide an emoji (or `remove` to clear the role icon)."
+    if clean.lower() in ("none", "remove", "clear", "0", "delete", "off", "reset"):
+        return None, "removed", None
+
+    custom_m = re.match(r'^<a?:([a-zA-Z0-9_]+):([0-9]+)>$', clean)
+    icon_val = None
+    if custom_m:
+        emoji_id = int(custom_m.group(2))
+        custom_emoji = guild.get_emoji(emoji_id) or (bot.get_emoji(emoji_id) if bot else None)
+        if not custom_emoji and bot:
+            try:
+                custom_emoji = await bot.fetch_emoji(emoji_id)
+            except Exception:
+                custom_emoji = None
+        if custom_emoji:
+            try:
+                icon_val = await custom_emoji.read()
+            except Exception as e:
+                return None, clean, f"Failed to load custom emoji bytes: {e}"
+        elif http_session is not None:
+            try:
+                async with http_session.get(f"https://cdn.discordapp.com/emojis/{emoji_id}.png") as resp:
+                    if resp.status == 200:
+                        data = await resp.content.read(4 * 1024 * 1024 + 1)
+                        if len(data) <= 4 * 1024 * 1024:
+                            icon_val = data
+            except Exception:
+                pass
+        if not icon_val:
+            return None, clean, f"Could not find or load custom emoji `{clean}`."
+        return icon_val, clean, None
+
+    if re.match(r'^:[a-zA-Z0-9_]{2,32}:$', clean):
+        ename = clean.strip(":").lower()
+        found = next((e for e in guild.emojis if e.name.lower() == ename), None)
+        if not found and bot:
+            found = next((e for e in bot.emojis if e.name.lower() == ename), None)
+        if found:
+            try:
+                return await found.read(), str(found), None
+            except Exception as e:
+                return None, clean, f"Failed to load emoji `:{ename}:`: {e}"
+        return None, clean, f"Could not find custom emoji `{clean}` on this server."
+
+    return clean, clean, None
+
+
 class Moderation(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -3081,7 +3211,13 @@ class Moderation(commands.Cog):
             return
 
         clean = emoji.strip()
-        if clean.lower() in ("none", "remove", "clear", "0", "delete", "off"):
+        session = await self._get_http_session()
+        icon_val, icon_disp, icon_err = await resolve_role_icon_input(interaction.guild, self.bot, session, clean)
+        if icon_err:
+            await reply_box(interaction, icon_err, title="EMOJI NOT FOUND", status="error", ephemeral=True)
+            return
+
+        if icon_disp == "removed":
             try:
                 await role.edit(display_icon=None, reason=f"Role icon removed by {interaction.user} ({interaction.user.id})")
                 await reply_box(interaction, f"Successfully removed the emoji / icon from {role.mention}.", title="ROLE EMOJI REMOVED", status="success")
@@ -3093,40 +3229,9 @@ class Moderation(commands.Cog):
                 await reply_box(interaction, f"Failed to clear role icon: {e}", title="EXECUTION ERROR", status="error", ephemeral=True)
                 return
 
-        custom_m = re.match(r'<a?:([a-zA-Z0-9_]+):([0-9]+)>', clean)
-        icon_val = None
-        if custom_m:
-            emoji_id = int(custom_m.group(2))
-            custom_emoji = interaction.guild.get_emoji(emoji_id) or self.bot.get_emoji(emoji_id)
-            if not custom_emoji:
-                try:
-                    custom_emoji = await self.bot.fetch_emoji(emoji_id)
-                except Exception:
-                    custom_emoji = None
-            if custom_emoji:
-                try:
-                    icon_val = await custom_emoji.read()
-                except Exception as e:
-                    await reply_box(interaction, f"Failed to load custom emoji bytes: {e}", title="EMOJI FETCH ERROR", status="error", ephemeral=True)
-                    return
-            else:
-                try:
-                    session = await self._get_http_session()
-                    async with session.get(f"https://cdn.discordapp.com/emojis/{emoji_id}.png") as resp:
-                        if resp.status == 200:
-                            icon_val = await resp.read()
-                except Exception:
-                    pass
-
-            if not icon_val:
-                await reply_box(interaction, f"Could not find or load custom emoji `{clean}`.", title="EMOJI NOT FOUND", status="error", ephemeral=True)
-                return
-        else:
-            icon_val = clean
-
         try:
             await role.edit(display_icon=icon_val, reason=f"Role icon updated by {interaction.user} ({interaction.user.id})")
-            await reply_box(interaction, f"Successfully set the emoji for {role.mention} to {clean}!", title="ROLE EMOJI UPDATED", status="success")
+            await reply_box(interaction, f"Successfully set the emoji for {role.mention} to {icon_disp}!", title="ROLE EMOJI UPDATED", status="success")
         except discord.Forbidden:
             await reply_box(interaction, f"Friday lacks permission to update {role.mention}.", title="PERMISSION DENIED", status="error", ephemeral=True)
         except discord.HTTPException as e:
@@ -3773,8 +3878,185 @@ class Moderation(commands.Cog):
             except Exception as e:
                 await channel.send(f"❌ Error lifting timeout: {e}")
 
-        # ── 7. ROLE: !role @user <role name | role id | partial> (zero accidental role pings!) ──
+        # ── 7. ROLE: !role emoji <emoji> <role> OR !role @user <role name | role id | partial> (zero accidental role pings!) ──
         elif cmd_name == "role":
+            # ── 7a. Subcommand: !role emoji <emoji|remove> <role name / id / typo> (supports icon alias & swapped order!) ──
+            if args and args[0].lower() in ("emoji", "icon", "e"):
+                sub_args = list(args[1:])
+                if len(sub_args) < 2:
+                    await channel.send(
+                        f"❌ Usage: `{prefix}role emoji <emoji|remove> <role name / id / typo>`\n"
+                        f"Example: `{prefix}role emoji 👑 Admin` or `{prefix}role emoji remove archon`",
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                    return
+
+                _rem_kw = {"none", "remove", "clear", "0", "delete", "off", "reset"}
+                _custom_e_re = re.compile(r'^(?:<a?:[a-zA-Z0-9_]+:\d+>|:[a-zA-Z0-9_]{2,32}:)$')
+
+                def _looks_like_emoji_tok(tok: str) -> bool:
+                    t = (tok or "").strip()
+                    if not t:
+                        return False
+                    if t.lower() in _rem_kw or _custom_e_re.match(t):
+                        return True
+                    return any(ord(c) > 0x2000 for c in t) and len(t) <= 12
+
+                if _looks_like_emoji_tok(sub_args[0]):
+                    emoji_arg = sub_args[0]
+                    role_query = " ".join(sub_args[1:]).strip()
+                elif _looks_like_emoji_tok(sub_args[-1]):
+                    emoji_arg = sub_args[-1]
+                    role_query = " ".join(sub_args[:-1]).strip()
+                else:
+                    emoji_arg = sub_args[0]
+                    role_query = " ".join(sub_args[1:]).strip()
+
+                session = await self._get_http_session()
+                icon_val, icon_disp, icon_err = await resolve_role_icon_input(guild, self.bot, session, emoji_arg)
+                if icon_err:
+                    await channel.send(f"❌ {icon_err}", allowed_mentions=discord.AllowedMentions.none())
+                    return
+
+                editable = [r for r in guild.roles if not r.is_default() and not r.managed]
+                q_id_m = re.match(r'^<@&(\d+)>$|^(\d{15,20})$', role_query.strip())
+                exact_role = None
+                candidates = []
+                if q_id_m:
+                    rid = int(q_id_m.group(1) or q_id_m.group(2))
+                    exact_role = guild.get_role(rid)
+                    if exact_role and (exact_role.is_default() or exact_role.managed):
+                        await channel.send("❌ Cannot modify `@everyone` or a managed bot role.", allowed_mentions=discord.AllowedMentions.none())
+                        return
+                else:
+                    exact_role, candidates = _fuzzy_match_roles(editable, role_query)
+
+                async def _apply_role_emoji(target_role: discord.Role, resp_fn):
+                    if target_role >= guild.me.top_role:
+                        await resp_fn(f"❌ Friday's role is below **{discord.utils.escape_markdown(target_role.name)}**.")
+                        return
+                    if not is_owner and not is_bot_owner and target_role >= author.top_role:
+                        await resp_fn(f"❌ You cannot modify **{discord.utils.escape_markdown(target_role.name)}** (equal/above your highest role).")
+                        return
+                    try:
+                        await target_role.edit(
+                            display_icon=None if icon_disp == "removed" else icon_val,
+                            reason=f"[Staff: {author.name} ({author.id})] via prefix {prefix}role emoji",
+                        )
+                        if icon_disp == "removed":
+                            emb = make_box_embed(
+                                title="ROLE EMOJI REMOVED",
+                                description=f"Removed the emoji / icon from **{discord.utils.escape_markdown(target_role.name)}** (`{target_role.id}`).",
+                                status="success",
+                            )
+                        else:
+                            emb = make_box_embed(
+                                title="ROLE EMOJI UPDATED",
+                                description=f"Set the emoji for **{discord.utils.escape_markdown(target_role.name)}** (`{target_role.id}`) to {icon_disp}!",
+                                status="success",
+                            )
+                        await resp_fn(embed=emb)
+                    except discord.Forbidden:
+                        await resp_fn(f"❌ Friday lacks permission to edit **{discord.utils.escape_markdown(target_role.name)}**.")
+                    except discord.HTTPException as e:
+                        if "ROLE_ICONS" in str(e) or "feature" in str(e).lower():
+                            await resp_fn("⚠️ This server needs **Server Boost Level 2** to unlock **Role Icons**.")
+                        else:
+                            await resp_fn(f"❌ Discord error while setting role emoji: {e}")
+                    except Exception as ex:
+                        await resp_fn(f"❌ Failed to update role emoji: {ex}")
+
+                async def _send_emoji_no_ping(content=None, embed=None):
+                    await channel.send(content=content, embed=embed, allowed_mentions=discord.AllowedMentions.none())
+
+                if exact_role:
+                    await _apply_role_emoji(exact_role, _send_emoji_no_ping)
+                    return
+                if not candidates:
+                    await _send_emoji_no_ping(content=f"❌ No role matched `{discord.utils.escape_markdown(role_query)}`.")
+                    return
+
+                best_score, best_role = candidates[0]
+                second_score = candidates[1][0] if len(candidates) > 1 else 0.0
+                if best_score >= 0.85 and (best_score - second_score) >= 0.12:
+                    await _apply_role_emoji(best_role, _send_emoji_no_ping)
+                    return
+
+                top_matches = [r for _, r in candidates[:5]]
+
+                class RoleEmojiConfirmView(discord.ui.View):
+                    def __init__(self):
+                        super().__init__(timeout=45)
+                        self.resolved = False
+                        if len(top_matches) == 1:
+                            b = discord.ui.Button(label=f"Apply: {top_matches[0].name[:60]}", style=discord.ButtonStyle.success)
+                            b.callback = self._make_cb(top_matches[0])
+                            self.add_item(b)
+                        else:
+                            opts = [
+                                discord.SelectOption(label=r.name[:100], value=str(r.id), description=f"ID: {r.id}"[:100])
+                                for r in top_matches
+                            ]
+                            sel = discord.ui.Select(placeholder="Select the matching role...", options=opts)
+                            sel.callback = self._select_cb
+                            self.add_item(sel)
+                        bc = discord.ui.Button(label="Cancel", style=discord.ButtonStyle.secondary)
+                        bc.callback = self._cancel_cb
+                        self.add_item(bc)
+
+                    def _make_cb(self, role_obj):
+                        async def _cb(inter: discord.Interaction):
+                            if inter.user.id != author.id:
+                                return await inter.response.send_message("Only the command author can confirm.", ephemeral=True)
+                            if self.resolved:
+                                return
+                            self.resolved = True
+                            await inter.response.defer()
+                            for child in self.children:
+                                child.disabled = True
+                            async def _edit_fn(content=None, embed=None):
+                                await inter.edit_original_response(content=content, embed=embed, view=self, allowed_mentions=discord.AllowedMentions.none())
+                            await _apply_role_emoji(role_obj, _edit_fn)
+                        return _cb
+
+                    async def _select_cb(self, inter: discord.Interaction):
+                        if inter.user.id != author.id:
+                            return await inter.response.send_message("Only the command author can confirm.", ephemeral=True)
+                        if self.resolved:
+                            return
+                        picked = guild.get_role(int(inter.data["values"][0]))
+                        if not picked:
+                            return await inter.response.edit_message(content="❌ Role no longer exists.", view=None)
+                        self.resolved = True
+                        await inter.response.defer()
+                        for child in self.children:
+                            child.disabled = True
+                        async def _edit_fn(content=None, embed=None):
+                            await inter.edit_original_response(content=content, embed=embed, view=self, allowed_mentions=discord.AllowedMentions.none())
+                        await _apply_role_emoji(picked, _edit_fn)
+
+                    async def _cancel_cb(self, inter: discord.Interaction):
+                        if inter.user.id != author.id:
+                            return await inter.response.send_message("Only the command author can cancel.", ephemeral=True)
+                        self.resolved = True
+                        for child in self.children:
+                            child.disabled = True
+                        await inter.response.edit_message(content="❌ Role emoji update cancelled.", embed=None, view=self)
+
+                match_list = "\n".join(f"• **{discord.utils.escape_markdown(r.name)}** (`{r.id}`)" for r in top_matches)
+                verb_txt = "remove the emoji from" if icon_disp == "removed" else f"set {icon_disp} on"
+                prompt_emb = make_box_embed(
+                    title="CONFIRM ROLE MATCH",
+                    description=(
+                        f"No exact match for `{discord.utils.escape_markdown(role_query)}`.\n"
+                        f"Closest match(es):\n{match_list}\n\n"
+                        f"Pick the role to **{verb_txt}** (zero pings)."
+                    ),
+                    status="warning",
+                )
+                await channel.send(embed=prompt_emb, view=RoleEmojiConfirmView(), allowed_mentions=discord.AllowedMentions.none())
+                return
+
             target_member = None
             rem_args = list(args)
             if message.mentions:
@@ -3816,21 +4098,7 @@ class Moderation(commands.Cog):
                     await channel.send("❌ Cannot assign `@everyone` or a managed bot role.", allowed_mentions=discord.AllowedMentions.none())
                     return
             else:
-                for r in assignable:
-                    if r.name.lower() == q_low:
-                        exact_role = r
-                        break
-                if not exact_role:
-                    for r in assignable:
-                        rl = r.name.lower()
-                        if q_low in rl or rl in q_low:
-                            score = max(0.86 if rl.startswith(q_low) else 0.72, difflib.SequenceMatcher(None, q_low, rl).ratio())
-                            candidates.append((score, r))
-                        else:
-                            ratio = difflib.SequenceMatcher(None, q_low, rl).ratio()
-                            if ratio >= 0.45:
-                                candidates.append((ratio, r))
-                    candidates.sort(key=lambda x: x[0], reverse=True)
+                exact_role, candidates = _fuzzy_match_roles(assignable, q_clean)
 
             async def _apply_role_toggle(target_role: discord.Role, resp_fn):
                 if target_role >= guild.me.top_role:
