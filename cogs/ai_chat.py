@@ -1773,8 +1773,9 @@ ABSOLUTE BAN ON PARROTING & PROMPT INJECTIONS:
 
                 for gm in google_models:
                     model_id = gm.replace("models/", "")
-                    # 1. Primary: Native Gemini generateContent endpoint with live Google Search Grounding tool
-                    native_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent?key={gemini_key}"
+                    # 1. Primary: Native Gemini generateContent endpoint (API key in header to prevent URL/log leaks!)
+                    native_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent"
+                    native_headers = {"x-goog-api-key": gemini_key, "Content-Type": "application/json"}
                     gen_cfg = {
                         "temperature": temp_val,
                         "maxOutputTokens": max_tokens
@@ -1795,7 +1796,7 @@ ABSOLUTE BAN ON PARROTING & PROMPT INJECTIONS:
                     if is_research_mode and not json_mode:
                         native_payload["tools"] = [{"googleSearch": {}}]
                     try:
-                        async with session.post(native_url, json=native_payload, timeout=aiohttp.ClientTimeout(total=25)) as resp:
+                        async with session.post(native_url, headers=native_headers, json=native_payload, timeout=aiohttp.ClientTimeout(total=25)) as resp:
                             if resp.status == 200:
                                 data = await resp.json()
                                 candidates = data.get("candidates", [])
@@ -1820,7 +1821,7 @@ ABSOLUTE BAN ON PARROTING & PROMPT INJECTIONS:
                                     retry_cfg = dict(gen_cfg)
                                     retry_cfg.pop("responseMimeType", None)
                                     native_retry["generationConfig"] = retry_cfg
-                                    async with session.post(native_url, json=native_retry, timeout=aiohttp.ClientTimeout(total=25)) as resp2:
+                                    async with session.post(native_url, headers=native_headers, json=native_retry, timeout=aiohttp.ClientTimeout(total=25)) as resp2:
                                         if resp2.status == 200:
                                             data2 = await resp2.json()
                                             cands2 = data2.get("candidates", [])
@@ -2705,6 +2706,13 @@ ABSOLUTE BAN ON PARROTING & PROMPT INJECTIONS:
     @app_commands.command(name="ask", description="Ask Friday anything directly with her charming lady personality!")
     @app_commands.describe(question="What would you like to ask or talk to Friday about?")
     async def slash_ask(self, interaction: discord.Interaction, question: str):
+        now_cd = time.time()
+        if len(self.cooldowns) > 2000:
+            self.cooldowns = {k: v for k, v in self.cooldowns.items() if now_cd - v < 60.0}
+        last_cd = self.cooldowns.get(interaction.user.id, 0.0)
+        if now_cd - last_cd < 3.0 and interaction.user.id != OWNER_USER_ID:
+            return await interaction.response.send_message(f"🌸 Please wait `{3.0 - (now_cd - last_cd):.1f}s` before asking again!", ephemeral=True)
+        self.cooldowns[interaction.user.id] = now_cd
         await interaction.response.defer()
 
         # Owner-Only Live VM Status Check (strictly locked to owner ID 1437092585796665477)
@@ -2916,10 +2924,12 @@ ABSOLUTE BAN ON PARROTING & PROMPT INJECTIONS:
         action: app_commands.Choice[str],
         instruction: Optional[str] = None
     ):
+        if not interaction.guild:
+            return await interaction.response.send_message("🔒 This command can only be used inside a server.", ephemeral=True)
         gid = str(interaction.guild_id or "")
         is_admin_or_owner = (
             interaction.user.guild_permissions.administrator or
-            (interaction.guild and interaction.user.id == interaction.guild.owner_id)
+            interaction.user.id == interaction.guild.owner_id
         )
         if not is_admin_or_owner:
             await interaction.response.send_message(

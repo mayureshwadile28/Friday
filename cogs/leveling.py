@@ -137,7 +137,9 @@ class Leveling(commands.Cog):
 
     @app_commands.command(name="rank", description="Check your current Level, XP, and progression card.")
     async def rank(self, interaction: discord.Interaction, user: discord.Member = None):
-        await interaction.response.defer() 
+        if not interaction.guild:
+            return await interaction.response.send_message("❌ This command can only be used inside a server.", ephemeral=True)
+        await interaction.response.defer()
         user = user or interaction.user
         card_file, err_msg = await self.get_rank_card_file(interaction.guild, user)
         if card_file:
@@ -842,11 +844,6 @@ class Leveling(commands.Cog):
             except (ValueError, TypeError):
                 continue
             mem = guild.get_member(uid_int)
-            if not mem:
-                try:
-                    mem = await guild.fetch_member(uid_int)
-                except Exception:
-                    mem = None
             if mem and not getattr(mem, "bot", False):
                 active_users.append((uid, data, mem))
 
@@ -1077,7 +1074,11 @@ class Leveling(commands.Cog):
         uid = str(message.author.id)
         
         now = time.time()
-        if uid not in self.xp_cooldowns or (now - self.xp_cooldowns[uid]) >= 60:
+        cd_key = (gid, uid)
+        if len(self.xp_cooldowns) > 2000:
+            cutoff = now - 60.0
+            self.xp_cooldowns = {k: v for k, v in self.xp_cooldowns.items() if v > cutoff}
+        if cd_key not in self.xp_cooldowns or (now - self.xp_cooldowns[cd_key]) >= 60:
             if gid not in db.xp_data: db.xp_data[gid] = {}
             if uid not in db.xp_data[gid]: db.xp_data[gid][uid] = {"xp": 0, "level": 0}
 
@@ -1099,7 +1100,7 @@ class Leveling(commands.Cog):
                 pass
 
             db.xp_data[gid][uid]["xp"] = db.xp_data[gid][uid].get("xp", 0) + gained_xp
-            self.xp_cooldowns[uid] = now
+            self.xp_cooldowns[cd_key] = now
             
             current_xp = db.xp_data[gid][uid]["xp"]
             current_level = db.xp_data[gid][uid].get("level", 0)

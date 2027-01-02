@@ -198,6 +198,7 @@ class Activity(commands.Cog):
     def init_db(self):
         with self.get_connection() as conn:
             cursor = conn.cursor()
+            cursor.execute("PRAGMA journal_mode=WAL;")
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS member_messages (
                     guild_id TEXT,
@@ -302,15 +303,22 @@ class Activity(commands.Cog):
                         """, (gid_str, cid_str, uid_str, today, amount, amount))
                 elif amount < 0:
                     deduct = abs(amount)
+                    # Deduct across most-recent rows (not just today!) so historical deductions always work
                     cursor.execute("""
-                        SELECT message_count FROM member_messages WHERE guild_id = ? AND user_id = ? AND date = ?
-                    """, (gid_str, uid_str, today))
-                    row = cursor.fetchone()
-                    if row:
-                        new_val = max(0, row[0] - deduct)
+                        SELECT date, message_count FROM member_messages
+                        WHERE guild_id = ? AND user_id = ? AND message_count > 0
+                        ORDER BY date DESC
+                    """, (gid_str, uid_str))
+                    rows = cursor.fetchall()
+                    for row in rows:
+                        if deduct <= 0:
+                            break
+                        cur_cnt = row[1]
+                        take = min(cur_cnt, deduct)
                         cursor.execute("""
                             UPDATE member_messages SET message_count = ? WHERE guild_id = ? AND user_id = ? AND date = ?
-                        """, (new_val, gid_str, uid_str, today))
+                        """, (cur_cnt - take, gid_str, uid_str, row[0]))
+                        deduct -= take
                 conn.commit()
         except Exception as e:
             print(f"⚠️ Activity DB adjust_member_messages error: {e}")
@@ -412,14 +420,23 @@ class Activity(commands.Cog):
     def flush_active_voice_sessions(self):
         now = time.time()
         for (gid, uid), session_data in list(self.voice_sessions.items()):
+            # Prevent phantom infinite voice hours if bot left guild or member disconnected while offline/missed event
+            guild_obj = self.bot.get_guild(gid) if self.bot else None
+            if not guild_obj:
+                self.voice_sessions.pop((gid, uid), None)
+                continue
+            mem_obj = guild_obj.get_member(uid)
+            if not mem_obj or mem_obj.bot or not getattr(mem_obj, "voice", None) or not mem_obj.voice.channel:
+                self.voice_sessions.pop((gid, uid), None)
+                continue
             if isinstance(session_data, tuple):
                 start_time, ch_id = session_data
             else:
-                start_time, ch_id = session_data, None
+                start_time, ch_id = session_data, mem_obj.voice.channel.id
             elapsed = int(now - start_time)
             if elapsed > 0:
                 self.add_voice_seconds(gid, uid, elapsed, channel_id=ch_id)
-                self.voice_sessions[(gid, uid)] = (now, ch_id) if ch_id else now
+                self.voice_sessions[(gid, uid)] = (now, mem_obj.voice.channel.id)
 
         # Self-healing: if any human member is currently in a voice channel but missing from self.voice_sessions, register them!
         try:
@@ -1925,7 +1942,8 @@ class Activity(commands.Cog):
             ("Lifetime", srv_stats["lifetime"])
         ]
 
-        buf = self.render_server_matrix_card(
+        buf = await asyncio.to_thread(
+            self.render_server_matrix_card,
             guild_name=guild.name,
             guild_icon=icon_img,
             owner_name=owner_name,
@@ -2007,7 +2025,8 @@ class Activity(commands.Cog):
             ("Lifetime", m_stats["lifetime"])
         ]
 
-        buf = self.render_member_matrix_card(
+        buf = await asyncio.to_thread(
+            self.render_member_matrix_card,
             member_name=member.display_name,
             avatar_img=avatar_img,
             joined_str=joined_str,
@@ -2072,7 +2091,8 @@ class Activity(commands.Cog):
         max_msgs = top_one[0][1] if top_one else 1
 
         guild_icon = await self.fetch_avatar_image(guild)
-        buf = self.render_leaderboard_card(
+        buf = await asyncio.to_thread(
+            self.render_leaderboard_card,
             guild_name=guild.name,
             guild_icon=guild_icon,
             timeframe_name=tf_name,

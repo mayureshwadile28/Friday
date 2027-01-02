@@ -381,7 +381,7 @@ class StealPreviewView(discord.ui.View):
                         is_anim = True
             except Exception:
                 pass
-            img_bytes = optimize_emoji_bytes(raw, is_animated=is_anim)
+            img_bytes = await asyncio.to_thread(optimize_emoji_bytes, raw, is_animated=is_anim)
             name = sanitize_emoji_name(self.item["name"], str(self.item.get("id", "0000")))
             new_e = await self.guild.create_custom_emoji(
                 name=name, image=img_bytes,
@@ -429,7 +429,7 @@ class StealPreviewView(discord.ui.View):
                         is_anim = True
             except Exception:
                 pass
-            stk_bytes, stk_fname = optimize_sticker_bytes(raw, is_animated=is_anim)
+            stk_bytes, stk_fname = await asyncio.to_thread(optimize_sticker_bytes, raw, is_animated=is_anim)
             raw_disp = self.item.get("display_name") or self.item["name"].replace("_", " ")
             name = re.sub(r'[^\w\s-]', '', str(raw_disp)).strip()[:30]
             if len(name) < 2:
@@ -594,7 +594,7 @@ class Expressions(commands.Cog):
                         async with session.get(url) as resp:
                             if resp.status == 200:
                                 raw_bytes = await resp.read()
-                                optimized_bytes = optimize_emoji_bytes(raw_bytes, is_animated=animated)
+                                optimized_bytes = await asyncio.to_thread(optimize_emoji_bytes, raw_bytes, is_animated=animated)
 
                                 try:
                                     new_emoji = await interaction.guild.create_custom_emoji(
@@ -755,7 +755,7 @@ class Expressions(commands.Cog):
                         async with session.get(item["url"]) as resp:
                             if resp.status == 200:
                                 raw = await resp.read()
-                                opt = optimize_emoji_bytes(raw, is_animated=is_anim)
+                                opt = await asyncio.to_thread(optimize_emoji_bytes, raw, is_animated=is_anim)
                                 new_e = await ctx.guild.create_custom_emoji(
                                     name=item["name"], image=opt,
                                     reason=f"Bulk stolen via .steal by {ctx.author}"
@@ -918,7 +918,7 @@ class Expressions(commands.Cog):
                     async with session.get(url) as resp:
                         if resp.status == 200:
                             raw_bytes = await resp.read()
-                            optimized_bytes = optimize_emoji_bytes(raw_bytes, is_animated=animated)
+                            optimized_bytes = await asyncio.to_thread(optimize_emoji_bytes, raw_bytes, is_animated=animated)
                             new_emoji = await ctx.guild.create_custom_emoji(
                                 name=name,
                                 image=optimized_bytes,

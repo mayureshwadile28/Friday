@@ -278,7 +278,10 @@ class AFKCog(commands.Cog, name="AFK"):
                     "channel_name": message.channel.name if hasattr(message.channel, "name") else "chat",
                     "time": time.time()
                 }
-                t_info.setdefault("mentions", []).append(mention_entry)
+                t_mentions = t_info.setdefault("mentions", [])
+                t_mentions.append(mention_entry)
+                if len(t_mentions) > 20:
+                    t_info["mentions"] = t_mentions[-20:]
                 db.save_data()
 
                 # Dispatch AFK notification embed

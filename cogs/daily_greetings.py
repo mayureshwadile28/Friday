@@ -614,6 +614,10 @@ class DailyGreetingsCog(commands.Cog, name="DailyGreetings"):
         if dirty:
             db.save_data()
 
+    @daily_greetings_loop.error
+    async def _daily_greetings_error(self, error: Exception):
+        print(f"[DailyGreetings Loop Error] {error}")
+
     @daily_greetings_loop.before_loop
     async def before_daily_greetings_loop(self):
         await self.bot.wait_until_ready()
