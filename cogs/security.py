@@ -169,6 +169,7 @@ class Security(commands.Cog):
         self._purge_counts = {}             # (gid, uid) -> list of (ts, count)
         self._purge_alerted = {}            # (gid, uid) -> last_alert_ts
         self._last_punish_prune = 0.0
+        self._releasing_quarantine = {}     # (gid, uid) -> monotonic_ts grace window during authorized release
         # Lightweight decaying Heat Anti-Spam state (auto-pruned, pure arithmetic)
         self._spam_heat = {}                # gid -> {uid: [heat, last_ts]}
         self._heat_panic_trips = {}         # gid -> deque of (ts, uid)
@@ -1056,36 +1057,55 @@ class Security(commands.Cog):
             return False, str(e)
 
     async def release_quarantine(self, guild: discord.Guild, member: discord.Member, reason: str = "Quarantine released") -> tuple[bool, int]:
-        """Releases a member from Quarantine Hold and restores their saved removable roles (pops hold only after edit succeeds)."""
+        """Releases a member from Quarantine Hold and restores their saved removable roles (immune to self-triggering on_member_update)."""
         gid = str(guild.id)
         uid = str(member.id)
         holds = db.data.get("quarantine_holds", {}).get(gid, {})
         entry = holds.get(uid)
-        if not entry:
+
+        q_rid = (entry.get("q_role_id") if entry else None) or db.data.get("quarantine_role_ids", {}).get(gid)
+        q_role = guild.get_role(int(q_rid)) if q_rid and str(q_rid).isdigit() else None
+        if not q_role:
+            q_role = discord.utils.get(guild.roles, name="Quarantined")
+
+        # Fallback: if hold entry was already popped (e.g. stale state) but user still wears Quarantined role, still unlock them!
+        if not entry and not (q_role and q_role in member.roles):
             return False, 0
 
-        q_rid = entry.get("q_role_id") or db.data.get("quarantine_role_ids", {}).get(gid)
-        q_role = guild.get_role(int(q_rid)) if q_rid and str(q_rid).isdigit() else None
         restore_roles = []
-        for r_id in entry.get("roles", []):
-            if str(r_id).isdigit():
-                ro = guild.get_role(int(r_id))
-                if ro and not ro.managed and (not guild.me or ro < guild.me.top_role):
-                    restore_roles.append(ro)
+        if entry:
+            for r_id in entry.get("roles", []):
+                if str(r_id).isdigit():
+                    ro = guild.get_role(int(r_id))
+                    if ro and not ro.managed and (not guild.me or ro < guild.me.top_role):
+                        restore_roles.append(ro)
         keep = [r for r in member.roles if r != q_role]
         final_roles = list({r.id: r for r in (keep + restore_roles)}.values())
-        await member.edit(roles=final_roles, reason=f"Quarantine Released: {reason[:200]}")
+
+        # Mark an 8-second authorized release window BEFORE member.edit() so Friday's own on_member_update NEVER re-quarantines them!
+        now_mono = time.monotonic()
+        if len(self._releasing_quarantine) > 200:
+            self._releasing_quarantine = {k: v for k, v in self._releasing_quarantine.items() if v > now_mono}
+        self._releasing_quarantine[(gid, uid)] = now_mono + 8.0
+
+        try:
+            await member.edit(roles=final_roles, reason=f"Quarantine Released: {reason[:200]}")
+        except Exception:
+            self._releasing_quarantine.pop((gid, uid), None)
+            raise
+
         # Clean up any temporary member-level deny overwrites created for unremovable managed/higher roles
-        for ch_id_s in entry.get("member_deny_chs", []):
-            if str(ch_id_s).isdigit():
-                d_ch = guild.get_channel(int(ch_id_s))
-                if d_ch:
-                    try:
-                        await d_ch.set_permissions(member, overwrite=None, reason=f"Quarantine Released: {reason[:200]}")
-                    except Exception:
-                        pass
-        holds.pop(uid, None)
-        db.save_data()
+        if entry:
+            for ch_id_s in entry.get("member_deny_chs", []):
+                if str(ch_id_s).isdigit():
+                    d_ch = guild.get_channel(int(ch_id_s))
+                    if d_ch:
+                        try:
+                            await d_ch.set_permissions(member, overwrite=None, reason=f"Quarantine Released: {reason[:200]}")
+                        except Exception:
+                            pass
+            holds.pop(uid, None)
+            db.save_data()
         try:
             rel_emb = discord.Embed(
                 title="🔓 Member Released from Quarantine",
@@ -2871,7 +2891,8 @@ class Security(commands.Cog):
             # If a quarantined member loses the Quarantined role or gains a dangerous role from a non-whitelisted actor,
             # re-quarantine the culprit AND quarantine the tampering actor immediately!
             hold_info = db.data.get("quarantine_holds", {}).get(gid, {}).get(str(after.id))
-            if antinuke_on and hold_info:
+            is_authorized_release = self._releasing_quarantine.get((gid, str(after.id)), 0.0) > time.monotonic()
+            if antinuke_on and hold_info and not is_authorized_release:
                 q_rid = hold_info.get("q_role_id") or db.data.get("quarantine_role_ids", {}).get(gid)
                 q_removed = bool(q_rid and any(str(r.id) == str(q_rid) for r in removed_roles))
                 q_non_managed_added = any(not r.managed and not r.is_default() for r in added_roles)
