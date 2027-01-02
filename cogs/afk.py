@@ -1,9 +1,20 @@
+import asyncio
 import discord
 from discord.ext import commands
 from discord import app_commands
+import re
 import time
 from database import db
 from response_utils import make_box_embed, reply_box
+
+_AFK_PREFIX_RE = re.compile(r"^(?:\[AFK\]\s*)+", re.IGNORECASE)
+
+
+def _strip_afk_prefix(nick: str | None) -> str | None:
+    if not nick:
+        return None
+    cleaned = _AFK_PREFIX_RE.sub("", nick).strip()
+    return cleaned or None
 
 def format_duration(seconds: float) -> str:
     """Formats seconds into human-readable duration like '1h 15m' or '45m'."""
@@ -38,26 +49,43 @@ class AFKCog(commands.Cog, name="AFK"):
             db.afk_data[gid] = {}
 
         now = time.time()
-        original_nick = member.nick  # None if no custom guild nickname
+        existing = db.afk_data[gid].get(uid)
+        if existing and isinstance(existing, dict):
+            # Preserve the TRUE pre-AFK nickname state if the user runs !afk / /afk again while already AFK
+            original_nick = existing.get("original_nick")
+            if isinstance(original_nick, str) and _AFK_PREFIX_RE.match(original_nick):
+                original_nick = _strip_afk_prefix(original_nick)
+            nick_changed = bool(existing.get("nick_changed", False))
+            preserved_mentions = list(existing.get("mentions", []))
+        else:
+            original_nick = member.nick  # None if no custom guild nickname
+            if isinstance(original_nick, str) and _AFK_PREFIX_RE.match(original_nick):
+                original_nick = _strip_afk_prefix(original_nick)
+            nick_changed = False
+            preserved_mentions = []
 
-        nick_changed = False
-        display_base = original_nick if original_nick else member.display_name
+        display_base = _strip_afk_prefix(original_nick if original_nick else member.display_name) or member.name
         new_nick = f"[AFK] {display_base}"[:32]
 
-        # Attempt to change nickname safely
-        try:
-            if not display_base.startswith("[AFK]"):
+        # Attempt to change nickname safely if not already prefixed
+        current_nick = member.nick or ""
+        if not _AFK_PREFIX_RE.match(current_nick):
+            try:
                 await member.edit(nick=new_nick, reason="Member entered AFK mode")
                 nick_changed = True
-        except (discord.Forbidden, discord.HTTPException):
-            nick_changed = False
+            except (discord.Forbidden, discord.HTTPException) as e:
+                print(f"[AFK] Could not add [AFK] nick for {member} ({member.id}) in {guild.id}: {e}")
+                nick_changed = False
+        elif not nick_changed:
+            # Nickname already starts with [AFK] (e.g. stale cache or repeated /afk) — still revert it on return
+            nick_changed = True
 
         db.afk_data[gid][uid] = {
             "reason": reason,
             "time": now,
             "original_nick": original_nick,
             "nick_changed": nick_changed,
-            "mentions": []
+            "mentions": preserved_mentions,
         }
         db.save_data()
 
@@ -137,13 +165,32 @@ class AFKCog(commands.Cog, name="AFK"):
                 original_nick = afk_info.get("original_nick")
                 nick_changed = afk_info.get("nick_changed", False)
 
-                # Revert nickname if we altered it
-                if nick_changed:
-                    try:
-                        # If original_nick was None, passing None removes guild nickname
-                        await message.author.edit(nick=original_nick, reason="Member returned from AFK")
-                    except (discord.Forbidden, discord.HTTPException):
-                        pass
+                # Revert nickname if we altered it OR if current nick still carries [AFK]
+                current_nick = message.author.nick
+                has_afk_prefix = bool(isinstance(current_nick, str) and _AFK_PREFIX_RE.match(current_nick))
+                if nick_changed or has_afk_prefix:
+                    restore_nick = original_nick
+                    if isinstance(restore_nick, str) and _AFK_PREFIX_RE.match(restore_nick):
+                        restore_nick = _strip_afk_prefix(restore_nick)
+                    elif restore_nick is None and has_afk_prefix and not nick_changed:
+                        stripped = _strip_afk_prefix(current_nick)
+                        base_name = getattr(message.author, "global_name", None) or message.author.name
+                        restore_nick = None if (not stripped or stripped == base_name or stripped == message.author.name) else stripped
+                    # Try once immediately, and retry once on transient HTTP 429/5xx errors
+                    for attempt in range(2):
+                        try:
+                            await message.author.edit(nick=restore_nick, reason="Member returned from AFK")
+                            break
+                        except discord.Forbidden:
+                            print(f"[AFK] Forbidden reverting nick for {message.author} ({message.author.id}) in {gid}")
+                            break
+                        except discord.HTTPException as e:
+                            if attempt == 0 and (e.status == 429 or e.status >= 500):
+                                retry_wait = min(float(getattr(e, "retry_after", 0.6) or 0.6), 2.0)
+                                await asyncio.sleep(retry_wait)
+                                continue
+                            print(f"[AFK] HTTPException reverting nick for {message.author} ({message.author.id}) in {gid}: {e}")
+                            break
 
                 # Compile missed mentions (clean & compact, no message snippets)
                 missed_mentions = afk_info.get("mentions", [])
