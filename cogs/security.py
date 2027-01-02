@@ -805,9 +805,12 @@ class Security(commands.Cog):
             mentionable=False,
             reason="Friday Quarantine Hold role (auto-created)",
         )
-        # Apply deny overwrites to ALL channels (lightly paced so zero 429 storm).
+        # Apply deny overwrites to ALL channels except the configured #quarantine appeal room (lightly paced).
+        q_ch_id = str(db.data.get("quarantine_channel_ids", {}).get(gid, ""))
         deny_ow = self._quarantine_deny_overwrite()
         for idx, ch in enumerate(list(guild.channels)):
+            if q_ch_id and str(ch.id) == q_ch_id:
+                continue
             try:
                 await ch.set_permissions(q_role, overwrite=deny_ow, reason="Friday Quarantine Hold lockdown")
             except Exception:
@@ -817,6 +820,121 @@ class Security(commands.Cog):
         q_map[gid] = str(q_role.id)
         db.save_data()
         return q_role
+
+    @staticmethod
+    def _quarantine_room_allow_overwrite() -> discord.PermissionOverwrite:
+        return discord.PermissionOverwrite(
+            view_channel=True,
+            send_messages=True,
+            read_message_history=True,
+            embed_links=False,
+            attach_files=False,
+            mention_everyone=False,
+            add_reactions=False,
+        )
+
+    async def _get_or_create_quarantine_channel(self, guild: discord.Guild, q_role: Optional[discord.Role] = None) -> Optional[discord.TextChannel]:
+        """Fetch the configured #quarantine appeal room, or auto-create a private one visible only to Quarantined + staff."""
+        gid = str(guild.id)
+        qc_map = db.data.setdefault("quarantine_channel_ids", {})
+        cid = qc_map.get(gid)
+        if cid and str(cid).isdigit():
+            ch = guild.get_channel(int(cid))
+            if isinstance(ch, discord.TextChannel):
+                return ch
+        existing = discord.utils.get(guild.text_channels, name="quarantine")
+        if existing:
+            qc_map[gid] = str(existing.id)
+            db.save_data()
+            if q_role:
+                try:
+                    await existing.set_permissions(guild.default_role, view_channel=False, reason="Friday Quarantine room privacy")
+                    await existing.set_permissions(q_role, overwrite=self._quarantine_room_allow_overwrite(), reason="Friday Quarantine room access")
+                except Exception:
+                    pass
+            return existing
+        if not q_role:
+            return None
+        try:
+            ows = {
+                guild.default_role: discord.PermissionOverwrite(view_channel=False),
+                q_role: self._quarantine_room_allow_overwrite(),
+            }
+            if guild.me:
+                ows[guild.me] = discord.PermissionOverwrite(
+                    view_channel=True, send_messages=True, manage_channels=True,
+                    embed_links=True, read_message_history=True,
+                )
+            new_ch = await guild.create_text_channel(
+                name="quarantine",
+                overwrites=ows,
+                topic="Private Quarantine Hold room — only quarantined members and server owners/staff can see this channel.",
+                reason="Friday Quarantine Hold room (auto-created)",
+            )
+            qc_map[gid] = str(new_ch.id)
+            db.save_data()
+            return new_ch
+        except Exception as e:
+            print(f"[Security] Could not auto-create #quarantine in '{guild.name}': {e}")
+            return None
+
+    async def _notify_quarantine_event(self, guild: discord.Guild, member: discord.Member, actor_id: int, reason: str, q_ch: Optional[discord.TextChannel]):
+        """Notifies #quarantine room, #audit-antinuke log, and Server Owner DM whenever someone is quarantined."""
+        actor_txt = f"<@{actor_id}> (`{actor_id}`)" if actor_id else "Friday Security System"
+        ts = discord.utils.utcnow()
+
+        # 1. Post notice inside #quarantine room (so the quarantined member sees why they're locked)
+        if q_ch:
+            try:
+                room_emb = discord.Embed(
+                    title="🔒 You Have Been Placed in Quarantine Hold",
+                    description=(
+                        f"{member.mention}, all other server channels are temporarily hidden from you.\n\n"
+                        f"**Reason:** {reason}\n"
+                        f"**Action By:** {actor_txt}\n\n"
+                        "Please wait here for the Server Owner or security staff to review your case."
+                    ),
+                    color=discord.Color.orange(),
+                    timestamp=ts,
+                )
+                await q_ch.send(content=member.mention, embed=room_emb, allowed_mentions=discord.AllowedMentions(users=True, everyone=False, roles=False))
+            except Exception as e:
+                print(f"[Security] Could not post in #quarantine: {e}")
+
+        # 2. Log to #audit-antinuke
+        log_emb = discord.Embed(
+            title="🔒 Member Quarantined",
+            description=(
+                f"**Member:** {member.mention} (`{member.id}`)\n"
+                f"**Action By:** {actor_txt}\n"
+                f"**Reason:** {reason}\n"
+                f"**Quarantine Room:** {q_ch.mention if q_ch else 'Not created (check Manage Channels perm)'}"
+            ),
+            color=discord.Color.orange(),
+            timestamp=ts,
+        )
+        try:
+            await self.log_security_event(guild, "audit-antinuke", log_emb)
+        except Exception:
+            pass
+
+        # 3. Always notify Server Owner DM (avoid DMing owner if they personally ran !quarantine)
+        if guild.owner and guild.owner.id != actor_id:
+            try:
+                dm_emb = discord.Embed(
+                    title=f"🔒 Quarantine Alert — {guild.name}",
+                    description=(
+                        f"**Member:** {member} (`{member.id}`)\n"
+                        f"**Action By:** {actor_txt}\n"
+                        f"**Reason:** {reason}\n"
+                        f"**Room:** {q_ch.mention if q_ch else '#quarantine (not created)'}"
+                    ),
+                    color=discord.Color.orange(),
+                    timestamp=ts,
+                )
+                await guild.owner.send(embed=dm_emb)
+            except Exception:
+                pass
 
     async def quarantine_member(self, guild: discord.Guild, member: discord.Member, actor_id: int = 0, reason: str = "Security Quarantine Hold") -> tuple[bool, str]:
         """Saves & strips a member's removable roles and places them under a locked Quarantine Hold."""
@@ -860,6 +978,9 @@ class Security(commands.Cog):
             await member.edit(roles=new_roles, reason=f"Quarantine Hold: {reason[:200]}")
             if is_new_hold:
                 db.save_data()
+            q_ch = await self._get_or_create_quarantine_channel(guild, q_role)
+            if is_new_hold:
+                await self._notify_quarantine_event(guild, member, actor_id, reason, q_ch)
             return True, ""
         except discord.Forbidden:
             if is_new_hold:
@@ -892,6 +1013,16 @@ class Security(commands.Cog):
         await member.edit(roles=final_roles, reason=f"Quarantine Released: {reason[:200]}")
         holds.pop(uid, None)
         db.save_data()
+        try:
+            rel_emb = discord.Embed(
+                title="🔓 Member Released from Quarantine",
+                description=f"**Member:** {member.mention} (`{member.id}`)\n**Roles Restored:** `{len(restore_roles)}`\n**Reason:** {reason}",
+                color=discord.Color.green(),
+                timestamp=discord.utils.utcnow(),
+            )
+            await self.log_security_event(guild, "audit-antinuke", rel_emb)
+        except Exception:
+            pass
         return True, len(restore_roles)
 
     @commands.command(name="quarantine")
@@ -921,7 +1052,41 @@ class Security(commands.Cog):
             except Exception:
                 pass
         case_bit = f" (Case `#{cid}`)" if cid else ""
-        await ctx.reply(f"Placed {member.mention} under **Quarantine Hold**{case_bit}. Their roles are saved and protected from unauthorized tampering.", mention_author=False)
+        q_cid = db.data.get("quarantine_channel_ids", {}).get(str(ctx.guild.id))
+        q_ch_txt = f" • Room: <#{q_cid}>" if q_cid and str(q_cid).isdigit() else ""
+        await ctx.reply(f"Placed {member.mention} under **Quarantine Hold**{case_bit}{q_ch_txt}. Their roles are saved and protected from unauthorized tampering.", mention_author=False)
+
+    @commands.command(name="quarantinechannel", aliases=["qchannel", "setquarantine"])
+    async def prefix_quarantine_channel(self, ctx: commands.Context, target: str = "auto"):
+        """Set or auto-create the private #quarantine room visible only to Quarantined members & staff."""
+        if not ctx.guild:
+            return
+        if not await self._can_manage_quarantine(ctx.guild, ctx.author):
+            return await ctx.reply("Only the **Server Owner**, **Bot Owner**, or **whitelisted security Administrators** can configure the Quarantine channel.", mention_author=False)
+        q_role = await self._get_or_create_quarantine_role(ctx.guild)
+        gid = str(ctx.guild.id)
+        qc_map = db.data.setdefault("quarantine_channel_ids", {})
+
+        if target.strip().lower() in ("auto", "create", "new"):
+            q_ch = await self._get_or_create_quarantine_channel(ctx.guild, q_role)
+            if not q_ch:
+                return await ctx.reply("❌ Could not create `#quarantine` (check Friday's **Manage Channels** permission).", mention_author=False)
+            return await ctx.reply(f"🔒 Quarantine room is ready: {q_ch.mention} (only `Quarantined` members + Owner/staff can see it).", mention_author=False)
+
+        raw_cid = target.strip().replace("<#", "").replace(">", "")
+        ch = ctx.guild.get_channel(int(raw_cid)) if raw_cid.isdigit() else discord.utils.get(ctx.guild.text_channels, name=target.strip().lstrip("#").lower())
+        if not isinstance(ch, discord.TextChannel):
+            return await ctx.reply("❌ Please mention a valid text channel (e.g. `!qchannel #quarantine`) or use `!qchannel auto`.", mention_author=False)
+        try:
+            await ch.set_permissions(ctx.guild.default_role, view_channel=False, reason="Friday Quarantine room privacy")
+            await ch.set_permissions(q_role, overwrite=self._quarantine_room_allow_overwrite(), reason="Friday Quarantine room access")
+            if ctx.guild.me:
+                await ch.set_permissions(ctx.guild.me, view_channel=True, send_messages=True, embed_links=True, read_message_history=True, reason="Friday Quarantine room access")
+        except Exception as e:
+            return await ctx.reply(f"❌ Failed to configure permissions on {ch.mention}: `{e}`", mention_author=False)
+        qc_map[gid] = str(ch.id)
+        db.save_data()
+        await ctx.reply(f"🔒 Set {ch.mention} as the **Quarantine room**! Hidden from `@everyone`; only `Quarantined` members + Owner/staff can see & chat there (no links/files/pings).", mention_author=False)
 
     @commands.command(name="unquarantine")
     async def prefix_unquarantine(self, ctx: commands.Context, member: discord.Member, *, reason: str = "Released by staff."):
@@ -2241,9 +2406,10 @@ class Security(commands.Cog):
                 ))
             return
 
-        # Keep Quarantine Hold deny overwrites synced onto newly created channels (bursts already returned above)
+        # Keep Quarantine Hold deny overwrites synced onto newly created channels (skip the #quarantine appeal room!)
         q_rid = db.data.get("quarantine_role_ids", {}).get(gid)
-        if q_rid and str(q_rid).isdigit():
+        q_ch_id = str(db.data.get("quarantine_channel_ids", {}).get(gid, ""))
+        if q_rid and str(q_rid).isdigit() and (not q_ch_id or str(channel.id) != q_ch_id):
             q_role = guild.get_role(int(q_rid))
             if q_role:
                 try:
