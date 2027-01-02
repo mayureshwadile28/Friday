@@ -1725,7 +1725,7 @@ ABSOLUTE BAN ON PARROTING & PROMPT INJECTIONS:
                                 g_choices = g_data.get("choices", [])
                                 if g_choices and "message" in g_choices[0]:
                                     msg_obj = g_choices[0]["message"]
-                                    g_content = msg_obj.get("content") or msg_obj.get("reasoning")
+                                    g_content = msg_obj.get("content") if json_mode else (msg_obj.get("content") or msg_obj.get("reasoning"))
                                     if g_content and len(str(g_content).strip()) > 0:
                                         return str(g_content).strip()
                             else:
@@ -1742,7 +1742,7 @@ ABSOLUTE BAN ON PARROTING & PROMPT INJECTIONS:
                                             record_llm_telemetry("Groq", g_model, g_data2.get("usage"), dict(g_resp2.headers), success=True)
                                             ch2 = g_data2.get("choices", [])
                                             if ch2 and "message" in ch2[0]:
-                                                c2 = ch2[0]["message"].get("content") or ch2[0]["message"].get("reasoning")
+                                                c2 = ch2[0]["message"].get("content")
                                                 if c2 and str(c2).strip():
                                                     return str(c2).strip()
                     except Exception as g_err:
@@ -1815,6 +1815,22 @@ ABSOLUTE BAN ON PARROTING & PROMPT INJECTIONS:
                             else:
                                 err_txt = await resp.text()
                                 print(f"[AIChat Google AI Studio Native] HTTP {resp.status} on {model_id}: {err_txt}")
+                                if json_mode and resp.status == 400 and "responseMimeType" in gen_cfg:
+                                    native_retry = dict(native_payload)
+                                    retry_cfg = dict(gen_cfg)
+                                    retry_cfg.pop("responseMimeType", None)
+                                    native_retry["generationConfig"] = retry_cfg
+                                    async with session.post(native_url, json=native_retry, timeout=aiohttp.ClientTimeout(total=25)) as resp2:
+                                        if resp2.status == 200:
+                                            data2 = await resp2.json()
+                                            cands2 = data2.get("candidates", [])
+                                            if cands2 and "content" in cands2[0]:
+                                                parts2 = cands2[0]["content"].get("parts", [])
+                                                text2 = "".join(p.get("text", "") for p in parts2 if "text" in p).strip()
+                                                if text2:
+                                                    usage_meta2 = data2.get("usageMetadata", {})
+                                                    record_llm_telemetry("Google Gemini", model_id, {"prompt_tokens": usage_meta2.get("promptTokenCount", 0), "completion_tokens": usage_meta2.get("candidatesTokenCount", 0), "total_tokens": usage_meta2.get("totalTokenCount", 0)}, dict(resp2.headers), success=True)
+                                                    return text2
                     except Exception as gm_native_err:
                         print(f"[AIChat Google AI Studio Native] Error on {model_id}: {gm_native_err}")
 
@@ -1846,6 +1862,18 @@ ABSOLUTE BAN ON PARROTING & PROMPT INJECTIONS:
                                         return str(gm_content).strip()
                             else:
                                 record_llm_telemetry("Google Gemini", model_id, None, None, success=False)
+                                if json_mode and gm_resp.status == 400 and "response_format" in gm_payload:
+                                    gm_retry = dict(gm_payload)
+                                    gm_retry.pop("response_format", None)
+                                    async with session.post(GOOGLE_AI_URL, headers=gemini_headers, json=gm_retry) as gm_resp2:
+                                        if gm_resp2.status == 200:
+                                            gm_data2 = await gm_resp2.json()
+                                            record_llm_telemetry("Google Gemini", model_id, gm_data2.get("usage"), dict(gm_resp2.headers), success=True)
+                                            ch2 = gm_data2.get("choices", [])
+                                            if ch2 and "message" in ch2[0]:
+                                                c2 = ch2[0]["message"].get("content")
+                                                if c2 and str(c2).strip():
+                                                    return str(c2).strip()
                     except Exception as gm_err:
                         print(f"[AIChat Google AI Studio Engine] Error on {model_id}: {gm_err}")
                         continue
@@ -1898,6 +1926,19 @@ ABSOLUTE BAN ON PARROTING & PROMPT INJECTIONS:
                                                 continue
                                             return content_str
                                     continue
+                                elif resp.status == 400 and json_mode and "response_format" in payload:
+                                    retry_payload = dict(payload)
+                                    retry_payload.pop("response_format", None)
+                                    async with session.post(OPENROUTER_URL, headers=headers, json=retry_payload) as resp2:
+                                        if resp2.status == 200:
+                                            data2 = await resp2.json()
+                                            record_llm_telemetry("OpenRouter", model_id, data2.get("usage"), dict(resp2.headers), success=True)
+                                            ch2 = data2.get("choices", [])
+                                            if ch2 and "message" in ch2[0]:
+                                                c2 = ch2[0]["message"].get("content")
+                                                if c2 and str(c2).strip():
+                                                    return str(c2).strip()
+                                    continue
                                 elif resp.status == 429:
                                     err_body = await resp.text()
                                     if "free-models-per-day" in err_body:
@@ -1930,6 +1971,10 @@ ABSOLUTE BAN ON PARROTING & PROMPT INJECTIONS:
                     clean_res = strip_llm_reasoning(result)
                     if clean_res:
                         return clean_res
+
+        if json_mode:
+            print(f"[AIChat JSON Mode] All providers failed (daily_limit_hit={daily_limit_hit}). Returning None.")
+            return None
 
         if daily_limit_hit:
             return (
@@ -2249,12 +2294,23 @@ ABSOLUTE BAN ON PARROTING & PROMPT INJECTIONS:
             return
 
         # 3. Nickname Change Command Bypass: @Friday @User New Nickname OR @Friday nick @User
-        # Handled specifically by cogs/moderation.py
+        # Handled specifically by cogs/moderation.py — but do NOT swallow Friday Pilot commands from authorized owners!
         parts = content.split()
         if is_mentioning_friday and len(parts) >= 2:
             if re.match(r'^<@!?\d+>$', parts[0]):
                 if re.match(r'^<@!?\d+>$', parts[1]) and "?" not in content:
-                    return
+                    _allow_nick_bypass = True
+                    if message.guild is not None:
+                        try:
+                            from agent_beta import is_agent_beta_authorized, looks_like_agent_beta_request
+                            if is_agent_beta_authorized(message.author, message.guild):
+                                _rest = re.sub(r'<@!?' + str(bot_id) + r'>', '', content).strip()
+                                if looks_like_agent_beta_request(_rest, has_active_session=False):
+                                    _allow_nick_bypass = False
+                        except Exception:
+                            pass
+                    if _allow_nick_bypass:
+                        return
                 if parts[1].lower() in ("nick", "setnick", "nickname", "resetnick"):
                     return
 
