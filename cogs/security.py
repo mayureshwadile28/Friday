@@ -763,13 +763,44 @@ class Security(commands.Cog):
     @staticmethod
     def _quarantine_deny_overwrite() -> discord.PermissionOverwrite:
         return discord.PermissionOverwrite(
+            view_channel=False,
+            read_messages=False,
             send_messages=False,
             add_reactions=False,
+            connect=False,
             speak=False,
+            stream=False,
             create_public_threads=False,
             create_private_threads=False,
             send_messages_in_threads=False,
         )
+
+    async def _sync_quarantine_overwrites(self, guild: discord.Guild, q_role: discord.Role, q_ch: Optional[discord.TextChannel] = None, *, only_missing: bool = False) -> int:
+        """Hides every channel (text, voice, stage, forum, category) from `q_role` EXCEPT `q_ch`."""
+        q_ch_id = str(q_ch.id) if q_ch else str(db.data.get("quarantine_channel_ids", {}).get(str(guild.id), ""))
+        deny_ow = self._quarantine_deny_overwrite()
+        updated = 0
+        for ch in list(guild.channels):
+            if q_ch_id and str(ch.id) == q_ch_id:
+                continue
+            if only_missing:
+                cur_ow = ch.overwrites_for(q_role)
+                if cur_ow.view_channel is False and cur_ow.send_messages is False and cur_ow.connect is False:
+                    continue
+            try:
+                await ch.set_permissions(q_role, overwrite=deny_ow, reason="Friday Quarantine Hold: hide all channels")
+                updated += 1
+            except Exception:
+                pass
+            if updated > 0 and updated % 15 == 0:
+                await asyncio.sleep(0.2)
+        if q_ch:
+            try:
+                await q_ch.set_permissions(guild.default_role, view_channel=False, reason="Friday Quarantine room privacy")
+                await q_ch.set_permissions(q_role, overwrite=self._quarantine_room_allow_overwrite(), reason="Friday Quarantine room access")
+            except Exception:
+                pass
+        return updated
 
     async def _can_manage_quarantine(self, guild: discord.Guild, author) -> bool:
         """Only Server Owner, Bot Owner, or whitelisted security Administrators may quarantine/unquarantine."""
@@ -806,18 +837,9 @@ class Security(commands.Cog):
             mentionable=False,
             reason="Friday Quarantine Hold role (auto-created)",
         )
-        # Apply deny overwrites to ALL channels except the configured #quarantine appeal room (lightly paced).
-        q_ch_id = str(db.data.get("quarantine_channel_ids", {}).get(gid, ""))
-        deny_ow = self._quarantine_deny_overwrite()
-        for idx, ch in enumerate(list(guild.channels)):
-            if q_ch_id and str(ch.id) == q_ch_id:
-                continue
-            try:
-                await ch.set_permissions(q_role, overwrite=deny_ow, reason="Friday Quarantine Hold lockdown")
-            except Exception:
-                pass
-            if (idx + 1) % 15 == 0:
-                await asyncio.sleep(0.2)
+        # Hide ALL channels except the configured #quarantine appeal room (lightly paced).
+        q_ch = await self._get_or_create_quarantine_channel(guild, q_role)
+        await self._sync_quarantine_overwrites(guild, q_role, q_ch, only_missing=False)
         q_map[gid] = str(q_role.id)
         db.save_data()
         return q_role
@@ -974,6 +996,26 @@ class Security(commands.Cog):
             if r.is_default() or r.managed or (guild.me and r >= guild.me.top_role and r.id != q_role.id)
         ]
         holds = db.data.setdefault("quarantine_holds", {}).setdefault(gid, {})
+        # Ensure every channel except #quarantine hides view_channel/connect/send_messages for q_role
+        q_ch = await self._get_or_create_quarantine_channel(guild, q_role)
+        await self._sync_quarantine_overwrites(guild, q_role, q_ch, only_missing=True)
+
+        # Apply temporary member-level deny on any channel where an unremovable managed/higher role explicitly allows view/connect
+        member_deny_chs = []
+        keep_non_default = [r for r in keep if not r.is_default()]
+        if keep_non_default:
+            deny_ow = self._quarantine_deny_overwrite()
+            q_ch_id = str(q_ch.id) if q_ch else ""
+            for ch in list(guild.channels):
+                if q_ch_id and str(ch.id) == q_ch_id:
+                    continue
+                if any(ch.overwrites_for(kr).view_channel is True or ch.overwrites_for(kr).connect is True for kr in keep_non_default):
+                    try:
+                        await ch.set_permissions(member, overwrite=deny_ow, reason="Quarantine Hold: override unremovable role access")
+                        member_deny_chs.append(str(ch.id))
+                    except Exception:
+                        pass
+
         # Preserve original saved roles if re-quarantining after an unauthorized tamper attempt
         is_new_hold = uid not in holds
         if is_new_hold:
@@ -983,14 +1025,24 @@ class Security(commands.Cog):
                 "at": time.time(),
                 "reason": str(reason)[:250],
                 "q_role_id": str(q_role.id),
+                "member_deny_chs": member_deny_chs,
             }
+        elif member_deny_chs:
+            existing_mchs = set(holds[uid].get("member_deny_chs", []))
+            existing_mchs.update(member_deny_chs)
+            holds[uid]["member_deny_chs"] = list(existing_mchs)
 
         new_roles = list({r.id: r for r in (keep + [q_role])}.values())
         try:
             await member.edit(roles=new_roles, reason=f"Quarantine Hold: {reason[:200]}")
+            # Disconnect immediately if member is currently sitting in any Voice / Stage channel
+            if getattr(member, "voice", None) and member.voice.channel:
+                try:
+                    await member.move_to(None, reason=f"Quarantine Hold: {reason[:200]}")
+                except Exception:
+                    pass
             if is_new_hold:
                 db.save_data()
-            q_ch = await self._get_or_create_quarantine_channel(guild, q_role)
             if is_new_hold:
                 await self._notify_quarantine_event(guild, member, actor_id, reason, q_ch)
             return True, ""
@@ -1023,6 +1075,15 @@ class Security(commands.Cog):
         keep = [r for r in member.roles if r != q_role]
         final_roles = list({r.id: r for r in (keep + restore_roles)}.values())
         await member.edit(roles=final_roles, reason=f"Quarantine Released: {reason[:200]}")
+        # Clean up any temporary member-level deny overwrites created for unremovable managed/higher roles
+        for ch_id_s in entry.get("member_deny_chs", []):
+            if str(ch_id_s).isdigit():
+                d_ch = guild.get_channel(int(ch_id_s))
+                if d_ch:
+                    try:
+                        await d_ch.set_permissions(member, overwrite=None, reason=f"Quarantine Released: {reason[:200]}")
+                    except Exception:
+                        pass
         holds.pop(uid, None)
         db.save_data()
         try:
@@ -1083,7 +1144,8 @@ class Security(commands.Cog):
             q_ch = await self._get_or_create_quarantine_channel(ctx.guild, q_role)
             if not q_ch:
                 return await ctx.reply("❌ Could not create `#quarantine` (check Friday's **Manage Channels** permission).", mention_author=False)
-            return await ctx.reply(f"🔒 Quarantine room is ready: {q_ch.mention} (only `Quarantined` members + Owner/staff can see it).", mention_author=False)
+            await self._sync_quarantine_overwrites(ctx.guild, q_role, q_ch, only_missing=False)
+            return await ctx.reply(f"🔒 Quarantine room is ready: {q_ch.mention} — **all other channels & VCs are now hidden** from `Quarantined` members!", mention_author=False)
 
         raw_cid = target.strip().replace("<#", "").replace(">", "")
         ch = ctx.guild.get_channel(int(raw_cid)) if raw_cid.isdigit() else discord.utils.get(ctx.guild.text_channels, name=target.strip().lstrip("#").lower())
@@ -1098,7 +1160,8 @@ class Security(commands.Cog):
             return await ctx.reply(f"❌ Failed to configure permissions on {ch.mention}: `{e}`", mention_author=False)
         qc_map[gid] = str(ch.id)
         db.save_data()
-        await ctx.reply(f"🔒 Set {ch.mention} as the **Quarantine room**! Hidden from `@everyone`; only `Quarantined` members + Owner/staff can see & chat there (no links/files/pings).", mention_author=False)
+        await self._sync_quarantine_overwrites(ctx.guild, q_role, ch, only_missing=False)
+        await ctx.reply(f"🔒 Set {ch.mention} as the **Quarantine room**! All other channels & VCs are now hidden — only {ch.mention} is visible to `Quarantined` members (no links/files/pings).", mention_author=False)
 
     @commands.command(name="unquarantine")
     async def prefix_unquarantine(self, ctx: commands.Context, member: discord.Member, *, reason: str = "Released by staff."):
