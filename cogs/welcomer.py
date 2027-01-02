@@ -1277,14 +1277,14 @@ class WelcomerCog(commands.Cog, name="Welcomer"):
                             elif img_url and (img_url.startswith("http://") or img_url.startswith("https://")):
                                 embed.set_image(url=img_url)
 
-                            send_kwargs = {"content": content, "embed": embed} if content else {"embed": embed}
+                            send_kwargs = {"content": content, "embed": embed, "allowed_mentions": discord.AllowedMentions(everyone=False, roles=False, users=True)} if content else {"embed": embed, "allowed_mentions": discord.AllowedMentions(everyone=False, roles=False, users=True)}
                             if discord_file:
                                 send_kwargs["file"] = discord_file
                             await target_channel.send(**send_kwargs)
                             print(f"✅ [Welcomer] Successfully delivered welcome card for {member} in #{target_channel.name} ({member.guild.name})")
                         else:
                             text = format_welcome_text(cfg.get("message", DEFAULT_WELCOME_MSG), member, member.guild, target_channel)
-                            await target_channel.send(content=text)
+                            await target_channel.send(content=text, allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True))
                             print(f"✅ [Welcomer] Successfully delivered plain welcome text for {member} in #{target_channel.name} ({member.guild.name})")
                     except Exception as e:
                         print(f"❌ [Welcomer] Error delivering server join greeting in {member.guild.name}: {e}")
@@ -1416,14 +1416,14 @@ class WelcomerCog(commands.Cog, name="Welcomer"):
                 elif img_url and (img_url.startswith("http://") or img_url.startswith("https://")):
                     embed.set_image(url=img_url)
 
-                send_kwargs = {"content": content, "embed": embed} if content else {"embed": embed}
+                send_kwargs = {"content": content, "embed": embed, "allowed_mentions": discord.AllowedMentions(everyone=False, roles=False, users=True)} if content else {"embed": embed, "allowed_mentions": discord.AllowedMentions(everyone=False, roles=False, users=True)}
                 if discord_file:
                     send_kwargs["file"] = discord_file
                 await target_channel.send(**send_kwargs)
                 print(f"✅ [Welcomer] Successfully delivered farewell card for {member} in #{target_channel.name} ({member.guild.name})")
             else:
                 text = format_farewell_text(cfg.get("message", DEFAULT_FAREWELL_MSG), member, member.guild, target_channel, cfg.get("identifier_mode", "name"))
-                await target_channel.send(content=text)
+                await target_channel.send(content=text, allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True))
                 print(f"✅ [Welcomer] Successfully delivered plain farewell text for {member} in #{target_channel.name} ({member.guild.name})")
         except Exception as e:
             print(f"❌ [Welcomer] Error delivering server leave farewell in {member.guild.name}: {e}")

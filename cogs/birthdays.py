@@ -214,7 +214,7 @@ class ConfirmBirthdayRemoveView(discord.ui.View):
 
         # Remove birthday role if assigned
         cfg = db.birthdays_config.get(self.guild_id, {})
-        role_id = cfg.get("birthday_role_id")
+        role_id = cfg.get("role_id") or cfg.get("birthday_role_id")
         if role_id and interaction.guild:
             try:
                 role = interaction.guild.get_role(int(role_id))
@@ -510,10 +510,11 @@ class BirthdaysCog(commands.Cog, name="Birthdays"):
         footer_text = cfg.get("embed_footer", "Friday Birthday Engine • Wish them in chat!")
         embed.set_footer(text=footer_text, icon_url=guild.icon.url if guild.icon else None)
 
+        safe_mentions = discord.AllowedMentions(everyone=bool(cfg.get("ping_everyone", False)), roles=False, users=True)
         if discord_file:
-            await channel.send(content=header_text, embed=embed, file=discord_file)
+            await channel.send(content=header_text, embed=embed, file=discord_file, allowed_mentions=safe_mentions)
         else:
-            await channel.send(content=header_text, embed=embed)
+            await channel.send(content=header_text, embed=embed, allowed_mentions=safe_mentions)
 
     # ─────────────────────────────────────────────────────────────
     # Member Departure Listener
@@ -530,11 +531,7 @@ class BirthdaysCog(commands.Cog, name="Birthdays"):
             del guild_bds[uid]
             purged = True
 
-        restricted = db.birthdays_restricted.get(gid, [])
-        if uid in restricted:
-            restricted.remove(uid)
-            purged = True
-
+        # NOTE: Intentionally keep `birthdays_restricted` across leave/rejoin so lockouts cannot be bypassed!
         active_roles = db.data.get("birthday_active_roles", {}).get(gid, {})
         if uid in active_roles:
             active_roles.pop(uid, None)
@@ -555,6 +552,8 @@ class BirthdaysCog(commands.Cog, name="Birthdays"):
     @birthday_group.command(name="toggle", description="Quickly enable or disable the birthday celebration engine in this server.")
     @app_commands.default_permissions(administrator=True)
     async def birthday_toggle(self, interaction: discord.Interaction):
+        if not await ensure_admin_or_owner(interaction):
+            return
         guild = interaction.guild
         gid = str(guild.id)
         cfg = db.birthdays_config.setdefault(gid, {})
@@ -583,6 +582,8 @@ class BirthdaysCog(commands.Cog, name="Birthdays"):
         wish_channel: discord.TextChannel,
         birthday_role: Optional[discord.Role] = None
     ):
+        if not await ensure_admin_or_owner(interaction):
+            return
         guild = interaction.guild
         gid = str(guild.id)
         cfg = db.birthdays_config.setdefault(gid, {})

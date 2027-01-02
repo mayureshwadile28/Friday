@@ -10,8 +10,19 @@ class AntiAbuse(commands.Cog):
 
     anti_abuse_group = app_commands.Group(name="anti_abuse", description="Manage server word filter and whitelists", default_permissions=discord.Permissions(manage_messages=True))
 
+    def _can_manage_abuse(self, interaction: discord.Interaction) -> bool:
+        if not interaction.guild:
+            return False
+        return bool(
+            interaction.user.id == interaction.guild.owner_id
+            or interaction.user.guild_permissions.manage_messages
+            or interaction.user.guild_permissions.administrator
+        )
+
     @anti_abuse_group.command(name="add", description="Add bad words to the filter, separated by commas.")
     async def anti_abuse_add(self, interaction: discord.Interaction, words: str):
+        if not self._can_manage_abuse(interaction):
+            return await interaction.response.send_message("❌ You need **Manage Messages** inside a server to manage the word filter.", ephemeral=True)
         gid = str(interaction.guild.id)
         if gid not in db.banned_words:
             db.banned_words[gid] = []
@@ -30,6 +41,8 @@ class AntiAbuse(commands.Cog):
 
     @anti_abuse_group.command(name="remove", description="Remove a specific word from the filter.")
     async def anti_abuse_remove(self, interaction: discord.Interaction, word: str):
+        if not self._can_manage_abuse(interaction):
+            return await interaction.response.send_message("❌ You need **Manage Messages** inside a server to manage the word filter.", ephemeral=True)
         gid = str(interaction.guild.id)
         if gid not in db.banned_words or not db.banned_words[gid]:
             embed = discord.Embed(
@@ -61,6 +74,8 @@ class AntiAbuse(commands.Cog):
 
     @anti_abuse_group.command(name="list", description="View all currently banned words in the server's filter.")
     async def anti_abuse_list(self, interaction: discord.Interaction):
+        if not self._can_manage_abuse(interaction):
+            return await interaction.response.send_message("❌ You need **Manage Messages** inside a server to view the word filter.", ephemeral=True)
         gid = str(interaction.guild.id)
         word_list = db.banned_words.get(gid, [])
         
@@ -74,11 +89,15 @@ class AntiAbuse(commands.Cog):
             return
             
         words_formatted = ", ".join(f"`{w}`" for w in word_list)
+        if len(words_formatted) > 4090:
+            words_formatted = words_formatted[:4087] + "..."
         embed = discord.Embed(title="✔ Anti-Abuse Word List", description=words_formatted, color=0x2b2d31)
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
     @anti_abuse_group.command(name="whitelist_add", description="Make a user IMMUNE to the word filter.")
     async def anti_abuse_whitelist_add(self, interaction: discord.Interaction, user: discord.Member):
+        if not self._can_manage_abuse(interaction):
+            return await interaction.response.send_message("❌ You need **Manage Messages** inside a server to update the whitelist.", ephemeral=True)
         gid = str(interaction.guild.id)
         if gid not in db.abuse_whitelist:
             db.abuse_whitelist[gid] = []
@@ -102,9 +121,13 @@ class AntiAbuse(commands.Cog):
 
     @anti_abuse_group.command(name="whitelist_remove", description="Remove a user's immunity to the word filter.")
     async def anti_abuse_whitelist_remove(self, interaction: discord.Interaction, user: discord.Member):
+        if not self._can_manage_abuse(interaction):
+            return await interaction.response.send_message("❌ You need **Manage Messages** inside a server to update the whitelist.", ephemeral=True)
         gid = str(interaction.guild.id)
-        if gid in db.abuse_whitelist and user.id in db.abuse_whitelist[gid]:
-            db.abuse_whitelist[gid].remove(user.id)
+        wl_list = db.abuse_whitelist.get(gid, [])
+        matches = [x for x in wl_list if str(x) == str(user.id)]
+        if matches:
+            db.abuse_whitelist[gid] = [x for x in wl_list if str(x) != str(user.id)]
             db.save_data()
             embed = discord.Embed(
                 title="✔ Whitelist Updated",
@@ -158,14 +181,17 @@ class AntiAbuse(commands.Cog):
 
         gid = str(message.guild.id)
         word_list = db.banned_words.get(gid, [])
-        content_lower = message.content.lower()
+        content_lower = re.sub(r"[\u200b-\u200f\u2060\ufeff]", "", (message.content or "")).lower()
         
         triggered_word = None
         for word in word_list:
-            if not word or not str(word).strip():
+            w = str(word or "").strip().lower()
+            if not w:
                 continue
-            if re.search(rf'\b{re.escape(str(word).strip())}\b', content_lower):
-                triggered_word = word
+            lb = r"\b" if w[0].isalnum() else ""
+            rb = r"\b" if w[-1].isalnum() else ""
+            if re.search(f"{lb}{re.escape(w)}{rb}", content_lower):
+                triggered_word = w
                 break
         
         if triggered_word:
@@ -198,7 +224,7 @@ class AntiAbuse(commands.Cog):
                         embed.add_field(name="Channel", value=message.channel.mention, inline=True)
                         embed.add_field(name="Status", value="✅ Deleted" if deleted else "⚠️ Not Deleted (Permission Denied)", inline=True)
                         embed.add_field(name="Trigger Word", value=f"`{triggered_word}`", inline=False)
-                        embed.add_field(name="Full Message", value=message.content, inline=False)
+                        embed.add_field(name="Full Message", value=(message.content[:1021] + "...") if len(message.content) > 1024 else (message.content or "*No text*"), inline=False)
                         embed.set_footer(text=f"Detected on {discord.utils.utcnow().strftime('%B %d, %Y at %I:%M %p UTC')}")
                         await log_channel.send(embed=embed)
             except Exception:
@@ -211,14 +237,17 @@ class AntiAbuse(commands.Cog):
 
         gid = str(after.guild.id)
         word_list = db.banned_words.get(gid, [])
-        content_lower = after.content.lower()
+        content_lower = re.sub(r"[\u200b-\u200f\u2060\ufeff]", "", (after.content or "")).lower()
         
         triggered_word = None
         for word in word_list:
-            if not word or not str(word).strip():
+            w = str(word or "").strip().lower()
+            if not w:
                 continue
-            if re.search(rf'\b{re.escape(str(word).strip())}\b', content_lower):
-                triggered_word = word
+            lb = r"\b" if w[0].isalnum() else ""
+            rb = r"\b" if w[-1].isalnum() else ""
+            if re.search(f"{lb}{re.escape(w)}{rb}", content_lower):
+                triggered_word = w
                 break
         
         if triggered_word:
@@ -251,8 +280,8 @@ class AntiAbuse(commands.Cog):
                         embed.add_field(name="Channel", value=after.channel.mention, inline=True)
                         embed.add_field(name="Status", value="✅ Deleted" if deleted else "⚠️ Not Deleted (Permission Denied)", inline=True)
                         embed.add_field(name="Trigger Word", value=f"`{triggered_word}`", inline=False)
-                        embed.add_field(name="Old Message", value=before.content if before.content else "*No text*", inline=False)
-                        embed.add_field(name="New Message", value=after.content, inline=False)
+                        embed.add_field(name="Old Message", value=((before.content[:1021] + "...") if len(before.content) > 1024 else before.content) if before.content else "*No text*", inline=False)
+                        embed.add_field(name="New Message", value=(after.content[:1021] + "...") if len(after.content) > 1024 else (after.content or "*No text*"), inline=False)
                         embed.set_footer(text=f"Detected on {discord.utils.utcnow().strftime('%B %d, %Y at %I:%M %p UTC')}")
                         await log_channel.send(embed=embed)
             except Exception:

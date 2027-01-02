@@ -185,29 +185,30 @@ class InviteTracker(commands.Cog):
 
         inviter_id_str = str(inviter.id) if inviter else None
 
-        if inviter and not is_vanity:
+        if inviter and not is_vanity and inviter.id != member.id:
             if inviter_id_str not in db.invite_counts[gid_str]:
                 db.invite_counts[gid_str][inviter_id_str] = {"regular": 0, "left": 0, "fake": 0, "bonus": 0}
 
+            already_tracked = mid_str in db.invite_history[gid_str]
             if is_fake:
                 db.invite_counts[gid_str][inviter_id_str]["fake"] += 1
             else:
                 db.invite_counts[gid_str][inviter_id_str]["regular"] += 1
                 
-                # Economy Invite Reward hook
-                try:
-                    eco_cfg = getattr(db, "economy_config", {}).get(gid_str, {})
-                    if eco_cfg.get("enabled", True) and not eco_cfg.get("paused", False):
-                        invite_reward = int(eco_cfg.get("invite_reward_coins", 0))
-                        if invite_reward > 0:
-                            from cogs.economy import get_economy_db
-                            eco_db = get_economy_db()
-                            eco_db.get_or_init_user(gid_str, inviter_id_str)
-                            new_w = eco_db.delta_wallet(gid_str, inviter_id_str, invite_reward)
-                            cur_name = eco_cfg.get("currency_name", "Coins")
-                            eco_db.log_tx(gid_str, inviter_id_str, "invite_reward", invite_reward, new_w, related_uid=mid_str, note=f"Invited {member.name} ({used_code})")
-                except Exception as ex:
-                    print(f"⚠️ [InviteTracker] Failed to award economy invite reward: {ex}")
+                # Economy Invite Reward hook (only on first-ever join to prevent leave/rejoin farming!)
+                if not already_tracked:
+                    try:
+                        eco_cfg = getattr(db, "economy_config", {}).get(gid_str, {})
+                        if eco_cfg.get("enabled", True) and not eco_cfg.get("paused", False):
+                            invite_reward = int(eco_cfg.get("invite_reward_coins", 0))
+                            if invite_reward > 0:
+                                from cogs.economy import get_economy_db
+                                eco_db = get_economy_db()
+                                eco_db.get_or_init_user(gid_str, inviter_id_str)
+                                new_w = eco_db.delta_wallet(gid_str, inviter_id_str, invite_reward)
+                                eco_db.log_tx(gid_str, inviter_id_str, "invite_reward", invite_reward, new_w, related_uid=mid_str, note=f"Invited {member.name} ({used_code})")
+                    except Exception as ex:
+                        print(f"⚠️ [InviteTracker] Failed to award economy invite reward: {ex}")
 
         # Store member history
         db.invite_history[gid_str][mid_str] = {
@@ -310,7 +311,10 @@ class InviteTracker(commands.Cog):
         formatted = replace_plain_emojis(formatted, self.bot, guild=member.guild)
 
         if cfg.get("embed", True):
-            color = int(cfg.get("embed_color", "5865F2").replace("#", ""), 16)
+            try:
+                color = int(str(cfg.get("embed_color") or "5865F2").replace("#", "").strip(), 16)
+            except (ValueError, TypeError):
+                color = 0x5865F2
             raw_title = cfg.get("embed_title", "📥 Member Joined")
             title = replace_plain_emojis(raw_title, self.bot, guild=member.guild)
             embed = discord.Embed(
@@ -329,9 +333,9 @@ class InviteTracker(commands.Cog):
                 embed.set_footer(text="⚠️ Suspected alt / fresh account (< 3 days old)")
             else:
                 embed.set_footer(text=f"Member #{member.guild.member_count} • Timezone: IST")
-            await channel.send(embed=embed)
+            await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True))
         else:
-            await channel.send(formatted)
+            await channel.send(formatted, allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True))
 
     async def send_test_notification(self, channel: discord.TextChannel, user: discord.Member, cfg: dict = None, msg_type: str = "join"):
         """Dispatches an authentic test invite notification card to verify emojis, markdown, and banner."""
@@ -365,7 +369,10 @@ class InviteTracker(commands.Cog):
         if cfg.get("embed", True):
             raw_title = cfg.get("embed_title", "📥 Member Joined")
             title = replace_plain_emojis(raw_title, self.bot, guild=channel.guild)
-            color = int(cfg.get("embed_color", "5865F2").replace("#", ""), 16)
+            try:
+                color = int(str(cfg.get("embed_color") or "5865F2").replace("#", "").strip(), 16)
+            except (ValueError, TypeError):
+                color = 0x5865F2
             embed = discord.Embed(
                 title=f"{title} (Test Card)",
                 description=formatted,
@@ -376,9 +383,9 @@ class InviteTracker(commands.Cog):
             if banner:
                 embed.set_image(url=banner)
             embed.set_footer(text=f"Test Simulation • Member #{channel.guild.member_count} • Timezone: IST")
-            await channel.send(embed=embed)
+            await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True))
         else:
-            await channel.send(formatted)
+            await channel.send(formatted, allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True))
 
     async def send_leave_notification(self, channel: discord.TextChannel, member: discord.Member, inviter: discord.Member):
         gid_str = str(member.guild.id)
@@ -411,9 +418,9 @@ class InviteTracker(commands.Cog):
                 color=0xED4245
             )
             embed.set_thumbnail(url=member.display_avatar.url)
-            await channel.send(embed=embed)
+            await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True))
         else:
-            await channel.send(formatted)
+            await channel.send(formatted, allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True))
 
     async def fetch_avatar(self, target, size: int = 110) -> Image.Image:
         """Helper to fetch and circle-mask an avatar or server icon, or return a default colored circle."""

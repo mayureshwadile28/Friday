@@ -494,18 +494,17 @@ class BoosterPerks(commands.Cog):
         guild = after.guild
         gid = str(guild.id)
         cfg = db.booster_perks.get(gid, {})
-        if not cfg.get("enabled", True):
-            return
 
         # Boost status detection
         was_boosting = before.premium_since is not None
         is_boosting = after.premium_since is not None
 
-        # 1. Member started boosting (1st boost)
+        # 1. Member started boosting (1st boost — only announce if enabled)
         if not was_boosting and is_boosting:
-            await self.handle_boost_event(after.guild, after, source="member_update", times_boosted=1)
+            if cfg.get("enabled", True):
+                await self.handle_boost_event(after.guild, after, source="member_update", times_boosted=1)
 
-        # 2. Member stopped boosting (Unboosted)
+        # 2. Member stopped boosting (ALWAYS remove reward role even if announcements are paused!)
         elif was_boosting and not is_boosting:
             print(f"📉 Member unboosted in {guild.name}: {after.name} ({after.id})")
             if cfg.get("remove_role_on_unboost", True):
@@ -568,7 +567,7 @@ class BoosterPerks(commands.Cog):
         gid = str(guild.id)
         cfg = db.booster_perks.get(gid, {})
         channel_id = str(target_channel.id) if target_channel else str(cfg.get("channel_id", ""))
-        if not channel_id:
+        if not channel_id or not channel_id.isdigit():
             return False
 
         chan = target_channel or guild.get_channel(int(channel_id))
@@ -615,13 +614,14 @@ class BoosterPerks(commands.Cog):
             except Exception as e:
                 print(f"⚠️ Booster card generation error: {e}")
 
-        # Send to Discord channel
+        # Send to Discord channel safely (prevent @everyone/@role leaks via username)
+        safe_mentions = discord.AllowedMentions(everyone=False, roles=False, users=True)
         if mode == "image" and card_file:
-            await chan.send(file=card_file)
+            await chan.send(file=card_file, allowed_mentions=safe_mentions)
         elif mode == "both" and card_file:
-            await chan.send(content=formatted_msg, file=card_file)
+            await chan.send(content=formatted_msg, file=card_file, allowed_mentions=safe_mentions)
         else:
-            await chan.send(content=formatted_msg)
+            await chan.send(content=formatted_msg, allowed_mentions=safe_mentions)
 
         return True
 

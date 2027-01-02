@@ -7,7 +7,18 @@ class Privacy(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
 
+    def _can_manage_privacy(self, interaction: discord.Interaction) -> bool:
+        if not interaction.guild:
+            return False
+        return bool(
+            interaction.user.id == interaction.guild.owner_id
+            or interaction.user.guild_permissions.manage_channels
+            or interaction.user.guild_permissions.administrator
+        )
+
     async def private_autocomplete(self, interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+        if not interaction.guild:
+            return []
         choices = []
         for ch in interaction.guild.text_channels:
             if ch.category and ch.category.name == "Friday Security Logs": continue
@@ -18,6 +29,8 @@ class Privacy(commands.Cog):
         return choices
 
     async def unprivate_autocomplete(self, interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+        if not interaction.guild:
+            return []
         choices = []
         for ch in interaction.guild.text_channels:
             if ch.category and ch.category.name == "Friday Security Logs": continue
@@ -29,6 +42,8 @@ class Privacy(commands.Cog):
         return choices
 
     async def private_cat_autocomplete(self, interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+        if not interaction.guild:
+            return []
         choices = []
         for cat in interaction.guild.categories:
             if cat.name == "Friday Security Logs": continue
@@ -39,6 +54,8 @@ class Privacy(commands.Cog):
         return choices
 
     async def unprivate_cat_autocomplete(self, interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+        if not interaction.guild:
+            return []
         choices = []
         for cat in interaction.guild.categories:
             if cat.name == "Friday Security Logs": continue
@@ -59,6 +76,8 @@ class Privacy(commands.Cog):
     @app_commands.autocomplete(channel_id=private_autocomplete)
     @app_commands.default_permissions(manage_channels=True)
     async def private_channel(self, interaction: discord.Interaction, channel_id: str = None):
+        if not self._can_manage_privacy(interaction):
+            return await interaction.response.send_message("❌ You need **Manage Channels** inside a server.", ephemeral=True)
         if channel_id:
             try: target = interaction.guild.get_channel(int(channel_id))
             except ValueError: target = None
@@ -76,6 +95,8 @@ class Privacy(commands.Cog):
     @app_commands.autocomplete(channel_id=unprivate_autocomplete)
     @app_commands.default_permissions(manage_channels=True)
     async def unprivate_channel(self, interaction: discord.Interaction, channel_id: str = None, all_channels: bool = False):
+        if not self._can_manage_privacy(interaction):
+            return await interaction.response.send_message("❌ You need **Manage Channels** inside a server.", ephemeral=True)
         await interaction.response.defer()
         if all_channels:
             gid = str(interaction.guild.id)
@@ -84,29 +105,32 @@ class Privacy(commands.Cog):
             for ch in interaction.guild.text_channels:
                 if ch.category and ch.category.name == "Friday Security Logs":
                     continue
-                # If we tracked the channels privated during lockdown, ONLY restore those!
-                if locked_ids:
-                    if ch.id in locked_ids:
-                        ch_ow = ch.overwrites_for(interaction.guild.default_role)
-                        if str(ch.id) in getattr(db, "locked_channels", {}) or ch_ow.send_messages is False:
-                            await ch.set_permissions(interaction.guild.default_role, read_messages=None)
-                        else:
-                            await ch.set_permissions(interaction.guild.default_role, read_messages=None, send_messages=None)
-                        count += 1
-                else:
-                    # Fallback safety: NEVER unprivate staff/admin channels that were already private!
-                    ow = ch.overwrites_for(interaction.guild.default_role)
-                    if ow.read_messages == False:
-                        name_low = ch.name.lower()
-                        cat_low = ch.category.name.lower() if ch.category else ""
-                        if any(w in name_low or w in cat_low for w in ["staff", "admin", "mod", "log", "private", "ticket"]):
-                            continue
-                    if ow.read_messages is not None or ow.send_messages is not None:
-                        if str(ch.id) in getattr(db, "locked_channels", {}) or ow.send_messages is False:
-                            await ch.set_permissions(interaction.guild.default_role, read_messages=None)
-                        else:
-                            await ch.set_permissions(interaction.guild.default_role, read_messages=None, send_messages=None)
-                        count += 1
+                try:
+                    # If we tracked the channels privated during lockdown, ONLY restore those!
+                    if locked_ids:
+                        if ch.id in locked_ids:
+                            ch_ow = ch.overwrites_for(interaction.guild.default_role)
+                            if str(ch.id) in getattr(db, "locked_channels", {}) or ch_ow.send_messages is False:
+                                await ch.set_permissions(interaction.guild.default_role, read_messages=None)
+                            else:
+                                await ch.set_permissions(interaction.guild.default_role, read_messages=None, send_messages=None)
+                            count += 1
+                    else:
+                        # Fallback safety: NEVER unprivate staff/admin/leadership channels!
+                        ow = ch.overwrites_for(interaction.guild.default_role)
+                        if ow.read_messages == False:
+                            name_low = ch.name.lower()
+                            cat_low = ch.category.name.lower() if ch.category else ""
+                            if any(w in name_low or w in cat_low for w in ["staff", "admin", "mod", "log", "private", "ticket", "owner", "vip", "leadership"]):
+                                continue
+                        if ow.read_messages is not None or ow.send_messages is not None:
+                            if str(ch.id) in getattr(db, "locked_channels", {}) or ow.send_messages is False:
+                                await ch.set_permissions(interaction.guild.default_role, read_messages=None)
+                            else:
+                                await ch.set_permissions(interaction.guild.default_role, read_messages=None, send_messages=None)
+                            count += 1
+                except (discord.Forbidden, discord.HTTPException):
+                    continue
 
             db.lockdown_active[gid] = False
             if hasattr(db, "lockdown_channels") and isinstance(db.lockdown_channels, dict) and gid in db.lockdown_channels:
@@ -139,6 +163,8 @@ class Privacy(commands.Cog):
     @privacy_group.command(name="ignore_add", description="Add a channel to the ignore list (won't be affected by force private).")
     @app_commands.default_permissions(manage_channels=True)
     async def ignore_private_add(self, interaction: discord.Interaction, channel: discord.TextChannel):
+        if not self._can_manage_privacy(interaction):
+            return await interaction.response.send_message("❌ You need **Manage Channels** inside a server.", ephemeral=True)
         gid = str(interaction.guild.id)
         if gid not in db.ignored_private:
             db.ignored_private[gid] = []
@@ -162,6 +188,8 @@ class Privacy(commands.Cog):
     @privacy_group.command(name="ignore_remove", description="Remove a channel from the ignore list.")
     @app_commands.default_permissions(manage_channels=True)
     async def ignore_private_remove(self, interaction: discord.Interaction, channel: discord.TextChannel):
+        if not self._can_manage_privacy(interaction):
+            return await interaction.response.send_message("❌ You need **Manage Channels** inside a server.", ephemeral=True)
         gid = str(interaction.guild.id)
         if gid in db.ignored_private and channel.id in db.ignored_private[gid]:
             db.ignored_private[gid].remove(channel.id)
@@ -183,13 +211,15 @@ class Privacy(commands.Cog):
     @privacy_group.command(name="force", description="Make ALL channels private EXCEPT those in the ignore list.")
     @app_commands.default_permissions(manage_channels=True)
     async def force_private(self, interaction: discord.Interaction):
+        if not self._can_manage_privacy(interaction):
+            return await interaction.response.send_message("❌ You need **Manage Channels** inside a server.", ephemeral=True)
         gid = str(interaction.guild.id)
         ignore_list = db.ignored_private.get(gid, [])
         
         if not ignore_list:
             embed = discord.Embed(
                 title="✖ Action Blocked",
-                description="Cannot execute force private! You must have at least 1 channel in the ignore list (use `/ignore_private_add`) so members have somewhere to go.",
+                description="Cannot execute force private! You must have at least 1 channel in the ignore list (use `/privacy ignore_add`) so members have somewhere to go.",
                 color=0x2b2d31
             )
             await interaction.response.send_message(embed=embed, ephemeral=True)
@@ -202,15 +232,18 @@ class Privacy(commands.Cog):
         for ch in interaction.guild.text_channels:
             if ch.category and ch.category.name == "Friday Security Logs":
                 continue
-            if ch.id in ignore_list:
-                await ch.set_permissions(interaction.guild.default_role, read_messages=True, send_messages=False)
-                ignored_count += 1
-            else:
-                ow = ch.overwrites_for(interaction.guild.default_role)
-                if ow.read_messages != False:
-                    await ch.set_permissions(interaction.guild.default_role, read_messages=False)
-                    privated_count += 1
-                    just_privated.append(ch.id)
+            try:
+                if ch.id in ignore_list:
+                    await ch.set_permissions(interaction.guild.default_role, read_messages=True, send_messages=False)
+                    ignored_count += 1
+                else:
+                    ow = ch.overwrites_for(interaction.guild.default_role)
+                    if ow.read_messages != False:
+                        await ch.set_permissions(interaction.guild.default_role, read_messages=False)
+                        privated_count += 1
+                        just_privated.append(ch.id)
+            except (discord.Forbidden, discord.HTTPException):
+                continue
                     
         db.lockdown_active[gid] = True
         if not hasattr(db, "lockdown_channels") or not isinstance(db.lockdown_channels, dict):
@@ -225,6 +258,8 @@ class Privacy(commands.Cog):
     @app_commands.autocomplete(category_id=private_cat_autocomplete)
     @app_commands.default_permissions(manage_channels=True)
     async def private_category(self, interaction: discord.Interaction, category_id: str):
+        if not self._can_manage_privacy(interaction):
+            return await interaction.response.send_message("❌ You need **Manage Channels** inside a server.", ephemeral=True)
         try: category = interaction.guild.get_channel(int(category_id))
         except ValueError: category = None
         
@@ -255,6 +290,8 @@ class Privacy(commands.Cog):
     @app_commands.autocomplete(category_id=unprivate_cat_autocomplete)
     @app_commands.default_permissions(manage_channels=True)
     async def unprivate_category(self, interaction: discord.Interaction, category_id: str):
+        if not self._can_manage_privacy(interaction):
+            return await interaction.response.send_message("❌ You need **Manage Channels** inside a server.", ephemeral=True)
         try: category = interaction.guild.get_channel(int(category_id))
         except ValueError: category = None
         
@@ -273,18 +310,28 @@ class Privacy(commands.Cog):
         locked_ids = set(getattr(db, "category_locked_channels", {}).get(cat_key, []))
         count = 0
         for ch in category.channels:
-            if locked_ids:
-                if ch.id in locked_ids:
-                    await ch.set_permissions(interaction.guild.default_role, read_messages=None, send_messages=None)
+            try:
+                ch_ow = ch.overwrites_for(interaction.guild.default_role)
+                keep_locked = (str(ch.id) in getattr(db, "locked_channels", {}) or ch_ow.send_messages is False)
+                if locked_ids:
+                    if ch.id in locked_ids:
+                        if keep_locked:
+                            await ch.set_permissions(interaction.guild.default_role, read_messages=None)
+                        else:
+                            await ch.set_permissions(interaction.guild.default_role, read_messages=None, send_messages=None)
+                        count += 1
+                else:
+                    if ch_ow.read_messages == False:
+                        name_low = ch.name.lower()
+                        if any(w in name_low for w in ["staff", "admin", "mod", "log", "private", "ticket", "owner", "vip", "leadership"]):
+                            continue
+                    if keep_locked:
+                        await ch.set_permissions(interaction.guild.default_role, read_messages=None)
+                    else:
+                        await ch.set_permissions(interaction.guild.default_role, read_messages=None, send_messages=None)
                     count += 1
-            else:
-                ow = ch.overwrites_for(interaction.guild.default_role)
-                if ow.read_messages == False:
-                    name_low = ch.name.lower()
-                    if any(w in name_low for w in ["staff", "admin", "mod", "log", "private", "ticket"]):
-                        continue
-                await ch.set_permissions(interaction.guild.default_role, read_messages=None, send_messages=None)
-                count += 1
+            except (discord.Forbidden, discord.HTTPException):
+                continue
                 
         if hasattr(db, "category_locked_channels") and isinstance(db.category_locked_channels, dict) and cat_key in db.category_locked_channels:
             del db.category_locked_channels[cat_key]

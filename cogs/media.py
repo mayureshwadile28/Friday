@@ -46,10 +46,7 @@ def has_media_content(message: discord.Message) -> bool:
             fname = (att.filename or "").lower()
             if any(fname.endswith(ext) for ext in MEDIA_EXTENSIONS):
                 return True
-            if "." in fname and any(ext in fname for ext in ('.png', '.jpg', '.jpeg', '.gif', '.mp4', '.mov', '.webp', '.heic')):
-                return True
-            # Any attachment uploaded by user counts as media in a media channel
-            if fname:
+            if "." in fname and any(fname.endswith(ext) for ext in ('.png', '.jpg', '.jpeg', '.gif', '.mp4', '.mov', '.webp', '.heic')):
                 return True
 
     # 2. Check stickers (Discord animated or static stickers)
@@ -63,12 +60,21 @@ def has_media_content(message: discord.Message) -> bool:
                 if getattr(emb, "image", None) or getattr(emb, "video", None) or getattr(emb, "thumbnail", None):
                     return True
 
-    # 4. Check links in content pointing to media domains or media files
-    content = message.content.lower()
-    if any(ext in content for ext in ('.png', '.jpg', '.jpeg', '.gif', '.mp4', '.mov', '.webm', '.webp', '.heic')):
-        return True
-    if any(domain in content for domain in MEDIA_DOMAINS):
-        return True
+    # 4. Check links in content pointing to media domains or media files (strict URL host/path check)
+    import urllib.parse as _up
+    for _tok in (message.content or "").split():
+        if not (_tok.startswith(("http://", "https://"))):
+            continue
+        try:
+            _p = _up.urlparse(_tok.strip("<>()[]"))
+            _h = (_p.hostname or "").lower()
+            _path = (_p.path or "").lower()
+            if any(_path.endswith(ext) for ext in ('.png', '.jpg', '.jpeg', '.gif', '.mp4', '.mov', '.webm', '.webp', '.heic')):
+                return True
+            if any(_h == d or _h.endswith("." + d) for d in MEDIA_DOMAINS):
+                return True
+        except Exception:
+            continue
 
     return False
 
@@ -103,12 +109,22 @@ def has_actual_media(message: discord.Message) -> bool:
             if getattr(emb, "image", None) or getattr(emb, "video", None):
                 return True
 
-    # 4. Media links in message content
-    content = message.content.lower()
-    if any(domain in content for domain in ("tenor.com", "giphy.com", "imgur.com", "gfycat.com", "cdn.discordapp.com", "media.discordapp.net")):
-        return True
-    if any(ext in content for ext in ('.png', '.jpg', '.jpeg', '.gif', '.webp', '.mp4', '.mov', '.webm')):
-        return True
+    # 4. Media links in message content (strict URL host/path check)
+    import urllib.parse as _up
+    _strict_domains = ("tenor.com", "giphy.com", "imgur.com", "gfycat.com", "cdn.discordapp.com", "media.discordapp.net")
+    for _tok in (message.content or "").split():
+        if not (_tok.startswith(("http://", "https://"))):
+            continue
+        try:
+            _p = _up.urlparse(_tok.strip("<>()[]"))
+            _h = (_p.hostname or "").lower()
+            _path = (_p.path or "").lower()
+            if any(_h == d or _h.endswith("." + d) for d in _strict_domains):
+                return True
+            if any(_path.endswith(ext) for ext in ('.png', '.jpg', '.jpeg', '.gif', '.webp', '.mp4', '.mov', '.webm')):
+                return True
+        except Exception:
+            continue
 
     return False
 
@@ -200,6 +216,10 @@ class MediaChannel(commands.Cog):
         user: discord.Member = None,
         role: discord.Role = None
     ):
+        if not interaction.guild:
+            return await interaction.response.send_message("❌ This command can only be used inside a server.", ephemeral=True)
+        if not (interaction.user.id == interaction.guild.owner_id or interaction.user.guild_permissions.manage_channels or interaction.user.guild_permissions.administrator):
+            return await interaction.response.send_message("❌ You need **Manage Channels** permission to configure media channels.", ephemeral=True)
         gid = str(interaction.guild.id)
         if gid not in db.media_channels or not isinstance(db.media_channels[gid], list):
             db.media_channels[gid] = []
