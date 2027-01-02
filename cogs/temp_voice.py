@@ -23,7 +23,7 @@ class VoiceRenameModal(discord.ui.Modal, title="Rename Voice Room"):
     async def on_submit(self, interaction: discord.Interaction):
         channel_data = self.cog_ref.active_channels.get(str(self.channel.id), {})
         owner_id = channel_data.get("owner_id")
-        if owner_id and interaction.user.id != owner_id:
+        if not owner_id or interaction.user.id != owner_id:
             await interaction.response.send_message("🔒 Access Denied: Only the room owner can rename this room.", ephemeral=True)
             return
 
@@ -58,7 +58,7 @@ class VoiceLimitModal(discord.ui.Modal, title="Set User Limit"):
     async def on_submit(self, interaction: discord.Interaction):
         channel_data = self.cog_ref.active_channels.get(str(self.channel.id), {})
         owner_id = channel_data.get("owner_id")
-        if owner_id and interaction.user.id != owner_id:
+        if not owner_id or interaction.user.id != owner_id:
             await interaction.response.send_message("🔒 Access Denied: Only the room owner can adjust user limits.", ephemeral=True)
             return
 
@@ -768,16 +768,7 @@ class TempVoice(commands.Cog):
                     reason=f"Friday Voice Hub: Temp room created for {member.name}"
                 )
 
-                # Move member into their new room
-                try:
-                    await member.move_to(new_vc, reason="Moved to temporary voice room")
-                except discord.HTTPException:
-                    # If user disconnected while creating
-                    if len(new_vc.members) == 0:
-                        await new_vc.delete(reason="Member disconnected before entering temp VC")
-                        return
-
-                # Register active channel
+                # Register active channel BEFORE move_to so instant disconnects never orphan empty rooms
                 ch_key = str(new_vc.id)
                 self.active_channels[ch_key] = {
                     "guild_id": str(guild.id),
@@ -790,6 +781,18 @@ class TempVoice(commands.Cog):
                 }
                 db.temp_voice_active = self.active_channels
                 db.save_data()
+
+                # Move member into their new room
+                try:
+                    await member.move_to(new_vc, reason="Moved to temporary voice room")
+                except discord.HTTPException:
+                    # If user disconnected while creating
+                    if len(new_vc.members) == 0:
+                        self.active_channels.pop(ch_key, None)
+                        db.temp_voice_active = self.active_channels
+                        db.save_data()
+                        await new_vc.delete(reason="Member disconnected before entering temp VC")
+                        return
 
                 # Send interactive Control Panel inside the voice channel's text chat
                 view = VoiceControlView(self, new_vc.id, member.id)

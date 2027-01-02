@@ -665,6 +665,9 @@ class BackupRestoreConfirmView(discord.ui.View):
         if interaction.user.id != self.author.id:
             await interaction.response.send_message("❌ Only the member who requested this restoration can confirm it.", ephemeral=True)
             return False
+        if not interaction.guild or not is_admin_or_owner(interaction):
+            await interaction.response.send_message("❌ You no longer have Administrator permission to restore this server.", ephemeral=True)
+            return False
         return True
 
     @discord.ui.button(label="Confirm Safe Restore", style=discord.ButtonStyle.danger, emoji="🚨")
@@ -760,13 +763,12 @@ class Backup(commands.Cog, name="Backup"):
                 last_time = float(cfg.get("last_backup_time", 0))
 
                 if now_ts - last_time >= (interval_hours * 3600):
+                    creator = "Friday Auto-Scheduler (24h Routine)"
+                    capture_or_update_auto_backup(guild, creator_name=creator)
                     if gid_str not in db.backup_config:
                         db.backup_config[gid_str] = {}
                     db.backup_config[gid_str]["last_backup_time"] = now_ts
                     db.save_data()
-
-                    creator = "Friday Auto-Scheduler (24h Routine)"
-                    capture_or_update_auto_backup(guild, creator_name=creator)
                     print(f"💾 [Auto-Backup] Overwrote automatic snapshot for '{guild.name}' ({guild.id})")
             except Exception as e:
                 print(f"⚠️ [Auto-Backup] Error running backup for {guild.id}: {e}")

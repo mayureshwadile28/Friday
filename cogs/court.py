@@ -1501,14 +1501,27 @@ class Court(commands.Cog):
 
         cfg = get_court_config(gid)
         r_id = guilty_role_id or cfg.get("guilty_role")
-        role = interaction.guild.get_role(int(r_id)) if r_id else None
+        r_str = str(r_id).strip() if r_id is not None else ""
+        role = interaction.guild.get_role(int(r_str)) if r_str.isdigit() else None
 
-        if role and role not in member.roles:
+        if not role:
+            await interaction.response.send_message("⚖️ No valid court penalty role is configured on this server.", ephemeral=True)
+            return
+
+        if role not in member.roles:
             await interaction.response.send_message(f"⚖️ {member.display_name} is not currently serving a court penalty role!", ephemeral=True)
             return
 
         if not interaction.response.is_done():
             await interaction.response.defer(ephemeral=False)
+
+        # Remove the penalty role FIRST before deducting Bail XP!
+        try:
+            await member.remove_roles(role, reason=f"Court bail posted by {bailor.display_name}")
+        except Exception as e:
+            print(f"[Court Bail] Role removal failed: {e}")
+            await interaction.followup.send(f"❌ Could not remove **{role.name}** due to permissions/hierarchy (`{e}`). No XP was deducted.", ephemeral=True)
+            return
 
         # Bail XP Cost check (50 XP if leveling is active)
         bail_cost = 50
@@ -1519,13 +1532,6 @@ class Court(commands.Cog):
             if user_xp_data.get("xp", 0) >= bail_cost:
                 user_xp_data["xp"] -= bail_cost
                 deducted = True
-
-        # Remove the penalty role
-        if role and role in member.roles:
-            try:
-                await member.remove_roles(role, reason=f"Court bail posted by {bailor.display_name}")
-            except Exception as e:
-                print(f"[Court Bail] Role removal failed: {e}")
 
         # Update case records in database
         if hasattr(db, "court_cases") and isinstance(db.court_cases, dict):
@@ -1597,15 +1603,17 @@ class Court(commands.Cog):
                 rid_s = str(role_id) if role_id is not None else ""
                 if gid_s.isdigit() and uid_s.isdigit() and rid_s.isdigit():
                     guild = self.bot.get_guild(int(gid_s))
-                    if guild:
-                        member = guild.get_member(int(uid_s))
-                        role = guild.get_role(int(rid_s))
-                        if member and role and role in member.roles:
-                            try:
-                                await member.remove_roles(role, reason=f"Court of Friday sentence expired ({case_id})")
-                                print(f"[Court] Expired penalty role {role.name} removed from {member.display_name}")
-                            except Exception as e:
-                                print(f"[Court] Error removing expired role: {e}")
+                    if not guild:
+                        continue
+                    member = guild.get_member(int(uid_s))
+                    role = guild.get_role(int(rid_s))
+                    if member and role and role in member.roles:
+                        try:
+                            await member.remove_roles(role, reason=f"Court of Friday sentence expired ({case_id})")
+                            print(f"[Court] Expired penalty role {role.name} removed from {member.display_name}")
+                        except Exception as e:
+                            print(f"[Court] Error removing expired role: {e}")
+                            continue
                 case_data["role_expired"] = True
                 modified = True
 
@@ -1679,14 +1687,14 @@ class Court(commands.Cog):
             await reply_error("⚖️ Another trial is currently in session in this server! Chief Justice Friday demands decorum—please wait for the current docket to conclude.")
             return
 
-        # Fetch optional Exhibit A message if evidence_link provided
+        # Fetch optional Exhibit A message if evidence_link provided (strictly verify BOTH parties can view channel!)
         exhibit_msg = None
         if evidence_link:
             link_match = re.search(r'channels/(\d+)/(\d+)/(\d+)', evidence_link)
             if link_match:
                 ch_id, msg_id = int(link_match.group(2)), int(link_match.group(3))
                 target_ch = interaction.guild.get_channel(ch_id)
-                if target_ch:
+                if target_ch and target_ch.permissions_for(interaction.user).view_channel and target_ch.permissions_for(defendant).view_channel:
                     try:
                         exhibit_msg = await target_ch.fetch_message(msg_id)
                     except Exception as e:
@@ -1732,12 +1740,11 @@ class Court(commands.Cog):
             except Exception:
                 pass
 
+        if not interaction.guild:
+            return await interaction.followup.send("🔒 This command can only be executed in a server.", ephemeral=True)
         cid = case_id.strip().upper()
-        if not hasattr(db, "court_cases") or not isinstance(db.court_cases, dict) or cid not in db.court_cases:
-            if interaction.response.is_done():
-                await interaction.followup.send(f"❌ Case `{cid}` was not found in the Court archives.", ephemeral=True)
-            else:
-                await interaction.response.send_message(f"❌ Case `{cid}` was not found in the Court archives.", ephemeral=True)
+        if not hasattr(db, "court_cases") or not isinstance(db.court_cases, dict) or cid not in db.court_cases or str(db.court_cases[cid].get("guild_id", "")) != str(interaction.guild_id):
+            await interaction.followup.send(f"❌ Case `{cid}` was not found in this server's Court archives.", ephemeral=True)
             return
 
         c = db.court_cases[cid]
@@ -1887,19 +1894,15 @@ class Court(commands.Cog):
     @app_commands.describe(user="The member to pardon")
     @app_commands.default_permissions(administrator=True)
     async def pardon(self, interaction: discord.Interaction, user: discord.Member):
+        if not interaction.guild:
+            return await interaction.response.send_message("🔒 This command can only be executed in a server.", ephemeral=True)
+        if not (interaction.user.id == interaction.guild.owner_id or interaction.user.guild_permissions.administrator):
+            return await interaction.response.send_message("❌ Only **Administrators** or the **Server Owner** can pardon convicted members.", ephemeral=True)
         if not interaction.response.is_done():
             try:
                 await interaction.response.defer(ephemeral=True)
             except Exception:
                 pass
-
-        if not interaction.guild:
-            msg = "🔒 This command can only be executed in a server."
-            if interaction.response.is_done():
-                await interaction.followup.send(msg, ephemeral=True)
-            else:
-                await interaction.response.send_message(msg, ephemeral=True)
-            return
 
         gid = str(interaction.guild_id)
         cfg = get_court_config(gid)

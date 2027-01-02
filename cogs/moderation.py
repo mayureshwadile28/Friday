@@ -1358,6 +1358,9 @@ class Moderation(commands.Cog):
 
     async def require_mod_permission(self, interaction: discord.Interaction, perm_name: str, friendly_name: str) -> bool:
         """Enforces runtime permission; sends an authentic error box if unauthorized."""
+        if not interaction.guild:
+            await reply_box(interaction, "This command can only be used inside a server.", title="SERVER ONLY", status="warning", ephemeral=True)
+            return False
         if self.check_mod_permission(interaction, perm_name):
             return True
         gid = str(interaction.guild.id)
@@ -1789,8 +1792,8 @@ class Moderation(commands.Cog):
 
             if not self.bot.get_cog("Security"):
                 log_id = db.server_logs.get(gid, {}).get("audit-banned")
-                if log_id:
-                    log_channel = self.bot.get_channel(int(log_id))
+                if log_id and str(log_id).strip().isdigit():
+                    log_channel = self.bot.get_channel(int(str(log_id).strip()))
                     if log_channel:
                         audit_embed = make_box_embed(
                             title="AUDIT: USER UNBANNED",
@@ -2045,16 +2048,20 @@ class Moderation(commands.Cog):
 
             try:
                 await target.set_permissions(default_role, overwrite=current_ow, reason=f"Channel unlocked by {user}: {reason}")
-            except discord.Forbidden:
+            except Exception as unlock_err:
                 if stored_info:
                     db.data.setdefault("locked_channels", {})[str(target.id)] = stored_info
                     db.save_data()
-                return False, "Friday lacks Manage Channels permission to modify channel overwrites.", 0
+                if isinstance(unlock_err, discord.Forbidden):
+                    return False, "Friday lacks Manage Channels permission to modify channel overwrites.", 0
+                return False, f"Failed to unlock channel due to a temporary Discord error: {unlock_err}", 0
 
             restored_count = 0
             if stored_info and isinstance(stored_info, dict):
                 for r_id in stored_info.get("roles", []):
-                    role_obj = target.guild.get_role(int(r_id))
+                    if not str(r_id).strip().isdigit():
+                        continue
+                    role_obj = target.guild.get_role(int(str(r_id).strip()))
                     if role_obj:
                         ow = target.overwrites_for(role_obj)
                         ow.send_messages = True

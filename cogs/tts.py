@@ -183,7 +183,7 @@ class TTSVoiceSelect(discord.ui.Select):
                 label=p["name"],
                 value=key,
                 description=p["desc"][:100],
-                emoji=p["badge"][:2],
+                emoji=p["badge"].split()[0],
                 default=(key == current_key)
             ))
         super().__init__(
@@ -195,6 +195,8 @@ class TTSVoiceSelect(discord.ui.Select):
         )
 
     async def callback(self, interaction: discord.Interaction):
+        if not interaction.guild:
+            return await interaction.response.send_message("❌ Server only.", ephemeral=True)
         chosen_key = self.values[0]
         preset = TTS_VOICE_PRESETS.get(chosen_key, TTS_VOICE_PRESETS[DEFAULT_PRESET_KEY])
         gid = str(interaction.guild_id)
@@ -334,6 +336,9 @@ class TTSCog(commands.Cog, name="TTS"):
 
             guild = self.bot.get_guild(guild_id)
             if not guild or not guild.voice_client or not guild.voice_client.is_connected():
+                _t = item.get("task") if isinstance(item, dict) else None
+                if _t and not _t.done():
+                    _t.cancel()
                 queue.task_done()
                 continue
 
@@ -342,6 +347,9 @@ class TTSCog(commands.Cog, name="TTS"):
             # Check if Music is playing. If so, drop / suppress TTS to keep music uninterrupted
             cfg = self.get_guild_cfg(str(guild_id))
             if cfg.get("auto_mute_music", True) and self.is_music_playing(guild):
+                _t = item.get("task") if isinstance(item, dict) else None
+                if _t and not _t.done():
+                    _t.cancel()
                 queue.task_done()
                 continue
 

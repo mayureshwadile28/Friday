@@ -845,7 +845,8 @@ class Security(commands.Cog):
         ]
         holds = db.data.setdefault("quarantine_holds", {}).setdefault(gid, {})
         # Preserve original saved roles if re-quarantining after an unauthorized tamper attempt
-        if uid not in holds:
+        is_new_hold = uid not in holds
+        if is_new_hold:
             holds[uid] = {
                 "roles": [str(r.id) for r in removable],
                 "by": str(actor_id),
@@ -853,15 +854,20 @@ class Security(commands.Cog):
                 "reason": str(reason)[:250],
                 "q_role_id": str(q_role.id),
             }
-            db.save_data()
 
         new_roles = list({r.id: r for r in (keep + [q_role])}.values())
         try:
             await member.edit(roles=new_roles, reason=f"Quarantine Hold: {reason[:200]}")
+            if is_new_hold:
+                db.save_data()
             return True, ""
         except discord.Forbidden:
+            if is_new_hold:
+                holds.pop(uid, None)
             return False, "Missing Manage Roles permission."
         except Exception as e:
+            if is_new_hold:
+                holds.pop(uid, None)
             return False, str(e)
 
     async def release_quarantine(self, guild: discord.Guild, member: discord.Member, reason: str = "Quarantine released") -> tuple[bool, int]:
@@ -968,18 +974,7 @@ class Security(commands.Cog):
             return True
         if hasattr(self.bot, "owner_ids") and self.bot.owner_ids and interaction.user.id in self.bot.owner_ids:
             return True
-        # 3. Whitelisted Co-Owner / Second Owner (direct user ID or whitelisted role)
-        user = interaction.user
-        gid_str = str(guild.id)
-        gid_int = int(guild.id) if str(guild.id).isdigit() else None
-        wl_raw = (db.whitelist.get(gid_str, []) or []) + (db.whitelist.get(gid_int, []) or [] if gid_int else [])
-        wl_set = {str(x) for x in wl_raw}
-        if str(user.id) in wl_set:
-            return True
-        if hasattr(user, "roles"):
-            for role in user.roles:
-                if str(role.id) in wl_set:
-                    return True
+        # Strictly DO NOT grant Anti-Nuke admin control to general db.whitelist members/roles!
         return False
 
     security_group = app_commands.Group(
@@ -1962,8 +1957,8 @@ class Security(commands.Cog):
                     if not sent_dm:
                         sent_in_log = False
                         log_cid = db.server_logs.get(gid, {}).get("audit-antinuke")
-                        if log_cid:
-                            lch = guild.get_channel(int(log_cid))
+                        if log_cid and str(log_cid).strip().isdigit():
+                            lch = guild.get_channel(int(str(log_cid).strip()))
                             if lch:
                                 try:
                                     await lch.send(content=guild.owner.mention if guild.owner else None, embed=embed, view=view)
@@ -2638,14 +2633,16 @@ class Security(commands.Cog):
             if antinuke_on and hold_info:
                 q_rid = hold_info.get("q_role_id") or db.data.get("quarantine_role_ids", {}).get(gid)
                 q_removed = bool(q_rid and any(str(r.id) == str(q_rid) for r in removed_roles))
-                q_danger_added = any(self._is_dangerous_role(r) for r in added_roles)
-                if (q_removed or q_danger_added) and culprit and culprit.id != self.bot.user.id and culprit.id != guild.owner_id and not self.is_whitelisted(guild, culprit):
+                q_non_managed_added = any(not r.managed and not r.is_default() for r in added_roles)
+                is_exempt_actor = bool(culprit and (culprit.id == self.bot.user.id or culprit.id == guild.owner_id or self.is_whitelisted(guild, culprit)))
+                if (q_removed or q_non_managed_added) and not is_exempt_actor:
                     await self.quarantine_member(guild, after, getattr(self.bot.user, "id", 0), "Quarantine Hold Bypass Re-applied")
-                    await self.execute_punishment(
-                        guild, culprit, "quarantine",
-                        f"Quarantine Hold Breach: Attempted to free/elevate quarantined user {after.name} ({after.id}).",
-                        log_channel="audit-antinuke"
-                    )
+                    if culprit:
+                        await self.execute_punishment(
+                            guild, culprit, "quarantine",
+                            f"Quarantine Hold Breach: Attempted to free/elevate quarantined user {after.name} ({after.id}).",
+                            log_channel="audit-antinuke"
+                        )
                     return
 
             # Check if dangerous roles were added to the member (synced with _is_dangerous_role!)
